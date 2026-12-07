@@ -1,0 +1,7 @@
+# pg-boss source, kept locally for reference only (MIT, github.com/timgit/pg-boss)
+.reference/
+
+# Go
+*.test
+*.out
+coverage.*
