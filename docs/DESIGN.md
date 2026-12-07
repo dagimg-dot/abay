@@ -255,7 +255,8 @@ Rules:
 | M2 | Worker runtime: `Work`/`OffWork`, polling loop, local concurrency, handler timeout, heartbeats, graceful `Stop`, LISTEN/NOTIFY wake-ups | done |
 | M3 | Supervisor: claim timer, per-queue monitor claim with expiry and heartbeat failure, per-queue maintain claim with retention deletes, manual `Supervise` | done |
 | M4 | Scheduling: cron parser and matcher, `Schedule`/`Unschedule`/`GetSchedules`, cron pass with exactly-once send, time zones and DST, `missed: skip|once` | done, including second precision (moved up from M6), interval schedules and `Leader` (D8). RRULE is rejected as not supported |
-| M5 | Pub/sub, dead letter redrive, flows and the flow resolver, group concurrency, update/upsert | planned |
+| M5a | Group concurrency: `GroupConcurrency` on fetch and work (default limit and tiers) with the post-commit give-back, `LocalGroupConcurrency` on work, wake-ups when a slot frees (see "Group concurrency" below) | done |
+| M5b | Pub/sub, dead letter redrive, flows and the flow resolver, update/upsert | planned |
 | M6 | Operations: monitoring statistics, `queue_stats`, instance registry, warnings table, RRULE, second precision | planned |
 
 ### Runtime fixes that the SQL does not carry
@@ -275,9 +276,25 @@ About half of pg-boss's 2026 concurrency fixes live in its JavaScript, not its S
 | The scheduler's lease holder reads its schedules again when a schedule is stored, changed or removed, instead of at the next claim (see D8) | abay | M4 |
 | Expiry and retention in batches, one transaction per batch | 12.38.0 | M3 |
 | A cron instance that lost the claim retries timed from the claimed row's age | #914 | M4 |
-| Group concurrency give-back loop, and a wake-up after a give-back | #976, #1023 | M5 |
-| Upsert as update, insert with `upsert_by_key`, update again | #942 | M5 |
+| Group concurrency give-back loop, and a wake-up after a give-back | #976, #1023 | M5a |
+| Wake local workers after a complete, cancel or delete on the client's own pool that freed a group or policy slot, and after a local group slot frees; the settle statements also send NOTIFY (see "What wakes a worker") | abay | M5a |
+| Upsert as update, insert with `upsert_by_key`, update again | #942 | M5b |
 | Periodic rebuild of bloated job indexes. Until this lands, Go-only deployments should schedule `REINDEX INDEX CONCURRENTLY` on the job indexes themselves | #876 | M6 |
+
+### Group concurrency (M5a)
+
+Ported from pg-boss 12.41.0:
+- The fetch statement's group shapes (`fetchNextJob`): the live `NOT EXISTS` probe for a default limit of 1 without tiers; otherwise the `MATERIALIZED` JSONB map of active counts, the pre-filter in `next`, `group_ranking` over `next` or over the singleton ranking's survivors, and the UPDATE through `ARRAY(SELECT ...)`. The limits and the tiers object are bind parameters, as is the ignore-groups array.
+- The give-back after the claim commits (`#fetch`, `#giveBack`, `getActiveGroupCounts`, `restoreJobs`): count the claimed groups, walk the batch from the end, restore what is past a limit without spending an attempt, retry ids one at a time on 23505 and keep the refused ones, refetch after a random 0 to 50 ms when everything went back (three attempts in all, not inside a caller's transaction), then NOTIFY and wake local workers.
+- Local group concurrency (`#trackLocalGroupStart`, `#getGroupsAtLocalCapacity`): in-memory counts, the saturated groups (at the largest limit of any tier) passed to the fetch as ignore-groups, and the excess restored before its handler starts, with no wake.
+- Validation (`attorney.ts`): limits at least 1, tier names non-empty, the two options exclusive, every local limit at most `LocalConcurrency`.
+
+abay additions:
+- Local counts are kept per `Work` call, shared by its workers. pg-boss keeps one per queue in the process.
+- A worker counts only the jobs it handed to its handler when it decides whether its batch was full, so a batch given back to a local limit does not make it fetch again at once.
+- On a caller's transaction each restore of the give-back runs in a savepoint (`pgdb.InTx` on its `Begin`), so a refused restore rolls back only that restore, the ids are retried one at a time as on abay's own pool, and the caller's transaction stays usable. pg-boss restores on the caller's transaction itself, where the first refusal aborts it. A caller's DB that cannot begin a savepoint gets the refusal back as an error.
+- When a local give-back fails, the jobs it was giving back are left out of the batch and the rest of the batch runs. pg-boss runs none of the batch. Jobs the policy refuses to take back run, as with the global give-back.
+- The slot-freeing wake-ups below. pg-boss wakes nobody when a slot frees: a job held back by a group limit or a policy waits for the next poll.
 
 ### What wakes a worker (M2)
 
@@ -290,10 +307,12 @@ Users of pg-boss name polling latency as its main cost: a job waits up to one po
 | Next-due timer | The last fetch saw a job whose `start_after` is in the future | One timer per worker, re-armed after each fetch (#969) |
 | Local fail, retry, resume | `Fail`, `FailByID`, a worker's fail or a supervisor expiry sweep on the client's own pool failed jobs; or `Retry` or `Resume` there moved jobs back to queued | The statements do not report which jobs were retried at once, retried later or dead lettered, so a fail wakes the queue's workers and those of the queue's dead letter queue (and of a job's own dead letter queue when the job was read with metadata). A worker that then finds nothing due reads the next due time and sets its timer. Not used on a caller's transaction |
 | NOTIFY on fail, retry, resume | The fail statements (`FailJobsByID`, `FailJobsByTimeout`, `FailJobsByHeartbeat`) send one transactional NOTIFY per queue with `notify` set that now holds a job due at once: the job's queue for a retry without delay, the dead letter queue for a copy. `RetryJobs` and `ResumeJobs` do the same for their queue. Gated as `InsertJobs` is (`start_after <= job_now()`) | abay addition: pg-boss 12.41.0 sends no NOTIFY from these statements. A retry with a delay sends nothing; the next-due timer or the next poll finds it |
+| Local slot freed (M5a) | `Complete`, `Cancel`, `DeleteJob` or their `ByID` variants, or a worker's completion, on the client's own pool settled a job with a `group_id` or a `singleton`, `stately` or `key_strict_fifo` policy (a delete counts only a job that was not completed or cancelled). The statements report this as a `freed` column. A fail already wakes the queue (above). With `LocalGroupConcurrency`, a handler that returns wakes the other workers of its `Work` call | abay addition. Not used on a caller's transaction. A completion wakes every worker of the queue in this process, as a NOTIFY does |
+| NOTIFY on slot freed (M5a) | `CompleteJobs`, `CancelJobs` and `DeleteJobsByID` send one NOTIFY for their queue, in the same statement, when a settled row frees a slot as above. They are built with the notify CTE only when the client's cached queue has `notify` set, as `InsertJobs` is, so a queue without `notify` runs the statement it ran before plus the `freed` column. The fail statements add the queue of a failed job that was active and had a `group_id` or a `singleton` or `stately` policy to `failNotified`, behind its live `queue.notify` join. A `key_strict_fifo` job still holds its key once failed, so its fail adds nothing | abay addition. A NOTIFY for a slot nobody waits for costs each listening instance one fetch per worker of the queue |
 
 A wake-up only makes the worker fetch sooner. It never carries the job, so a duplicate or late wake-up is harmless.
 
-Flows have a second source of delay: the resolver that releases the next step runs on an interval claim (5 seconds by default in pg-boss). Whether abay can shorten that without breaking the shared claim is decided in M5.
+Flows have a second source of delay: the resolver that releases the next step runs on an interval claim (5 seconds by default in pg-boss). Whether abay can shorten that without breaking the shared claim is decided in M5b.
 
 ### Positioning and documentation duties
 

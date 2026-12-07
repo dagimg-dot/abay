@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 )
 
@@ -121,6 +123,19 @@ type WorkOptions struct {
 	// HeartbeatRefresh is how often the worker touches the jobs of a batch that have a Heartbeat.
 	// Default half the smallest Heartbeat in the batch; positive.
 	HeartbeatRefresh time.Duration
+
+	// GroupConcurrency, when set, limits how many jobs of one concurrency group are active at once
+	// across every process, as FetchOptions.GroupConcurrency does for each fetch of these workers.
+	// It can exceed LocalConcurrency. Not with LocalGroupConcurrency.
+	GroupConcurrency *GroupLimit
+
+	// LocalGroupConcurrency, when set, limits how many jobs of one concurrency group the handlers of
+	// this Work call run at once, counted in memory. Each process enforces its own limit, so with
+	// several processes a group can run more jobs than the limit. A worker skips the groups at the
+	// largest limit of any tier, and gives a job claimed past its group's limit back before its
+	// handler starts, without spending an attempt. Each limit must not exceed LocalConcurrency. Not
+	// with GroupConcurrency.
+	LocalGroupConcurrency *GroupLimit
 }
 
 // workSpec is a validated WorkOptions.
@@ -130,6 +145,7 @@ type workSpec struct {
 	polling       time.Duration
 	notifyPolling time.Duration
 	hbRefresh     time.Duration
+	localGroups   *groupSpec
 }
 
 func (o WorkOptions) resolve() (workSpec, error) {
@@ -175,6 +191,26 @@ func (o WorkOptions) resolve() (workSpec, error) {
 	if s.hbRefresh < 0 {
 		return s, invalidArg("HeartbeatRefresh must be positive, got %s", s.hbRefresh)
 	}
+	if o.GroupConcurrency != nil && o.LocalGroupConcurrency != nil {
+		return s, invalidArg("GroupConcurrency and LocalGroupConcurrency cannot both be set")
+	}
+	var err error
+	if s.fetch.group, err = resolveGroupLimit("GroupConcurrency", o.GroupConcurrency); err != nil {
+		return s, err
+	}
+	if s.localGroups, err = resolveGroupLimit("LocalGroupConcurrency", o.LocalGroupConcurrency); err != nil {
+		return s, err
+	}
+	if g := s.localGroups; g != nil {
+		if g.def > s.concurrency {
+			return s, invalidArg("LocalGroupConcurrency.Default (%d) cannot exceed LocalConcurrency (%d)", g.def, s.concurrency)
+		}
+		for _, tier := range slices.Sorted(maps.Keys(g.tiers)) {
+			if limit := g.tiers[tier]; limit > s.concurrency {
+				return s, invalidArg("LocalGroupConcurrency.Tiers[%q] (%d) cannot exceed LocalConcurrency (%d)", tier, limit, s.concurrency)
+			}
+		}
+	}
 	return s, nil
 }
 
@@ -186,9 +222,16 @@ func (o WorkOptions) resolve() (workSpec, error) {
 // A worker is woken early by a Send or Insert of a due job on this client's own pool (not one made
 // in a caller's transaction), by a fail, Retry or Resume on this client's own pool that may have
 // made a job of the queue runnable (a fail also wakes the workers of the queue's dead letter
-// queue), by a NOTIFY for the queue (Config.ListenNotify), by a timer set for the earliest deferred
-// job its last fetch saw, and by ResumeQueue. Wake-ups only make it fetch sooner; polling alone is
-// enough for correctness.
+// queue), by a complete, cancel or delete there that freed a slot (of a job in a concurrency group,
+// or on a singleton, stately or key_strict_fifo queue), by a NOTIFY for the queue
+// (Config.ListenNotify), by a timer set for the earliest deferred job its last fetch saw, and by
+// ResumeQueue. Wake-ups only make it fetch sooner; polling alone is enough for correctness.
+//
+// GroupConcurrency limits the jobs of a group that run at once across every process, with the
+// give-back Fetch describes. LocalGroupConcurrency limits them within this Work call only, in
+// memory. Its workers skip the groups at the largest limit of any tier, and give back a job
+// claimed past its group's limit before its handler starts, without spending an attempt. A
+// handler that returns frees its group's slot and wakes the call's other workers.
 //
 // The queue must exist and the client must be started (ErrNotStarted otherwise). ctx bounds only
 // this call; the workers run until OffWork or Stop. The returned id names every worker of the call

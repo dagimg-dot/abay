@@ -71,6 +71,11 @@ type settleCall struct {
 //
 // output is any value encoding/json can marshal. A JSON object is stored as it is, null as no
 // output, and anything else as {"value": ...}; an error is stored as {"name", "message"}.
+//
+// Completing a job of a concurrency group, or of a singleton, stately or key_strict_fifo queue,
+// frees a slot another job may be waiting for. On a queue with Notify set the call then sends a
+// NOTIFY, committed with it, and on abay's own pool it also wakes this process's workers of the
+// queue. Cancel and DeleteJob do the same.
 func (c *Client) Complete(ctx context.Context, name string, jobs []*Job, output any, opts CompleteOptions) (SettleResult, error) {
 	return c.settleJobs(ctx, settleComplete, name, jobs, output, opts.DB, opts.IncludeQueued)
 }
@@ -201,7 +206,9 @@ func notSettled(op, name string, ids []string, res SettleResult) error {
 }
 
 // runSettle runs one settle statement and, for a delete on abay's own pool, takes the deleted jobs
-// off the queue's cached counts.
+// off the queue's cached counts. On abay's own pool it wakes this process's workers of the queue
+// after a fail, and after a complete, cancel or delete that may have freed a slot: of a job in a
+// concurrency group, or of a singleton, stately or key_strict_fifo queue (abay addition).
 func (c *Client) runSettle(ctx context.Context, call settleCall) (SettleResult, error) {
 	res := SettleResult{Requested: len(call.ids)}
 	rt, err := c.runtime()
@@ -217,40 +224,52 @@ func (c *Client) runSettle(ctx context.Context, call settleCall) (SettleResult, 
 	args := []any{call.name, call.ids}
 	switch call.kind {
 	case settleComplete:
-		sql = plans.CompleteJobs(s, q.Table, call.includeQueued, fenced)
+		sql = plans.CompleteJobs(s, q.Table, call.includeQueued, fenced, q.Notify)
 		args = append(args, call.output)
 	case settleFail:
 		sql = plans.FailJobsByID(s, q.Table, fenced)
 		args = append(args, call.output)
 	case settleCancel:
-		sql = plans.CancelJobs(s, q.Table, fenced)
+		sql = plans.CancelJobs(s, q.Table, fenced, q.Notify)
 	case settleTouch:
 		sql = plans.TouchJobs(s, q.Table, fenced)
 	case settleDelete:
-		sql = plans.DeleteJobsByID(s, q.Table, fenced)
+		sql = plans.DeleteJobsByID(s, q.Table, fenced, q.Notify)
 	}
 	if fenced {
 		args = append(args, plans.AttemptPairs(call.ids, call.tries))
 	}
 	db := rt.db(call.db)
 	var count int64
-	if call.kind == settleDelete {
+	var freed bool
+	switch call.kind {
+	case settleDelete:
 		var retained int
-		if err := db.QueryRow(ctx, sql, args...).Scan(&count, &res.Settled, &retained); err != nil {
+		if err := db.QueryRow(ctx, sql, args...).Scan(&count, &res.Settled, &retained, &freed); err != nil {
 			return res, err
 		}
 		res.Affected = int(count)
 		c.reduceRetained(ctx, rt, call.db, call.name, retained, retained)
-		return res, nil
+	case settleComplete, settleCancel:
+		if err := db.QueryRow(ctx, sql, args...).Scan(&count, &res.Settled, &freed); err != nil {
+			return res, err
+		}
+		res.Affected = int(count)
+	default:
+		if err := db.QueryRow(ctx, sql, args...).Scan(&count, &res.Settled); err != nil {
+			return res, err
+		}
+		res.Affected = int(count)
 	}
-	if err := db.QueryRow(ctx, sql, args...).Scan(&count, &res.Settled); err != nil {
-		return res, err
-	}
-	res.Affected = int(count)
-	if call.kind == settleFail && res.Affected > 0 && call.db == nil {
-		// On a caller's transaction the jobs are not visible until it commits; the NOTIFY the
-		// statement sends on a notify queue wakes workers then.
-		c.workers.failed(q, call.jobs)
+	// On a caller's transaction the jobs are not visible until it commits; the NOTIFY the statement
+	// sends on a notify queue wakes workers then.
+	if call.db == nil {
+		switch {
+		case call.kind == settleFail && res.Affected > 0:
+			c.workers.failed(q, call.jobs)
+		case freed:
+			c.workers.wakeQueue(q.Name)
+		}
 	}
 	return res, nil
 }
@@ -339,9 +358,9 @@ func (c *Client) wakeMoved(callerDB DB, queue string, affected int) {
 }
 
 // restore gives claimed jobs back to created without spending an attempt (pg-boss's internal
-// restore()). It is for jobs claimed but not yet handed to a handler, such as a group concurrency
-// give-back. A policy index can refuse a job its way back, which fails the call with a unique
-// violation.
+// restore()). It is for jobs claimed but not yet handed to a handler. The group concurrency
+// give-back runs the same statement through giveBack. A policy index can refuse a job its way back,
+// which fails the call with a unique violation.
 func (c *Client) restore(ctx context.Context, name string, ids []string, db DB) error {
 	ids, err := canonicalIDs("restore", ids)
 	if err != nil {

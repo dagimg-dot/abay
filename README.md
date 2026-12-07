@@ -13,6 +13,7 @@ abay is pre-release. See [Status](#status).
 - [Requirements and install](#requirements-and-install)
 - [Quick start](#quick-start)
 - [Core concepts](#core-concepts)
+- [Group concurrency](#group-concurrency)
 - [Scheduling](#scheduling)
 - [Creating jobs from SQL](#creating-jobs-from-sql)
 - [Delivery guarantees](#delivery-guarantees)
@@ -290,6 +291,34 @@ if errors.Is(err, abay.ErrNotSettled) {
 
 **Attempt fencing.** A fetched `*Job` carries the attempt it was fetched at (`RetryCount`). `Complete`, `Fail`, `Cancel`, `Touch` and `DeleteJob` act only on that attempt. If the job expired, failed or was claimed again since, the call changes nothing for that job and returns an error wrapping `ErrNotSettled`, so inside your transaction you can roll back. The `ByID` variants (`CompleteByID`, `FailByID` and so on) act on whatever attempt is current and are not fenced. Fetching or settling inside your transaction works through `FetchOptions.DB` and the `DB` field of the settle options.
 
+## Group concurrency
+
+A group is a set of jobs that may only run a limited number at a time, such as the jobs of one tenant or one account. Put a job in a group with `SendOptions.Group` (from SQL, the `groupId` and `groupTier` keys). Jobs without a group are never limited.
+
+```go
+_, err := abayClient.Send(ctx, "reports", report, abay.SendOptions{
+	Group: &abay.Group{ID: "tenant-42", Tier: "enterprise"}, // Tier is optional
+})
+
+_, err = abayClient.WorkJob(ctx, "reports", renderReport, abay.WorkOptions{
+	LocalConcurrency: 10,
+	// At most one running job per tenant across every process; three for enterprise tenants.
+	GroupConcurrency: &abay.GroupLimit{Default: 1, Tiers: map[string]int{"enterprise": 3}},
+})
+```
+
+| Option | Limits the jobs of a group running | Counted |
+|---|---|---|
+| `GroupConcurrency` on `WorkOptions` or `FetchOptions` | across every process | in the database, at each fetch |
+| `LocalGroupConcurrency` on `WorkOptions` | in the workers of one `Work` call | in memory, with no extra statement |
+
+- A tier's limit applies to the jobs whose `Group.Tier` it names. Every other job of a group gets `Default`.
+- Limits are options of the call, not settings of the queue. Give every worker and fetch on the queue the same limits: a fetch without them ignores groups.
+- `GroupConcurrency`: fetches that run at the same moment cannot see each other's claims and can claim past a limit together. Each fetch counts its groups again once its claim has committed and gives the excess back before any handler sees it. A given-back job returns to created without spending an attempt. A `Fetch` inside your own transaction gives back inside it, each restore in a savepoint, so a restore the queue's policy refuses leaves your transaction usable. It cannot keep to the limit exactly, because other fetches do not see its claim until you commit. The limit may exceed `LocalConcurrency`.
+- `LocalGroupConcurrency`: each process keeps its own count, so with several processes a group can run more jobs at once than the limit. Each limit must not exceed `LocalConcurrency`. A job claimed past its group's limit goes back before its handler starts. The two options cannot be combined.
+- A batch can come back smaller than `BatchSize` while other groups have jobs waiting: a fetch looks at the first `BatchSize` jobs within the limits, in priority order, and keeps as many of each group as it has free slots.
+- Completing, failing, cancelling or deleting a job of a group frees its slot and wakes the workers waiting for it (see [Latency](#latency)).
+
 ## Scheduling
 
 Schedules are stored in the database. Every started client with `Config.Schedule` (the default) takes part: every `CronMonitorInterval` (30 seconds by default) each instance tries one claim, and the winner sends what is due for the whole deployment and holds a lease until the next claim. Each occurrence is sent at most once, because the statement that inserts its jobs also moves the schedule's cursor. A schedule you store, change or remove takes effect at once on the instance that holds the lease: the statement that writes it also sends a NOTIFY, and that instance reads its schedules again when it arrives (and right away when the write ran on its own pool). Without LISTEN (`ListenNotify` off on the lease holder), or when the notification is lost, the change takes effect at the next claim, up to `CronMonitorInterval` later. A schedule written in your transaction takes effect when it commits. Cron schedules at the default minute precision are evaluated at each claim, so they are sent up to `CronMonitorInterval` after their minute begins, as before.
@@ -458,6 +487,7 @@ Polling is what correctness depends on: an idle worker fetches every `WorkOption
 | Next-due timer | The worker's last fetch, or a local send, saw a job whose start time is in the future. One timer per worker. |
 | `ResumeQueue` | The queue was resumed after a pause. |
 | Fail, `Retry`, `Resume` | On abay's own pool: `Fail`, `FailByID`, a worker's fail or the supervisor's expiry sweep failed jobs of the queue (the workers of the queue and of its dead letter queue wake), or `Retry` or `Resume` made jobs runnable again. From any process, or your transaction at commit: the same statements send a NOTIFY for a queue with `Notify` set that now holds a job due at once, a retry without delay or a dead letter copy. |
+| A slot freed | A job that held a slot another job waits for was completed, cancelled, deleted, failed or expired: a job of a [group](#group-concurrency), or one of a `PolicySingleton`, `PolicyStately` or `PolicyKeyStrictFIFO` queue (a failed `PolicyKeyStrictFIFO` job still holds its key). On abay's own pool the queue's workers wake. From any process, or your transaction at commit: the statement sends a NOTIFY for a queue with `Notify` set. With `LocalGroupConcurrency`, a handler that returns also wakes the other workers of its `Work` call. |
 
 Measured by this project's tests on one development machine against a local database, with the notify polling interval at 30 seconds so that polling did not help. These are observations, not guarantees:
 
@@ -469,6 +499,7 @@ Measured by this project's tests on one development machine against a local data
 | A 250 ms interval schedule | handled about 1 ms after its grid instant typically, at most 9 ms |
 | A failed job retried without delay, or its dead letter copy | 2 to 95 ms after the fail, whether by `Fail` in the same process, by NOTIFY after a `Fail` in another client, or after a supervisor expiry sweep |
 | A failed job retried with a 1 second delay | picked up 1.01 s after the fail |
+| A job held back by a group limit or a singleton key, once the job holding the slot is completed, cancelled, deleted, failed or expired | 1 to 21 ms after the call, in the same process or by NOTIFY from another client |
 | A new 250 ms interval schedule, stored on the lease holder, by another client, or in a transaction | first job 10 to 185 ms after `ScheduleEvery` returned or the transaction committed (at the schedule's next grid instant), with the default 30 second claim interval |
 
 A retry with a delay sends no NOTIFY, because nothing can run yet: a worker woken by the fail in the same process reads the next due time and sets its timer, and other processes' workers find it at their next poll or through their own next-due timer. A dead letter queue named only on the job (`SendOptions.DeadLetter`), and not read back with the job, is not woken in the same process; its NOTIFY (with `Notify` set) or its next poll covers it.
@@ -525,7 +556,7 @@ Exactly one of `ConnString` and `Pool` must be set. Every other field is optiona
 | `OnError` | `func(error)` | nil | Receives errors from background work as `*abay.OpError`. Errors from method calls are returned instead. |
 | `OnWarning` | `func(Warning)` | nil | Receives warnings (`abay.Warning`). |
 
-A panic in `OnError` or `OnWarning` is recovered. Worker settings (`BatchSize`, `LocalConcurrency`, `PollingInterval`, `NotifyPollingInterval`, `HeartbeatRefresh`, priority bounds) are in `WorkOptions`, and queue settings in `QueueOptions`; see the package documentation.
+A panic in `OnError` or `OnWarning` is recovered. Worker settings (`BatchSize`, `LocalConcurrency`, `PollingInterval`, `NotifyPollingInterval`, `HeartbeatRefresh`, priority bounds, group limits) are in `WorkOptions`, and queue settings in `QueueOptions`; see the package documentation.
 
 ## Errors and warnings
 
@@ -584,7 +615,7 @@ What abay has that differs:
 - Schedules stored in the database, including interval schedules down to 100 ms, and `Leader` for in-process loops on one instance.
 - Wake-ups on local sends, NOTIFY and the next due time, so most jobs do not wait for a polling interval.
 
-What abay lacks: a web UI, workflows (flows), pub/sub, group concurrency limits, RRULE schedules, queue statistics, any production track record, and more than one maintainer.
+What abay lacks: a web UI, workflows (flows), pub/sub, RRULE schedules, queue statistics, any production track record, and more than one maintainer.
 
 Other free options with features River keeps in Pro include [Workhorse](https://github.com/stablemates/workhorse) (Apache-2.0, PostgreSQL, workers in several languages, young), [DBOS Transact](https://github.com/dbos-inc/dbos-transact-golang) (MIT, durable workflows and queues on your PostgreSQL) and, if you already run Redis, [asynq](https://github.com/hibiken/asynq) (which cannot enqueue in a transaction with your SQL data).
 

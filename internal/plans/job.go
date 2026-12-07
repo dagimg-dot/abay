@@ -300,15 +300,28 @@ type FetchOptions struct {
 	IncludeMetadata bool
 	// IgnoreStartAfter fetches jobs whose start_after is still in the future.
 	IgnoreStartAfter bool
-	// MinPriority and MaxPriority add priority bounds, bound in that order after $2.
+	// IgnoreGroups skips the jobs of the groups in a text[] parameter. Jobs without a group are
+	// never skipped. A worker's local group concurrency passes the groups it has saturated.
+	IgnoreGroups bool
+	// GroupConcurrency limits how many jobs of one group_id may be active at once. The default
+	// limit is an int parameter. Jobs without a group are not limited.
+	GroupConcurrency bool
+	// GroupTiers adds a parameter holding the JSON text of an object that maps group_tier to its
+	// limit, which applies instead of the default limit.
+	GroupTiers bool
+	// GroupLimitOne says the default limit is 1. Without GroupTiers that selects the shortcut: a
+	// live probe for an active job of the group instead of the map of active counts.
+	GroupLimitOne bool
+	// MinPriority and MaxPriority add priority bounds.
 	MinPriority bool
 	MaxPriority bool
 }
 
 // FetchNextJob claims up to $2 jobs of queue $1: they become active with started_on and
 // heartbeat_on set to now, and retry_count goes up by one when the job was started before. It
-// returns the claimed jobs as updated. With MinPriority, $3 is the lowest priority taken; with
-// MaxPriority the next parameter is the highest.
+// returns the claimed jobs as updated. The parameters after $2 are present only when their option
+// is set, in this order: IgnoreGroups, GroupConcurrency (the default limit), GroupTiers,
+// MinPriority, MaxPriority. The order follows pg-boss's buildFetchParams.
 //
 // Jobs are taken in priority, then creation order, which the job_i11 index serves without a sort.
 // FOR UPDATE SKIP LOCKED lets concurrent fetchers take disjoint rows, and a row claimed and
@@ -322,27 +335,82 @@ type FetchOptions struct {
 // caller treats it as an empty fetch. On a key_strict_fifo queue only the head of each key may be
 // taken (a retry job is always its key's head, since retry sorts after created), and only while no
 // other job of the key is active, retrying or failed.
+//
+// Group concurrency is pg-boss 12.41.0's. With a default limit of 1 and no tiers, a job whose group
+// has an active job is skipped by a live probe (job_i7 serves it). Otherwise the active jobs of
+// each group are counted once into a JSONB map, MATERIALIZED, and each candidate looks its group up
+// in it: a pre-filter in "next" drops groups already at their limit, and group_ranking keeps, per
+// group, only as many of the candidates as the group has free slots, in claim order. With a
+// singleton ranking the group ranking runs on its survivors. The UPDATE matches the survivors
+// through an uncorrelated ARRAY(...) InitPlan, so stale estimates cannot make Postgres run the
+// ranking once per job table row. The counts come from the statement's snapshot, so two fetches
+// that run at once can both take a group's last slot; the caller counts again after the claim
+// commits and gives the excess back (pg-boss manager.ts #fetch).
 func FetchNextJob(s string, o FetchOptions) string {
 	jobs := q(s, o.Table)
 	now := q(s, "job_now()")
 	keyStrictFIFO := o.Policy == PolicyKeyStrictFIFO
 	singletonPolicy := o.Policy == PolicySingleton || o.Policy == PolicyStately
 	singletonFetch := o.Limit > 1 && singletonPolicy
+	hasGroups := o.GroupConcurrency
+	singleGroup := hasGroups && !o.GroupTiers && o.GroupLimitOne
+	groupCounts := hasGroups && !singleGroup
 
 	n := 2
-	minParam, maxParam := "", ""
-	if o.MinPriority {
+	next := func() string {
 		n++
-		minParam = "$" + strconv.Itoa(n) + "::int"
+		return "$" + strconv.Itoa(n)
+	}
+	ignoreParam, defaultParam, tiersParam, minParam, maxParam := "", "", "", "", ""
+	if o.IgnoreGroups {
+		ignoreParam = next() + "::text[]"
+	}
+	if hasGroups {
+		defaultParam = next() + "::int"
+		if o.GroupTiers {
+			tiersParam = next() + "::text::jsonb"
+		}
+	}
+	if o.MinPriority {
+		minParam = next() + "::int"
 	}
 	if o.MaxPriority {
-		n++
-		maxParam = "$" + strconv.Itoa(n) + "::int"
+		maxParam = next() + "::int"
 	}
+	// groupLimit is unqualified on purpose: in "next" group_tier is j's, in group_filtered it is
+	// group_ranking's.
+	groupLimit := defaultParam
+	if o.GroupTiers {
+		groupLimit = "COALESCE((" + tiersParam + " ->> group_tier)::int, " + defaultParam + ")"
+	}
+	activeCount := "COALESCE(((SELECT counts FROM active_group_count_map) ->> j.group_id)::int, 0)"
 
 	selectCols := "j.id"
 	if singletonFetch {
-		selectCols += ", j.singleton_key, j.priority, j.created_on"
+		selectCols += ", j.singleton_key"
+	}
+	if hasGroups {
+		selectCols += ", j.group_id, j.group_tier"
+	}
+	if singletonFetch || hasGroups {
+		// The rankings pick jobs within a key or a group, so they need the order of next.
+		selectCols += ", j.priority, j.created_on"
+	}
+	if groupCounts {
+		selectCols += ", " + activeCount + " as active_cnt"
+	}
+
+	countsCTE := ""
+	if groupCounts {
+		countsCTE = `active_group_count_map AS MATERIALIZED (
+        SELECT COALESCE(jsonb_object_agg(group_id, active_cnt), '{}'::jsonb) as counts
+        FROM (
+          SELECT group_id, COUNT(*)::int as active_cnt
+          FROM ` + jobs + `
+          WHERE name = $1 AND state = '` + StateActive + `' AND group_id IS NOT NULL
+          GROUP BY group_id
+        ) active_groups
+      ), `
 	}
 
 	headsCTE := ""
@@ -395,11 +463,28 @@ func FetchNextJob(s string, o FetchOptions) string {
               AND COALESCE(singleton_probe.singleton_key, '') = COALESCE(j.singleton_key, '')
           )`)
 	}
+	if o.IgnoreGroups {
+		conds = append(conds, "(j.group_id IS NULL OR j.group_id <> ALL("+ignoreParam+"))")
+	}
 	if o.MinPriority {
 		conds = append(conds, "j.priority >= "+minParam)
 	}
 	if o.MaxPriority {
 		conds = append(conds, "j.priority <= "+maxParam)
+	}
+	switch {
+	case singleGroup:
+		conds = append(conds, `(j.group_id IS NULL
+            OR NOT EXISTS (
+              SELECT 1
+              FROM `+jobs+` active_group_probe
+              WHERE active_group_probe.name = $1
+                AND active_group_probe.state = '`+StateActive+`'
+                AND active_group_probe.group_id IS NOT NULL
+                AND active_group_probe.group_id = j.group_id
+            ))`)
+	case groupCounts:
+		conds = append(conds, "(j.group_id IS NULL\n            OR "+activeCount+" < "+groupLimit+")")
 	}
 
 	nextCTE := `
@@ -414,12 +499,55 @@ func FetchNextJob(s string, o FetchOptions) string {
 
 	singletonCTE, final, rankFilter := "", "next", ""
 	if singletonFetch {
+		carried := ""
+		if hasGroups {
+			carried = "priority, created_on, group_id, group_tier, "
+		}
+		if groupCounts {
+			carried += "active_cnt, "
+		}
 		singletonCTE = `, singleton_ranking AS (
-        SELECT id,
+        SELECT id, ` + carried + `
           row_number() OVER (PARTITION BY singleton_key ORDER BY priority desc, created_on) as singleton_rn
         FROM next
       )`
 		final, rankFilter = "singleton_ranking", "AND singleton_rn = 1"
+	}
+
+	groupCTEs := ""
+	if hasGroups {
+		source, singletonRN, survivors, activeCnt := "next", "", "", "0"
+		if singletonFetch {
+			source, singletonRN, survivors = "singleton_ranking", ", singleton_rn", "WHERE singleton_rn = 1"
+		}
+		if groupCounts {
+			activeCnt = "t.active_cnt"
+		}
+		groupCTEs = `,
+      group_ranking AS (
+        SELECT t.id
+          , t.group_id
+          , t.group_tier
+          ` + singletonRN + `
+          , ROW_NUMBER() OVER (PARTITION BY t.group_id ORDER BY t.priority desc, t.created_on) as group_rn
+          , ` + activeCnt + ` as active_cnt
+        FROM ` + source + ` t
+        ` + survivors + `
+      ),
+      group_filtered AS (
+        SELECT id FROM group_ranking
+        WHERE group_id IS NULL
+          OR (active_cnt + group_rn) <= ` + groupLimit + `
+      )`
+	}
+
+	// Without groups the UPDATE joins the last CTE. With groups it matches the survivors through an
+	// uncorrelated ARRAY InitPlan, and the singleton filter has already run in group_ranking.
+	source := "FROM " + final
+	match := "j.id = " + final + ".id"
+	if hasGroups {
+		source, rankFilter = "", ""
+		match = "j.id = ANY (ARRAY(SELECT id FROM group_filtered))"
 	}
 
 	cols := JobColumnsMin
@@ -429,18 +557,35 @@ func FetchNextJob(s string, o FetchOptions) string {
 	return `
       WITH
       ` + headsCTE + `
+      ` + countsCTE + `
       ` + nextCTE + `
       ` + singletonCTE + `
+      ` + groupCTEs + `
       UPDATE ` + jobs + ` j SET
         state = '` + StateActive + `',
         started_on = ` + now + `,
         heartbeat_on = ` + now + `,
         retry_count = CASE WHEN started_on IS NOT NULL THEN retry_count + 1 ELSE retry_count END
-      FROM ` + final + `
-      WHERE name = $1 AND j.id = ` + final + `.id
+      ` + source + `
+      WHERE name = $1 AND ` + match + `
       ` + rankFilter + `
       RETURNING j.` + cols + `
     `
+}
+
+// GetActiveGroupCounts counts the active jobs of queue $1 in each group of $2 (text[]), as rows of
+// group_id and "count". Groups with no active job have no row. job_i7 serves it. A fetch with group
+// concurrency runs it after its claim committed, to find what it claimed past a limit (pg-boss
+// getActiveGroupCounts).
+func GetActiveGroupCounts(s, table string) string {
+	return `
+    SELECT group_id, COUNT(*)::int AS count
+    FROM ` + q(s, table) + `
+    WHERE name = $1
+      AND state = '` + StateActive + `'
+      AND group_id = ANY($2::text[])
+    GROUP BY group_id
+  `
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -489,8 +634,8 @@ func CanonicalUUID(id string) (string, bool) {
 // ---------------------------------------------------------------------------------------------
 // Settle
 
-// settledCountAndIds is the tail of every settle statement: how many rows the mutation touched
-// ("count") and which ("ids").
+// settledCountAndIds is the tail of the fail and touch statements: how many rows the mutation
+// touched ("count") and which ("ids"). Complete, cancel and delete end with settledFreed.
 const settledCountAndIds = "SELECT COUNT(*), COALESCE(array_agg(id), '{}'::uuid[]) AS ids FROM results"
 
 // retentionWindow is a job's retention window, keepUntil - startAfter, as a number of seconds.
@@ -507,12 +652,44 @@ func retainedOn(s string) string {
 	return `(SELECT retained_on FROM ` + q(s, "queue") + ` WHERE name = $1)`
 }
 
+// slotPolicies are the policies whose fetch holds a key's jobs back while another job of the key
+// holds a slot: an active job for singleton and stately, an active, retry or failed one for
+// key_strict_fifo.
+const slotPolicies = `('` + PolicySingleton + `', '` + PolicyStately + `', '` + PolicyKeyStrictFIFO + `')`
+
+// freesSlot is true for a settled job row whose settle can let a fetch claim a job it held back:
+// one in a concurrency group, or one of a policy in slotPolicies.
+const freesSlot = `(group_id IS NOT NULL OR policy IN ` + slotPolicies + `)`
+
+// slotNotified returns, with notify, the "notified" CTE of CompleteJobs, CancelJobs and
+// DeleteJobsByID and the clause that makes their final SELECT reference it: one pg_notify for queue
+// $1 when a settled row ("results", with its "frees" column) may have freed a slot. Without notify
+// both are empty. The caller passes the queue's cached notify setting, as it does to InsertJobs. abay
+// addition: pg-boss 12.41.0 sends no NOTIFY when a job is settled, so a job held back by a group
+// limit or a policy waits for the next poll.
+func slotNotified(s string, notify bool) (cte, ref string) {
+	if !notify {
+		return "", ""
+	}
+	return `,
+    notified AS (
+      SELECT pg_notify(` + schema.NotifyChannelSQL(s) + `, $1::text)
+      FROM results WHERE frees LIMIT 1
+    )`, notifiedRef
+}
+
+// settledFreed is settledCountAndIds plus "freed": whether a settled row may have freed a slot, so
+// the caller wakes this process's workers.
+const settledFreed = "SELECT COUNT(*), COALESCE(array_agg(id), '{}'::uuid[]) AS ids, COALESCE(bool_or(frees), false) AS freed FROM results"
+
 // CompleteJobs completes jobs: active ones, or with includeQueued created, retry and active ones,
 // which also clears blocked and pending_dependencies (a flow child completed by hand). $1 is the
 // queue name, $2 the ids (uuid[]), $3 the output as JSON text or NULL, and with fenced $4 the
-// attempt pairs. It returns "count" and "ids". Dependents are released by the background flow
-// resolver, not here, so completion does not scale with partition count.
-func CompleteJobs(s, table string, includeQueued, fenced bool) string {
+// attempt pairs. It returns "count", "ids" and "freed", true when a completed job had a group or a
+// policy in slotPolicies. With notify, such a job also sends one NOTIFY (slotNotified). Dependents
+// are released by the background flow resolver, not here, so completion does not scale with
+// partition count.
+func CompleteJobs(s, table string, includeQueued, fenced, notify bool) string {
 	blocked, pending, state := "blocked", "pending_dependencies", "state = '"+StateActive+"'"
 	if includeQueued {
 		blocked, pending, state = "false", "0", "state < '"+StateCompleted+"'"
@@ -521,6 +698,7 @@ func CompleteJobs(s, table string, includeQueued, fenced bool) string {
 	if fenced {
 		fence = attemptFence(4)
 	}
+	notified, ref := slotNotified(s, notify)
 	return `
     WITH results AS (
       UPDATE ` + q(s, table) + `
@@ -533,20 +711,22 @@ func CompleteJobs(s, table string, includeQueued, fenced bool) string {
         AND id = ANY($2::uuid[])
         AND ` + state + `
         ` + fence + `
-      RETURNING id
-    )
-    ` + settledCountAndIds + `
+      RETURNING id, ` + freesSlot + ` AS frees
+    )` + notified + `
+    ` + settledFreed + ref + `
   `
 }
 
 // CancelJobs cancels created, retry and active jobs. $1 is the queue name, $2 the ids, with fenced
-// $3 the attempt pairs. It returns "count" and "ids". Cancelling frees the job's throttle slot and
-// every policy slot.
-func CancelJobs(s, table string, fenced bool) string {
+// $3 the attempt pairs. It returns "count", "ids" and "freed", as CompleteJobs does, and with notify
+// sends a NOTIFY as CompleteJobs does. Cancelling frees the job's throttle slot and every policy
+// slot.
+func CancelJobs(s, table string, fenced, notify bool) string {
 	fence := ""
 	if fenced {
 		fence = attemptFence(3)
 	}
+	notified, ref := slotNotified(s, notify)
 	return `
     WITH results as (
       UPDATE ` + q(s, table) + `
@@ -556,9 +736,9 @@ func CancelJobs(s, table string, fenced bool) string {
         AND id = ANY($2::uuid[])
         AND state < '` + StateCompleted + `'
         ` + fence + `
-      RETURNING id
-    )
-    ` + settledCountAndIds + `
+      RETURNING id, ` + freesSlot + ` AS frees
+    )` + notified + `
+    ` + settledFreed + ref + `
   `
 }
 
@@ -665,25 +845,30 @@ func RetryJobs(s string) string {
 }
 
 // DeleteJobsByID deletes jobs in any state. $1 is the queue name, $2 the ids, with fenced $3 the
-// attempt pairs. It returns "count", "ids" and "retained", how many of the deleted jobs the queue's
-// retained_count held, which the caller takes off it with ReduceRetainedCount.
-func DeleteJobsByID(s, table string, fenced bool) string {
+// attempt pairs. It returns "count", "ids", "retained", how many of the deleted jobs the queue's
+// retained_count held, which the caller takes off it with ReduceRetainedCount, and "freed" as
+// CompleteJobs does. A deleted job frees a slot only when it was not completed or cancelled. With
+// notify it sends a NOTIFY as CompleteJobs does.
+func DeleteJobsByID(s, table string, fenced, notify bool) string {
 	fence := ""
 	if fenced {
 		fence = attemptFence(3)
 	}
+	notified, ref := slotNotified(s, notify)
 	return `
     WITH results as (
       DELETE FROM ` + q(s, table) + `
       WHERE name = $1
         AND id = ANY($2::uuid[])
         ` + fence + `
-      RETURNING id, state, completed_on
-    )
+      RETURNING id, state, completed_on,
+        (state NOT IN ('` + StateCompleted + `', '` + StateCancelled + `') AND ` + freesSlot + `) AS frees
+    )` + notified + `
     SELECT COUNT(*), COALESCE(array_agg(id), '{}'::uuid[]) AS ids,
       (COUNT(*) FILTER (WHERE state IN ('` + StateCompleted + `', '` + StateCancelled + `')
-        AND completed_on <= ` + retainedOn(s) + `))::int AS retained
-    FROM results
+        AND completed_on <= ` + retainedOn(s) + `))::int AS retained,
+      COALESCE(bool_or(frees), false) AS freed
+    FROM results` + ref + `
   `
 }
 
@@ -998,18 +1183,23 @@ func failJobsBody(s, table, where, output string, forceTerminal bool) string {
 
 // failNotified is the body of failJobsBody's "notified" CTE: one pg_notify per queue that has notify
 // set and now holds a job a fetch can claim at once, committed with the fail. That is the job's own
-// queue when a retry was re-inserted with a start_after that has already come (no retry delay), and
-// the dead letter queue when a copy was inserted there. A retry with a delay sends nothing; workers
-// find it through their next-due timer or their next poll. The gate is InsertJobs's
-// (start_after <= job_now()). The statement that ends the CTE chain must reference "notified", as
-// InsertJobs does, so Postgres evaluates it. abay addition: pg-boss 12.41.0 sends no NOTIFY when it
-// fails a job.
+// queue when a retry was re-inserted with a start_after that has already come (no retry delay), or
+// when an active job in a concurrency group, or of a singleton or stately queue, was failed and so
+// freed a slot, and the dead letter queue when a copy was inserted there. A key_strict_fifo job
+// frees nothing when it fails, since its retry or failed row still holds its key. A retry with a
+// delay sends nothing; workers find it through their next-due timer or their next poll. The gate is
+// InsertJobs's (start_after <= job_now()). The statement that ends the CTE chain must reference
+// "notified", as InsertJobs does, so Postgres evaluates it. abay addition: pg-boss 12.41.0 sends no
+// NOTIFY when it fails a job.
 func failNotified(s string) string {
 	now := q(s, "job_now()")
 	return `
       SELECT pg_notify(` + schema.NotifyChannelSQL(s) + `, n.name)
       FROM (
         SELECT name FROM retried_jobs WHERE state = '` + StateRetry + `' AND start_after <= ` + now + `
+        UNION
+        SELECT name FROM deleted_jobs WHERE state = '` + StateActive + `'
+          AND (group_id IS NOT NULL OR policy IN ('` + PolicySingleton + `', '` + PolicyStately + `'))
         UNION
         SELECT name FROM dlq_jobs WHERE start_after <= ` + now + `
       ) n

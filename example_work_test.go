@@ -7,6 +7,7 @@ import (
 	"log"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/dagimg-dot/abay"
 )
@@ -69,6 +70,75 @@ func ExampleClient_Work() {
 	// Output:
 	// inserted 25
 	// total size 325
+}
+
+// GroupConcurrency limits how many jobs of one group run at once, across every process that works
+// the queue. Here each tenant is a group: an enterprise tenant may run two reports at once, any
+// other tenant one. Jobs without a group are not limited.
+func ExampleClient_Work_groupConcurrency() {
+	url, schema, cleanup := exampleDB()
+	defer cleanup()
+	ctx := context.Background()
+
+	abayClient, err := abay.New(abay.Config{ConnString: url, Schema: schema})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := abayClient.Start(ctx); err != nil {
+		log.Fatal(err)
+	}
+	defer abayClient.Stop(ctx)
+
+	if err := abayClient.CreateQueue(ctx, "reports", abay.QueueOptions{}); err != nil {
+		log.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	running := map[string]int{}
+	most := map[string]int{}
+	var handled sync.WaitGroup
+	handled.Add(7)
+
+	_, err = abayClient.WorkJob(ctx, "reports", func(ctx context.Context, job *abay.Job) error {
+		defer handled.Done()
+		mu.Lock()
+		running[job.GroupID]++
+		most[job.GroupID] = max(most[job.GroupID], running[job.GroupID])
+		mu.Unlock()
+
+		time.Sleep(20 * time.Millisecond) // render the report
+
+		mu.Lock()
+		running[job.GroupID]--
+		mu.Unlock()
+		return nil
+	}, abay.WorkOptions{
+		LocalConcurrency: 4,
+		GroupConcurrency: &abay.GroupLimit{Default: 1, Tiers: map[string]int{"enterprise": 2}},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	send := func(n int, group abay.Group) {
+		for range n {
+			if _, err := abayClient.Send(ctx, "reports", nil, abay.SendOptions{Group: &group}); err != nil {
+				log.Fatal(err)
+			}
+		}
+	}
+	send(4, abay.Group{ID: "acme", Tier: "enterprise"})
+	send(3, abay.Group{ID: "globex"})
+	handled.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	fmt.Println("acme ran at most 2 at once:", most["acme"] <= 2)
+	fmt.Println("globex ran at most 1 at once:", most["globex"] <= 1)
+
+	// Output:
+	// acme ran at most 2 at once: true
+	// globex ran at most 1 at once: true
 }
 
 // WorkJob takes one job at a time. A handler error fails the job, and the queue's RetryLimit

@@ -31,6 +31,9 @@ type worker struct {
 	gen     *workerGen
 	spec    workSpec
 	handler WorkHandler
+	// local counts the running jobs of each group across the workers of this Work call, with
+	// LocalGroupConcurrency; nil without.
+	local *localGroups
 
 	// wake makes the next sleep end at once (pg-boss's beenNotified). hint carries a due time in
 	// hintAt for the next-due timer.
@@ -120,6 +123,7 @@ func (w *worker) run() {
 			continue
 		}
 		failures = 0
+		handled := jobs
 		if len(jobs) > 0 {
 			if w.gen.graceExpired() {
 				// The claim landed after Stop's grace ended (pg-boss #951): fail it rather than leave
@@ -127,12 +131,24 @@ func (w *worker) run() {
 				w.settle(settleFail, jobs, shutdownPendingOutput)
 				return
 			}
-			w.process(jobs)
+			if w.local != nil {
+				handled = w.startLocal(jobs)
+			}
+			if len(handled) > 0 {
+				w.process(handled)
+			}
+			if w.local != nil && w.local.end(handled) {
+				// A group slot of this Work call is free again: its other workers may skip that
+				// group no longer (abay addition).
+				w.m.notifyID(w.workID)
+			}
 		}
 		if w.stopping() {
 			return
 		}
-		if len(jobs) >= w.spec.fetch.limit {
+		// Jobs given back to a local group limit do not count: a batch of them is no reason to fetch
+		// again at once, and doing so would claim them again while their group is still busy.
+		if len(handled) >= w.spec.fetch.limit {
 			continue
 		}
 		pollAt := started.Add(w.interval())
@@ -233,11 +249,124 @@ func (w *worker) fetch() ([]*Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	jobs, err := rt.fetchers.get(w.queue).fetch(ctx, w.c, rt.pool, q, w.spec.fetch)
+	spec := w.spec.fetch
+	if w.local != nil {
+		spec.ignoreGroups = w.local.saturated()
+	}
+	jobs, err := rt.fetchers.get(w.queue).fetch(ctx, w.c, rt, nil, q, spec)
 	if h := w.m.hooks.afterFetch; h != nil {
 		h(w.queue, jobs)
 	}
 	return jobs, err
+}
+
+// localGroups counts the jobs of each group that the handlers of one Work call with
+// LocalGroupConcurrency are running. pg-boss keeps one such count per queue in the process
+// (manager.ts #localGroupActive); abay keeps one per Work call, shared by its workers.
+type localGroups struct {
+	limit *groupSpec
+
+	mu     sync.Mutex
+	active map[string]int
+}
+
+func newLocalGroups(limit *groupSpec) *localGroups {
+	return &localGroups{limit: limit, active: map[string]int{}}
+}
+
+// saturated returns the groups a fetch skips: those running as many jobs as the largest limit of
+// any tier. A group below that may still have room for a job of a higher tier, which the fetch
+// must be able to see (pg-boss #getGroupsAtLocalCapacity).
+func (l *localGroups) saturated() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for g, n := range l.active {
+		if n >= l.limit.max {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// start counts the jobs of a fetched batch that fit their group's limit, by their tier, and returns
+// them with the jobs that have no group as allowed. The rest are excess (pg-boss
+// #trackLocalGroupStart).
+func (l *localGroups) start(jobs []*Job) (allowed, excess []*Job) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, j := range jobs {
+		switch {
+		case j.GroupID == "":
+			allowed = append(allowed, j)
+		case l.active[j.GroupID] < l.limit.limit(j.GroupTier):
+			l.active[j.GroupID]++
+			allowed = append(allowed, j)
+		default:
+			excess = append(excess, j)
+		}
+	}
+	return allowed, excess
+}
+
+// add counts a job that runs past its group's limit: one the queue's policy would not take back.
+func (l *localGroups) add(j *Job) {
+	l.mu.Lock()
+	l.active[j.GroupID]++
+	l.mu.Unlock()
+}
+
+// end releases the jobs start or add counted, and reports whether any had a group.
+func (l *localGroups) end(jobs []*Job) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	freed := false
+	for _, j := range jobs {
+		if j.GroupID == "" {
+			continue
+		}
+		freed = true
+		if l.active[j.GroupID] <= 1 {
+			delete(l.active, j.GroupID)
+		} else {
+			l.active[j.GroupID]--
+		}
+	}
+	return freed
+}
+
+// startLocal applies LocalGroupConcurrency to a fetched batch and returns the jobs to hand to the
+// handler. Jobs past their group's limit go back to created without spending an attempt, before any
+// handler sees them. A job the queue's policy refuses to take back runs anyway, as with
+// GroupConcurrency. The give-back wakes no worker and sends no NOTIFY, as pg-boss's restore() does
+// not: the jobs went back because this process is busy with their group, so waking its own workers
+// would claim them again at once. Other processes find them at their next poll. When the give-back
+// fails, its jobs are not run: the restore may have committed. They stay active until they expire
+// if it did not.
+func (w *worker) startLocal(jobs []*Job) []*Job {
+	allowed, excess := w.local.start(jobs)
+	if len(excess) == 0 {
+		return allowed
+	}
+	ctx, cancel := w.gen.opCtx()
+	defer cancel()
+	rt := w.gen.rt
+	q, err := w.c.resolveQueue(ctx, rt, w.queue)
+	var given map[string]bool
+	if err == nil {
+		given, err = w.c.giveBack(ctx, rt.pool, false, q, jobIDList(excess))
+	}
+	if err != nil {
+		w.c.reportError(opError("work: give back", w.queue, err))
+		return allowed
+	}
+	for _, j := range excess {
+		if !given[j.ID] {
+			w.local.add(j)
+			allowed = append(allowed, j)
+		}
+	}
+	return allowed
 }
 
 // nextDue reads when the earliest deferred job of the queue becomes due (pg-boss #969), or the
@@ -554,7 +683,7 @@ func (w *worker) settleOnce(kind settleKind, jobs []*Job, output any) (SettleRes
 	var sql string
 	switch kind {
 	case settleComplete:
-		sql = plans.CompleteJobs(s, q.Table, false, true)
+		sql = plans.CompleteJobs(s, q.Table, false, true, q.Notify)
 		args = append(args, out)
 	case settleFail:
 		sql = plans.FailJobsByID(s, q.Table, true)
@@ -566,12 +695,22 @@ func (w *worker) settleOnce(kind settleKind, jobs []*Job, output any) (SettleRes
 	}
 	args = append(args, plans.AttemptPairs(ids, tries))
 	var count int64
-	if err := rt.pool.QueryRow(ctx, sql, args...).Scan(&count, &res.Settled); err != nil {
+	var freed bool
+	dest := []any{&count, &res.Settled}
+	if kind == settleComplete {
+		dest = append(dest, &freed)
+	}
+	if err := rt.pool.QueryRow(ctx, sql, args...).Scan(dest...); err != nil {
 		return res, err
 	}
 	res.Affected = int(count)
-	if kind == settleFail && res.Affected > 0 {
+	switch {
+	case kind == settleFail && res.Affected > 0:
 		w.m.failed(q, jobs)
+	case freed:
+		// A completed job of a group, or of a singleton, stately or key_strict_fifo queue, may let
+		// a job held back behind it run (abay addition).
+		w.m.wakeQueue(w.queue)
 	}
 	return res, notSettled(op, w.queue, ids, res)
 }

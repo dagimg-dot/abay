@@ -14,8 +14,9 @@ import (
 	"github.com/dagimg-dot/abay/internal/plans"
 )
 
-// Group puts a job in a concurrency group. The group is stored on the job, but group concurrency
-// limits are not implemented yet, so it has no effect on fetching.
+// Group puts a job in a concurrency group, such as a tenant or an account. A fetch or worker with
+// GroupConcurrency (or a worker with LocalGroupConcurrency) limits how many jobs of one group run at
+// once; without one, the group has no effect.
 type Group struct {
 	// ID names the group. Required.
 	ID string

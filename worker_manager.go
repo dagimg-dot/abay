@@ -46,6 +46,9 @@ type workerHooks struct {
 	afterFetch func(queue string, jobs []*Job)
 	// beforeSettle runs before each complete, fail or touch statement; an error replaces its result.
 	beforeSettle func(op string) error
+	// afterClaim runs after each claim statement of a fetch with group concurrency, Fetch's
+	// included, before the claim is counted for its give-back. attempt counts from 1.
+	afterClaim func(queue string, attempt int, jobs []*Job)
 }
 
 // workerManager is the component that owns the workers of a started client. Each Start creates a
@@ -226,6 +229,10 @@ func (m *workerManager) add(rt *runtime, queue string, spec workSpec, handler Wo
 	}
 	workID := newID()
 	ws := make([]*worker, spec.concurrency)
+	var local *localGroups
+	if spec.localGroups != nil {
+		local = newLocalGroups(spec.localGroups)
+	}
 	g.mu.Lock()
 	if !g.running {
 		g.mu.Unlock()
@@ -245,6 +252,7 @@ func (m *workerManager) add(rt *runtime, queue string, spec workSpec, handler Wo
 			gen:     g,
 			spec:    spec,
 			handler: handler,
+			local:   local,
 			wake:    make(chan struct{}, 1),
 			hint:    make(chan struct{}, 1),
 			stopCh:  make(chan struct{}),
