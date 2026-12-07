@@ -1,0 +1,585 @@
+package abay
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"runtime/debug"
+	"sync"
+	"time"
+
+	"github.com/dagimg-dot/abay/internal/pgdb"
+	"github.com/dagimg-dot/abay/internal/plans"
+)
+
+// dueSlack is added to a next-due timer so it fires after the job's start_after by the database's
+// clock, not a hair before it.
+const dueSlack = 5 * time.Millisecond
+
+// maxErrorBackoff caps the wait after repeated fetch failures (abay choice, the same cap as the
+// listener's and Start's retry backoff).
+const maxErrorBackoff = 30 * time.Second
+
+// worker is one fetch-handle-settle loop. It never fetches while a batch is being handled, so it
+// runs at most one batch at a time.
+type worker struct {
+	id, workID, queue string
+
+	c       *Client
+	m       *workerManager
+	gen     *workerGen
+	spec    workSpec
+	handler WorkHandler
+
+	// wake makes the next sleep end at once (pg-boss's beenNotified). hint carries a due time in
+	// hintAt for the next-due timer.
+	wake   chan struct{}
+	hint   chan struct{}
+	hintMu sync.Mutex
+	hintAt time.Time
+
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	done     chan struct{}
+}
+
+// notify is a non-blocking wake-up.
+func (w *worker) notify() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// dueHint records that a job becomes due at at, for the next-due timer.
+func (w *worker) dueHint(at time.Time) {
+	w.hintMu.Lock()
+	if w.hintAt.IsZero() || at.Before(w.hintAt) {
+		w.hintAt = at
+	}
+	w.hintMu.Unlock()
+	select {
+	case w.hint <- struct{}{}:
+	default:
+	}
+}
+
+func (w *worker) takeHint() (time.Time, bool) {
+	w.hintMu.Lock()
+	defer w.hintMu.Unlock()
+	at := w.hintAt
+	w.hintAt = time.Time{}
+	return at, !at.IsZero()
+}
+
+// clearWakeups drops the wake-ups and hints received so far. It runs right before a fetch, which
+// covers everything committed before it.
+func (w *worker) clearWakeups() {
+	select {
+	case <-w.wake:
+	default:
+	}
+	select {
+	case <-w.hint:
+	default:
+	}
+	w.takeHint()
+}
+
+func (w *worker) signalStop() { w.stopOnce.Do(func() { close(w.stopCh) }) }
+
+func (w *worker) stopping() bool {
+	select {
+	case <-w.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// run is the worker's loop: fetch, handle, settle, then fetch again at once when the batch was
+// full, or sleep until a wake-up, the next-due timer or the polling interval.
+func (w *worker) run() {
+	defer func() {
+		w.gen.remove(w)
+		close(w.done)
+		w.gen.wg.Done()
+	}()
+	failures := 0
+	for !w.stopping() {
+		started := time.Now()
+		w.clearWakeups()
+		jobs, err := w.fetch()
+		if err != nil {
+			if w.fetchFailed(err) {
+				return
+			}
+			failures++
+			w.sleep(time.Now().Add(errorBackoff(w.spec.polling, failures)), time.Time{})
+			continue
+		}
+		failures = 0
+		if len(jobs) > 0 {
+			if w.gen.graceExpired() {
+				// The claim landed after Stop's grace ended (pg-boss #951): fail it rather than leave
+				// it active until it expires.
+				w.settle(settleFail, jobs, shutdownPendingOutput)
+				return
+			}
+			w.process(jobs)
+		}
+		if w.stopping() {
+			return
+		}
+		if len(jobs) >= w.spec.fetch.limit {
+			continue
+		}
+		pollAt := started.Add(w.interval())
+		w.sleep(pollAt, w.nextDue())
+	}
+}
+
+// fetchFailed handles a failed fetch and reports whether the worker must end.
+func (w *worker) fetchFailed(err error) bool {
+	if w.gen.rt.ctx.Err() != nil {
+		return true // the runtime ended under a Stop that gave up waiting
+	}
+	if isQueueNotFound(err) {
+		w.c.warn(Warning{
+			Type:    WarningWorkerQueueDeleted,
+			Message: fmt.Sprintf("queue %s no longer exists; worker %s stopped", w.queue, w.id),
+			Data:    map[string]any{"type": WarningWorkerQueueDeleted, "queue": w.queue, "worker": w.id},
+		})
+		return true
+	}
+	if pgdb.IsUndefinedTable(err) || pgdb.IsCheckViolation(err) {
+		// The queue's table changed under the cache (deleted or created again elsewhere); the next
+		// fetch resolves it afresh, and finds it gone if it is.
+		ctx, cancel := w.gen.opCtx()
+		_ = w.c.reloadQueue(ctx, w.gen.rt, w.queue)
+		cancel()
+	}
+	w.c.reportError(opError("work: fetch", w.queue, err))
+	return false
+}
+
+// errorBackoff is the wait after the n-th fetch failure in a row: the polling interval, doubling,
+// up to maxErrorBackoff (or the polling interval when that is longer).
+func errorBackoff(polling time.Duration, n int) time.Duration {
+	limit := max(polling, maxErrorBackoff)
+	d := polling
+	for i := 1; i < n && d < limit; i++ {
+		d *= 2
+	}
+	return min(d, limit)
+}
+
+// interval is the polling interval now: the relaxed one while NOTIFY covers the queue.
+func (w *worker) interval() time.Duration {
+	if w.m.listening.Load() {
+		if q, ok := w.gen.rt.queues.get(w.queue); ok && q.Notify {
+			return w.spec.notifyPolling
+		}
+	}
+	return w.spec.polling
+}
+
+// sleep waits until pollAt, until dueAt when that is earlier and set, until a wake-up or until
+// the worker stops. A due hint that arrives meanwhile can move the wait earlier, never later.
+func (w *worker) sleep(pollAt, dueAt time.Time) {
+	target := pollAt
+	if !dueAt.IsZero() && dueAt.Before(target) {
+		target = dueAt
+	}
+	d := time.Until(target)
+	if d <= 0 {
+		return
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case <-w.wake:
+			return
+		case <-timer.C:
+			return
+		case <-w.hint:
+			if at, ok := w.takeHint(); ok && at.Before(target) {
+				target = at
+				d := time.Until(target)
+				if d <= 0 {
+					return
+				}
+				timer.Reset(d)
+			}
+		}
+	}
+}
+
+// fetch claims the next batch on the client's pool.
+func (w *worker) fetch() ([]*Job, error) {
+	if h := w.m.hooks.beforeFetch; h != nil {
+		if err := h(w.queue); err != nil {
+			return nil, err
+		}
+	}
+	ctx, cancel := w.gen.opCtx()
+	defer cancel()
+	rt := w.gen.rt
+	q, err := w.c.resolveQueue(ctx, rt, w.queue)
+	if err != nil {
+		return nil, err
+	}
+	jobs, err := rt.fetchers.get(w.queue).fetch(ctx, w.c, rt.pool, q, w.spec.fetch)
+	if h := w.m.hooks.afterFetch; h != nil {
+		h(w.queue, jobs)
+	}
+	return jobs, err
+}
+
+// nextDue reads when the earliest deferred job of the queue becomes due (pg-boss #969), or the
+// zero time when there is none or the read failed (the fetch reports database trouble).
+func (w *worker) nextDue() time.Time {
+	rt := w.gen.rt
+	q, ok := rt.queues.get(w.queue)
+	if !ok {
+		return time.Time{}
+	}
+	ctx, cancel := w.gen.opCtx()
+	defer cancel()
+	var ms *float64
+	if err := rt.pool.QueryRow(ctx, plans.NextDueDelay(w.c.cfg.schema, q.Table), w.queue).Scan(&ms); err != nil || ms == nil {
+		return time.Time{}
+	}
+	return time.Now().Add(time.Duration(*ms*float64(time.Millisecond)) + dueSlack)
+}
+
+// batchKey is the context key holding a handler call's *batch.
+type batchKey struct{}
+
+// batch is one handler call and the claims it holds.
+type batch struct {
+	w    *worker
+	jobs []*Job
+
+	ctx    context.Context // the handler's context, carrying the batch
+	cancel context.CancelCauseFunc
+	// returned is closed when the handler has returned.
+	returned chan struct{}
+	jobCtx   map[*Job]context.Context
+	jobEnd   map[*Job]context.CancelCauseFunc
+
+	mu     sync.Mutex
+	lost   map[*Job]bool
+	output json.RawMessage
+}
+
+// held returns the jobs whose claim no heartbeat has found gone.
+func (b *batch) held() []*Job {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]*Job, 0, len(b.jobs))
+	for _, j := range b.jobs {
+		if !b.lost[j] {
+			out = append(out, j)
+		}
+	}
+	return out
+}
+
+// loseClaim cancels a job whose claim is gone, and the whole handler once no claim is left.
+func (b *batch) loseClaim(j *Job) {
+	b.mu.Lock()
+	b.lost[j] = true
+	all := len(b.lost) == len(b.jobs)
+	b.mu.Unlock()
+	b.jobEnd[j](ErrClaimLost)
+	if all {
+		b.cancel(ErrClaimLost)
+	}
+}
+
+func (b *batch) outputValue() any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.output == nil {
+		return nil
+	}
+	return b.output
+}
+
+// call runs the handler, turning a panic into a *PanicError.
+func (b *batch) call() (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = &PanicError{Value: r, Stack: string(debug.Stack())}
+		}
+	}()
+	return b.w.handler(b.ctx, b.jobs)
+}
+
+// process runs one batch through the handler and settles it.
+func (w *worker) process(jobs []*Job) {
+	timeout := time.Second
+	for _, j := range jobs {
+		timeout = max(timeout, j.ExpireIn)
+	}
+	base, cancel := context.WithCancelCause(context.Background())
+	defer cancel(context.Canceled)
+	hctx, cancelDeadline := context.WithDeadlineCause(base, time.Now().Add(timeout), ErrHandlerTimeout)
+	defer cancelDeadline()
+	b := &batch{
+		w:        w,
+		jobs:     jobs,
+		cancel:   cancel,
+		jobCtx:   make(map[*Job]context.Context, len(jobs)),
+		jobEnd:   make(map[*Job]context.CancelCauseFunc, len(jobs)),
+		lost:     map[*Job]bool{},
+		returned: make(chan struct{}),
+	}
+	b.ctx = context.WithValue(hctx, batchKey{}, b)
+	for _, j := range jobs {
+		jc, end := context.WithCancelCause(b.ctx)
+		b.jobCtx[j], b.jobEnd[j] = jc, end
+		defer end(context.Canceled)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		err := b.call()
+		close(b.returned)
+		done <- err
+	}()
+	stopHeartbeat := w.startHeartbeat(b)
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	var herr error
+	finished := false
+	select {
+	case herr = <-done:
+		finished = true
+	case <-timer.C:
+		herr = fmt.Errorf("handler execution exceeded %s", timeout)
+		cancel(ErrHandlerTimeout)
+	case <-w.gen.grace:
+		select {
+		case herr = <-done:
+			finished = true
+		default:
+			// Stop's grace is over: fail what is held before cancelling, so the handler's own
+			// completion finds nothing to settle, then wait for the handler to see its
+			// cancellation, until Stop gives up on it (StopHandlerWait, or its context ends).
+			stopHeartbeat()
+			if held := b.held(); len(held) > 0 {
+				w.settle(settleFail, held, shutdownActiveOutput)
+			}
+			w.gen.cancelledByStop(b)
+			cancel(ErrShutdown)
+			select {
+			case <-done:
+			case <-w.gen.hard:
+			}
+			return
+		}
+	}
+	stopHeartbeat()
+
+	if held := b.held(); len(held) > 0 {
+		if herr == nil {
+			w.settle(settleComplete, held, b.outputValue())
+		} else {
+			w.settle(settleFail, held, herr)
+		}
+	}
+	if finished {
+		return
+	}
+	select {
+	case <-done:
+		return
+	default:
+	}
+	// The handler ignored its cancellation (pg-boss #555). Its jobs are failed, but this worker
+	// fetches nothing until it returns, so LocalConcurrency stays a bound on running handlers and the
+	// worker does not fetch the retry of the job it is still running. Stopping the worker ends the
+	// wait.
+	ids := jobIDList(jobs)
+	w.c.warn(Warning{
+		Type: WarningHandlerOverrun,
+		Message: fmt.Sprintf("a handler on queue %s is still running after exceeding %s. Its jobs were failed and its "+
+			"context cancelled, and this worker fetches nothing until it returns. Return when ctx is done.", w.queue, timeout),
+		Data: map[string]any{
+			"type": WarningHandlerOverrun, "queue": w.queue, "worker": w.id, "jobs": ids,
+			"expireInSeconds": int(timeout / time.Second),
+		},
+	})
+	select {
+	case <-done:
+	case <-w.stopCh:
+	case <-w.gen.hard:
+	}
+}
+
+// startHeartbeat touches the batch's jobs while the handler runs when any of them has a Heartbeat,
+// and cancels a job whose claim the touch finds gone (pg-boss #925). The returned function stops it
+// and waits for a touch in flight.
+func (w *worker) startHeartbeat(b *batch) func() {
+	var smallest time.Duration
+	for _, j := range b.jobs {
+		if j.Heartbeat != nil && *j.Heartbeat > 0 && (smallest == 0 || *j.Heartbeat < smallest) {
+			smallest = *j.Heartbeat
+		}
+	}
+	if smallest == 0 {
+		return func() {}
+	}
+	every := w.spec.hbRefresh
+	if every == 0 {
+		every = smallest / 2
+	}
+	stop := make(chan struct{})
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		ticker := time.NewTicker(every)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+			}
+			held := b.held()
+			if len(held) == 0 {
+				return
+			}
+			res, err := w.settleOnce(settleTouch, held, nil)
+			if err != nil && !isNotSettled(err) {
+				// A touch that could not run says nothing about the claims.
+				w.c.reportError(opError("work: touch", w.queue, err))
+				continue
+			}
+			touched := make(map[string]bool, len(res.Settled))
+			for _, id := range res.Settled {
+				touched[id] = true
+			}
+			for _, j := range held {
+				if id, _ := plans.CanonicalUUID(j.ID); !touched[id] {
+					b.loseClaim(j)
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(stop)
+			<-ended
+		})
+	}
+}
+
+func isNotSettled(err error) bool { return errors.Is(err, ErrNotSettled) }
+
+// settle completes or fails jobs, fenced to their fetched attempt. A transient failure is run
+// again after each of m.settleDelays, which is safe only because the statement is fenced (pg-boss
+// 12.40.0). Jobs left unsettled were re-claimed or expired: a warning, not a failure. A settle that
+// still fails goes to OnError, and the jobs are left to expire.
+func (w *worker) settle(kind settleKind, jobs []*Job, output any) {
+	op := settleOps[kind]
+	for attempt := 0; ; attempt++ {
+		res, err := w.settleOnce(kind, jobs, output)
+		if err == nil {
+			return
+		}
+		var ns *NotSettledError
+		if errors.As(err, &ns) {
+			// After a retry, a short count most likely means the first run landed before its
+			// connection dropped.
+			if attempt == 0 {
+				w.c.warn(Warning{
+					Type: WarningJobNotSettled,
+					Message: fmt.Sprintf("worker %s could not %s %d of %d jobs of queue %s: they expired or were claimed "+
+						"again while the handler ran", w.id, op, len(ns.Missing), res.Requested, w.queue),
+					Data: map[string]any{"type": WarningJobNotSettled, "queue": w.queue, "worker": w.id, "op": op, "jobs": ns.Missing},
+				})
+			}
+			return
+		}
+		if attempt < len(w.m.settleDelays) && IsTransient(err) {
+			t := time.NewTimer(w.m.settleDelays[attempt])
+			select {
+			case <-t.C:
+				continue
+			case <-w.gen.hard:
+				t.Stop()
+			}
+		}
+		w.c.reportError(opError("work: "+op, w.queue, err))
+		return
+	}
+}
+
+// settleOnce runs one fenced complete, fail or touch on the runtime's pool. It works while Stop
+// is in progress, when the client's public methods already return ErrNotStarted.
+func (w *worker) settleOnce(kind settleKind, jobs []*Job, output any) (SettleResult, error) {
+	op := settleOps[kind]
+	if h := w.m.hooks.beforeSettle; h != nil {
+		if err := h(op); err != nil {
+			return SettleResult{Requested: len(jobs)}, err
+		}
+	}
+	ids, tries, err := attempts(op, jobs)
+	if err != nil {
+		return SettleResult{}, err
+	}
+	out, err := settleOutput(kind, output)
+	if err != nil {
+		return SettleResult{}, err
+	}
+	res := SettleResult{Requested: len(ids)}
+	ctx, cancel := w.gen.opCtx()
+	defer cancel()
+	rt := w.gen.rt
+	q, err := w.c.resolveQueue(ctx, rt, w.queue)
+	if err != nil {
+		return res, err
+	}
+	s := w.c.cfg.schema
+	args := []any{w.queue, ids}
+	var sql string
+	switch kind {
+	case settleComplete:
+		sql = plans.CompleteJobs(s, q.Table, false, true)
+		args = append(args, out)
+	case settleFail:
+		sql = plans.FailJobsByID(s, q.Table, true)
+		args = append(args, out)
+	case settleTouch:
+		sql = plans.TouchJobs(s, q.Table, true)
+	default:
+		return res, fmt.Errorf("abay: worker cannot %s", op)
+	}
+	args = append(args, plans.AttemptPairs(ids, tries))
+	var count int64
+	if err := rt.pool.QueryRow(ctx, sql, args...).Scan(&count, &res.Settled); err != nil {
+		return res, err
+	}
+	res.Affected = int(count)
+	if kind == settleFail && res.Affected > 0 {
+		w.m.failed(q, jobs)
+	}
+	return res, notSettled(op, w.queue, ids, res)
+}
+
+func jobIDList(jobs []*Job) []string {
+	out := make([]string, len(jobs))
+	for i, j := range jobs {
+		out[i] = j.ID
+	}
+	return out
+}

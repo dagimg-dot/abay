@@ -1,0 +1,256 @@
+package abay
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/dagimg-dot/abay/internal/schema"
+	"github.com/dagimg-dot/abay/internal/supervisor"
+	"github.com/dagimg-dot/abay/internal/timekeeper"
+)
+
+// Ptr returns a pointer to v, for the optional settings whose unset state differs from their zero
+// value, for example QueueOptions{RetryLimit: abay.Ptr(0)}.
+func Ptr[T any](v T) *T { return &v }
+
+// Config configures a Client. Exactly one of ConnString and Pool must be set. Every other field is
+// optional; its zero value selects the default documented on it, which is pg-boss's default unless
+// the field says otherwise.
+type Config struct {
+	// ConnString is a PostgreSQL connection string in any form pgxpool.ParseConfig accepts. abay
+	// creates its own pool from it at Start and closes that pool at Stop. Pool settings such as
+	// pool_max_conns go in the string.
+	ConnString string
+
+	// Pool is a caller-owned pool used instead of ConnString. abay never closes it.
+	Pool *pgxpool.Pool
+
+	// Schema is the PostgreSQL schema holding abay's tables and SQL functions. Default "abay". A bare name may hold
+	// only letters, digits and underscores, must not start with a digit, and is folded to lower
+	// case. Write it in double quotes, for example `"My-Schema"`, to use it verbatim. At most 50
+	// bytes.
+	Schema string
+
+	// Migrate lets Start install the schema when it is missing and upgrade an older abay schema to
+	// SchemaVersion, step by step under the install lock. Default true. When false, Start only
+	// checks that SchemaVersion is installed and fails otherwise (ErrSchemaNotInstalled,
+	// ErrSchemaTooOld). A schema newer than SchemaVersion, including any schema created by pg-boss,
+	// is refused with ErrSchemaTooNew either way.
+	Migrate *bool
+
+	// CreateSchema lets the install run CREATE SCHEMA IF NOT EXISTS. Default true. When false the
+	// schema must already exist.
+	CreateSchema *bool
+
+	// AllowSchemaCaseVariant installs into Schema even when a schema whose name differs only by
+	// case already holds an abay install. Default false, which refuses with ErrSchemaCaseVariant.
+	AllowSchemaCaseVariant bool
+
+	// Supervise runs the background supervisor (expiry, heartbeat failure, retention) in this
+	// process. Default true. Instances coordinate through claims in the database, so it is safe
+	// to leave on everywhere; turn it off on instances that should not do this work.
+	Supervise *bool
+
+	// Schedule runs the scheduler (cron and interval schedules) in this process. Default true.
+	// Instances coordinate through a claim in the database, so each occurrence is sent once.
+	Schedule *bool
+
+	// SuperviseInterval is how often the supervisor runs a pass. Default 60s; 1s to 24h.
+	SuperviseInterval time.Duration
+
+	// MonitorInterval is how often each queue is monitored for expired and heartbeat-lost jobs.
+	// Default 60s; 1s to 24h. A queue is monitored at most once per SuperviseInterval.
+	MonitorInterval time.Duration
+
+	// MaintenanceInterval is how often each queue's retention is enforced. Default 24h; 1s to 24h.
+	MaintenanceInterval time.Duration
+
+	// SlowQueryWarning is how long one supervisor statement (a claim, or one batch of an expiry or
+	// retention sweep) may take before the supervisor emits a WarningSlowQuery warning naming it.
+	// It applies to background and manual (Client.Supervise) passes. Default 30s
+	// (DefaultSlowQueryWarning); at least 1s. pg-boss calls it warningSlowQuerySeconds.
+	SlowQueryWarning time.Duration
+
+	// QueueCacheInterval is how often the in-memory queue cache is reloaded from the database.
+	// Default 60s; 1s to 24h.
+	QueueCacheInterval time.Duration
+
+	// CronMonitorInterval is how often each instance tries the scheduler's claim, and how long a
+	// won claim's lease lasts: the instance holding it evaluates every schedule for the whole
+	// deployment, ticks the second-precision and interval schedules while the lease lasts, and the
+	// next holder takes over within this interval. Default 30s; a whole number of seconds from 1s
+	// to 45s. pg-boss calls it cronMonitorIntervalSeconds.
+	CronMonitorInterval time.Duration
+
+	// ClockMonitorInterval is how often the scheduler measures clock skew against the database.
+	// Default 10m; 1s to 10m. A skew of a minute or more emits a WarningClockSkew warning.
+	ClockMonitorInterval time.Duration
+
+	// StartAttempts is how many times Start tries before it returns the last error. Default 1.
+	// Between attempts it waits 1s, doubling to at most 30s. Configuration errors are never
+	// retried.
+	StartAttempts int
+
+	// ListenNotify keeps a dedicated LISTEN connection open while the client is started, so a
+	// NOTIFY for a queue with Notify set wakes this process's workers on it at once. Default true
+	// (pg-boss's useListenNotify defaults to false). Polling alone stays correct without it.
+	ListenNotify *bool
+
+	// StopTimeout is how long Stop lets in-flight worker handlers finish before it fails their jobs
+	// and cancels their contexts. Default 30s (DefaultStopTimeout); 1s to 24h.
+	StopTimeout time.Duration
+
+	// OnError receives errors from background work, such as a failed queue cache refresh. Errors
+	// from direct method calls are returned instead. Nil discards them. A panic in the hook is
+	// recovered.
+	OnError func(error)
+
+	// OnWarning receives warnings. Nil discards them. A panic in the hook is recovered.
+	OnWarning func(Warning)
+}
+
+// Defaults and limits of Config, from pg-boss's constructor options.
+const (
+	DefaultSuperviseInterval    = 60 * time.Second
+	DefaultMonitorInterval      = 60 * time.Second
+	DefaultMaintenanceInterval  = 24 * time.Hour
+	DefaultQueueCacheInterval   = 60 * time.Second
+	DefaultCronMonitorInterval  = timekeeper.DefaultCronInterval
+	DefaultClockMonitorInterval = timekeeper.DefaultClockMonitorInterval
+	DefaultSlowQueryWarning     = supervisor.DefaultSlowQuery
+
+	minSlowQueryWarning = supervisor.MinInterval
+
+	maxInterval             = 24 * time.Hour
+	minCronMonitorInterval  = timekeeper.MinCronInterval
+	maxCronMonitorInterval  = timekeeper.MaxCronInterval
+	minClockMonitorInterval = timekeeper.MinClockMonitorInterval
+	maxClockMonitorInterval = timekeeper.MaxClockMonitorInterval
+	maxStartRetryDelay      = 30 * time.Second
+)
+
+// settings is a Config with its defaults applied.
+type settings struct {
+	connString             string
+	poolConfig             *pgxpool.Config
+	pool                   *pgxpool.Pool
+	schema                 string
+	migrate                bool
+	createSchema           bool
+	allowSchemaCaseVariant bool
+	supervise              bool
+	schedule               bool
+	superviseInterval      time.Duration
+	monitorInterval        time.Duration
+	maintenanceInterval    time.Duration
+	slowQueryWarning       time.Duration
+	queueCacheInterval     time.Duration
+	cronMonitorInterval    time.Duration
+	clockMonitorInterval   time.Duration
+	startAttempts          int
+	listenNotify           bool
+	stopTimeout            time.Duration
+	onError                func(error)
+	onWarning              func(Warning)
+}
+
+func boolOr(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+// interval applies a default to a zero duration and checks the result is within [min, max].
+func interval(name string, v, def, min, max time.Duration) (time.Duration, error) {
+	if v == 0 {
+		return def, nil
+	}
+	if v < min || v > max {
+		return 0, fmt.Errorf("%w: %s must be between %s and %s, got %s", ErrInvalidConfig, name, min, max, v)
+	}
+	return v, nil
+}
+
+// resolve validates cfg and applies its defaults.
+func (cfg Config) resolve() (settings, error) {
+	s := settings{
+		connString:             cfg.ConnString,
+		pool:                   cfg.Pool,
+		schema:                 cfg.Schema,
+		migrate:                boolOr(cfg.Migrate, true),
+		createSchema:           boolOr(cfg.CreateSchema, true),
+		allowSchemaCaseVariant: cfg.AllowSchemaCaseVariant,
+		supervise:              boolOr(cfg.Supervise, true),
+		schedule:               boolOr(cfg.Schedule, true),
+		startAttempts:          cfg.StartAttempts,
+		listenNotify:           boolOr(cfg.ListenNotify, true),
+		onError:                cfg.OnError,
+		onWarning:              cfg.OnWarning,
+	}
+
+	switch {
+	case cfg.ConnString == "" && cfg.Pool == nil:
+		return s, fmt.Errorf("%w: one of ConnString and Pool is required", ErrInvalidConfig)
+	case cfg.ConnString != "" && cfg.Pool != nil:
+		return s, fmt.Errorf("%w: set ConnString or Pool, not both", ErrInvalidConfig)
+	case cfg.ConnString != "":
+		pc, err := pgxpool.ParseConfig(cfg.ConnString)
+		if err != nil {
+			return s, fmt.Errorf("%w: ConnString: %w", ErrInvalidConfig, err)
+		}
+		s.poolConfig = pc
+	}
+
+	if s.schema == "" {
+		s.schema = schema.DefaultName
+	} else if err := schema.ValidateName(s.schema); err != nil {
+		return s, fmt.Errorf("%w: Schema: %w", ErrInvalidConfig, err)
+	}
+
+	var errs []error
+	var err error
+	if s.superviseInterval, err = interval("SuperviseInterval", cfg.SuperviseInterval, DefaultSuperviseInterval, time.Second, maxInterval); err != nil {
+		errs = append(errs, err)
+	}
+	if s.monitorInterval, err = interval("MonitorInterval", cfg.MonitorInterval, DefaultMonitorInterval, time.Second, maxInterval); err != nil {
+		errs = append(errs, err)
+	}
+	if s.maintenanceInterval, err = interval("MaintenanceInterval", cfg.MaintenanceInterval, DefaultMaintenanceInterval, time.Second, maxInterval); err != nil {
+		errs = append(errs, err)
+	}
+	// No upper bound: pg-boss only asserts warningSlowQuerySeconds >= 1 (attorney.ts:595-596).
+	switch {
+	case cfg.SlowQueryWarning == 0:
+		s.slowQueryWarning = DefaultSlowQueryWarning
+	case cfg.SlowQueryWarning < minSlowQueryWarning:
+		errs = append(errs, fmt.Errorf("%w: SlowQueryWarning must be at least %s, got %s", ErrInvalidConfig, minSlowQueryWarning, cfg.SlowQueryWarning))
+	default:
+		s.slowQueryWarning = cfg.SlowQueryWarning
+	}
+	if s.queueCacheInterval, err = interval("QueueCacheInterval", cfg.QueueCacheInterval, DefaultQueueCacheInterval, time.Second, maxInterval); err != nil {
+		errs = append(errs, err)
+	}
+	if s.cronMonitorInterval, err = interval("CronMonitorInterval", cfg.CronMonitorInterval, DefaultCronMonitorInterval, minCronMonitorInterval, maxCronMonitorInterval); err != nil {
+		errs = append(errs, err)
+	} else if s.cronMonitorInterval%time.Second != 0 {
+		// The claim compares whole seconds (pg-boss cronMonitorIntervalSeconds).
+		errs = append(errs, fmt.Errorf("%w: CronMonitorInterval must be a whole number of seconds, got %s", ErrInvalidConfig, s.cronMonitorInterval))
+	}
+	if s.clockMonitorInterval, err = interval("ClockMonitorInterval", cfg.ClockMonitorInterval, DefaultClockMonitorInterval, minClockMonitorInterval, maxClockMonitorInterval); err != nil {
+		errs = append(errs, err)
+	}
+	if s.stopTimeout, err = interval("StopTimeout", cfg.StopTimeout, DefaultStopTimeout, MinStopTimeout, maxInterval); err != nil {
+		errs = append(errs, err)
+	}
+	switch {
+	case s.startAttempts == 0:
+		s.startAttempts = 1
+	case s.startAttempts < 0:
+		errs = append(errs, fmt.Errorf("%w: StartAttempts must be at least 1, got %d", ErrInvalidConfig, s.startAttempts))
+	}
+	return s, errors.Join(errs...)
+}
