@@ -1,0 +1,317 @@
+# abay design
+
+abay is a standalone PostgreSQL job queue for Go. Its design and SQL are derived from [pg-boss](https://github.com/timgit/pg-boss) (Node.js, MIT), studied at version 12.41.0, schema version 48. It is not a client for pg-boss databases and does not interoperate with pg-boss.
+
+This document records the decisions. The detail behind them is in `docs/pgboss-study/` (four study notes with `file:line` citations) and in the pg-boss source kept locally at `.reference/pg-boss/` (git-ignored).
+
+## 1. What pg-boss is, in one page
+
+- **Everything is rows in Postgres.** A `queue` table holds queue configuration. A `job` table holds jobs. There is no broker and no leader.
+- **Job states:** `created -> active -> completed`, with `retry`, `failed` and `cancelled`. The enum order `created < retry < active < completed < cancelled < failed` is load-bearing: SQL uses `state < 'active'` to mean "queued".
+- **Claiming is `SELECT ... FOR UPDATE SKIP LOCKED`** ordered by `priority DESC, created_on`, served by one partial index (`job_i11`). Workers never block each other.
+- **Queue policies are partial unique indexes, not code.** Each job row copies its queue's `policy`. Indexes over `(name, singleton_key)` restricted to certain states enforce "one queued job per key" (`short`), "one active job per key" (`singleton`), one per state (`stately`), one across queued and active (`exclusive`), and per-key strict FIFO (`key_strict_fifo`). An insert that would break a policy is dropped by `ON CONFLICT DO NOTHING` and `send` returns no id.
+- **Throttle and debounce** are one more unique index on a time-slot column (`singleton_on`).
+- **Options are inherited in SQL at insert time:** job option, else queue column, else a constant. The resolved values are copied onto the job row.
+- **Fail is `DELETE` plus re-`INSERT`** in one statement. That lets a retry that would violate a policy index fall back to `failed`, and lets a terminally failed job be copied into a dead letter queue.
+- **Attempt fencing:** a worker settles a job by `(id, retry_count)`. If the job was re-claimed since, the stale worker's complete/fail/heartbeat affects nothing.
+- **Liveness:** `expire_seconds` bounds how long a job may stay active. Optional heartbeats detect a dead worker sooner. A background supervisor fails jobs that miss either.
+- **Multi-instance coordination without a leader:** each instance tries a conditional `UPDATE` on a timestamp column (`version.cron_on`, `queue.monitor_claim_on`, `queue.maintain_on`). Whoever's update matches a row does that interval's work for the whole cluster.
+- **Cron:** schedules live in a `schedule` table. Exactly-once firing comes from a compare-and-set on `schedule.sent_on` in the same statement that inserts the jobs.
+- **Storage:** `job` is list-partitioned by queue name. `job_common` is the default partition. A queue created with `partition: true` gets its own table. DML targets the physical table named in `queue.table_name`.
+
+## 2. Decisions
+
+### D1. abay is a standalone Go project that starts from pg-boss's design
+
+Owner's decisions, 2026-12-05: abay is for Go users only. It does not share a database with Node pg-boss and makes no promise to stay compatible with it. The schema is named `abay` by default, and abay's SQL functions (D7) live in that schema.
+
+What that means:
+- Everything is named `abay`: `abay.job`, `abay.queue`, `abay.send(...)`, the NOTIFY channel (`abay_` plus a hash of the schema name) and the advisory-lock key (a hash that includes `.abay.`). An abay instance and a pg-boss instance in the same database do not see each other's notifications or locks.
+- The table layout begins as a copy of pg-boss schema 48, because that layout carries the behaviour (see "Why"). From here abay owns it. It may add, change or drop tables, columns and indexes when a feature needs it.
+- `internal/schema/testdata/schema.json` began as pg-boss's manifest and is now abay's own. The manifest test compares the installed schema against it string for string, so every schema change is a deliberate edit to that file in the same change.
+- pg-boss's dashboard and CLI are not expected to work against an abay database.
+
+Why start from pg-boss's layout and SQL instead of a new design:
+- The queue's behaviour lives in SQL. Porting that SQL as written keeps years of fixes for races and deadlocks. Rewriting it would reintroduce them.
+- pg-boss's issue tracker and release notes stay useful as a source of bugs to check for and fixes to port, even with no compatibility promise.
+
+Costs, accepted:
+- abay carries tables and columns it does not use yet (`bam`, `warning`, `instance`, `queue_stats`, stats columns). They cost nothing at rest.
+- Some of them can be dropped now that abay owns the schema (`bam` is the first candidate). That is done in a numbered migration, not ad hoc.
+
+Schema versions and migrations:
+- abay numbers its own schema versions, starting at 1. Version 1 is the pg-boss 48 layout, `'every'` as a schedule kind, and the D7 functions.
+- abay owns its migrations: `Start` installs on an empty database and upgrades an older abay schema step by step under the install advisory lock. A schema newer than the binary knows is refused with a clear error, because abay's own later versions are not guaranteed to be additive.
+- abay calls the functions installed in the database (`create_queue`, `delete_queue`, `job_now`) and never inlines their bodies, so a queue partition always gets the indexes of the installed version.
+- At start, abay warns about expected indexes that are missing or not yet valid.
+- The ported SQL matches pg-boss **12.41.0**. On each pg-boss release, read the notes and diff `src/plans.ts` for race and deadlock fixes worth porting. This is for quality, not compatibility.
+
+### D2. Coordination between abay instances
+
+Whichever abay instance wins a claim does that work for every instance on the schema. Every instance runs the supervisor and scheduler by default (`Supervise` and `Schedule` are true), and the claims keep them from doing the same work twice. A deployment can turn either off on some instances, for example on short-lived workers. There is no mixed fleet with Node pg-boss to account for.
+
+### D3. pgx v5 is the only runtime dependency
+
+- `github.com/jackc/pgx/v5` with `pgxpool`. No ORM, no assertion library, no cron library.
+- Every data method accepts an optional caller-owned transaction. The abstraction is one small interface satisfied by `*pgxpool.Pool`, `*pgx.Conn` and `pgx.Tx`:
+
+```go
+type DB interface {
+    Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+    Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+    QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+```
+
+- No multi-statement SQL strings at runtime, so any `pgx.Tx` works. Where pg-boss sends `BEGIN; ...; COMMIT` as one string, abay opens an explicit transaction and runs the same statements in order.
+- abay never issues `BEGIN`/`COMMIT` on a caller's transaction.
+- JSON parameters are bound as text with an explicit cast (`$n::text::jsonb` or `$n::text::json`), so behaviour does not depend on a driver's type mapping. pg-boss was broken three times by drivers encoding JSON differently.
+
+### D4. SQL is ported statement for statement
+
+- Keep each statement's structure, CTE shape, predicates, ordering and locking clauses as pg-boss has them for plain PostgreSQL. Do not "simplify" a statement: its shape usually encodes a race fix. The study notes explain the reason for most shapes.
+- Drop the branches for CockroachDB, Citus, YugabyteDB and PGlite.
+- Bind every value as a parameter, including where pg-boss interpolates a literal. pg-boss 12.40.1 fixed a SQL injection through `createQueue()` options. Queue creation is `SELECT <schema>.create_queue($1, $2::text::jsonb)`.
+- Schema and table names are identifiers and must be interpolated, so they are validated first: schema by pg-boss 12.41.0's rule (bare names of word characters not starting with a digit, or quoted names without `" ' % $ . \` or control characters, at most 50 bytes), table name against `^(job_common|j[0-9a-f]{56})$`, queue names against `^[\w.\-/]+$`.
+- All timestamps come from `<schema>.job_now()`, never `now()`.
+- Never `TRUNCATE` a shared table on behalf of one queue. One queue's jobs are deleted from `job_common` in batches. Only a queue's own partition may be truncated.
+- Maintenance work (expiry, retention, bulk deletes) runs in batches, each batch in its own transaction, so an outage never becomes one long transaction.
+
+### D5. Go-shaped API, pg-boss semantics
+
+The API is idiomatic Go, not a transliteration. Semantics, defaults, limits and error conditions follow pg-boss.
+
+- `context.Context` first on every call. Cancellation replaces `AbortSignal`.
+- Durations are `time.Duration` in the Go API and whole seconds in the database.
+- Optional settings where "unset" differs from the zero value are pointers, with a helper `abay.Ptr(v)`.
+- `Send` returns `(id string, err error)`. An empty id with a nil error means the job was dropped by a policy or throttle, which is pg-boss's `null`.
+- Payloads go in as any JSON-marshalable value and come out as `json.RawMessage` with `job.Unmarshal(&v)`.
+- Errors and warnings go to hooks on `Config` (`OnError`, `OnWarning`). A missing hook never crashes a loop.
+- Sentinel errors for conditions callers branch on, for example `ErrQueueNotFound`.
+
+Rules taken from pg-boss's issue tracker (`docs/research/pgboss-issues.md`), where abay is stricter than pg-boss 12.41.0 on purpose:
+
+- **Settling nothing is an error.** `Complete`, `Fail`, `Cancel` and `Touch` given fetched jobs return their result and an error wrapping `ErrNotSettled` when fewer jobs were settled than requested. A caller's transaction then rolls back without extra code. pg-boss returns `affected: 0` silently and plans this same change for its next major. Inside abay's own worker loop the same outcome is a warning, because it means the job expired or was re-claimed while the handler ran.
+- **Booleans that default to true are never plain `bool` fields.** The zero value of `bool` is false, so a plain `Supervise bool` would silently disable supervision. Use an inverted name (`NoSupervise`) or `*bool`.
+- **Job output is wrapped by its marshaled JSON, not its Go type.** A JSON object is stored as is. `null` is stored as SQL NULL. Anything else, including a `time.Time` or any type whose `MarshalJSON` yields a non-object, is stored as `{"value": ...}`.
+- **Errors say whether they are transient.** The error passed to `OnError` carries the operation, the queue, and whether it is transient (connection loss, server shutdown, deadlock, serialization failure). No background loop exits on an error: it reports, backs off and continues.
+- **`Start` can be retried.** A failed `Start` leaves the client in a state where `Start` can be called again. Caches start empty, never nil.
+- **`FindJobs` and other list calls take an options struct**, so ordering and filters can be added later without breaking callers.
+
+Sketch (names can be refined during implementation, semantics cannot):
+
+```go
+abayClient, err := abay.New(abay.Config{ConnString: "postgres://...", Schema: "abay"})   // Schema is optional; "abay" is the default
+err = abayClient.Start(ctx)                 // installs or checks the schema, starts background loops
+defer abayClient.Stop(ctx)                  // graceful: waits for in-flight jobs, then fails what is left
+
+err = abayClient.CreateQueue(ctx, "email", abay.QueueOptions{RetryLimit: abay.Ptr(5)})
+id, err := abayClient.Send(ctx, "email", payload, abay.SendOptions{StartAfter: 30 * time.Second})
+
+// inside the caller's own transaction
+id, err = abayClient.Send(ctx, "email", payload, abay.SendOptions{DB: tx})
+
+workID, err := abayClient.Work("email", abay.WorkOptions{BatchSize: 10},
+    func(ctx context.Context, jobs []*abay.Job) error { ... })
+
+jobs, err := abayClient.Fetch(ctx, "email", abay.FetchOptions{BatchSize: 5})
+res, err := abayClient.Complete(ctx, "email", jobs, output)   // fenced to the fetched attempt
+```
+
+### D6. Tests run against real PostgreSQL
+
+- Integration tests connect to `ABAY_TEST_DATABASE_URL`, default `postgres://abay:abay@127.0.0.1:5466/abay?sslmode=disable` (the local `abay_testdb` container).
+- Each test gets its own schema with a random name and drops it afterwards, so tests run in parallel and leave nothing behind.
+- The installed schema is compared against abay's manifest (`internal/schema/testdata/schema.json`, which began as a copy of pg-boss's): tables, columns, constraints, index definitions, function bodies, enum order.
+- Behaviour tests follow pg-boss's test suite (`.reference/pg-boss/test/*Test.ts`) as the specification for edge cases.
+- No mocks of the database.
+
+### D7. A SQL function that creates jobs (abay addition)
+
+pg-boss has no SQL function for sending a job. Its installed functions are `create_queue`, `delete_queue`, `job_now` and three partition helpers. Its documentation (`docs/sql/job-table.md`) tells other clients and triggers to `INSERT` into the job table directly. A plain `INSERT` is wrong in ways that do not show until production:
+
+| What `send()` does | What a plain `INSERT` does |
+|---|---|
+| Copies the queue's `policy` onto the job; the unique indexes that enforce singleton, short, stately, exclusive and strict FIFO only apply to rows that carry it | Leaves `policy` NULL, so the queue's policy is silently not enforced for that job |
+| Resolves retry limit, retry delay and backoff, expiry, retention, heartbeat and dead letter from job option, then queue, then default | Uses the column defaults and ignores the queue's settings |
+| Computes the throttle or debounce slot (`singleton_on`) | Leaves it NULL, so throttling does not apply |
+| Returns no id when a policy or throttle drops the job | Raises a unique violation, which aborts the caller's transaction |
+| Sends NOTIFY when the queue has `notify` and the job is due | Sends nothing, so workers wait for the next poll |
+
+abay installs functions that run the same statement its Go `Send` runs:
+
+```sql
+SELECT abay.send('orders.assign', '{"orderId": 42}');                              -- returns the job id, or NULL when dropped
+SELECT abay.send('orders.assign', '{"orderId": 42}', '{"startAfter": 30, "singletonKey": "42"}');
+SELECT abay.send_batch('orders.assign', '[{"data": {...}}, {"data": {...}, "priority": 5}]');   -- returns the ids created
+```
+
+Rules:
+
+- **Inside the abay schema.** The functions are installed in the same schema as the tables (`abay` by default, or whatever `Config.Schema` names), so there is one schema to grant on, back up and drop. This is the owner's decision; an earlier draft kept them in a separate schema.
+- **Installed with the schema.** They are part of schema version 1 and are created with the tables, always. There is no switch to leave them out.
+- **One source.** The function body is generated from the same statement builder as Go's `Send` (`internal/plans`). Option keys are the ones that builder already reads: `id`, `priority`, `startAfter`, `singletonKey`, `singletonSeconds`, `singletonNextSlot` (debounce, `send` only), `groupId`, `groupTier`, `deadLetter`, `retryLimit`, `retryDelay`, `retryBackoff`, `retryDelayMax`, `expireInSeconds`, `retentionSeconds`, `deleteAfterSeconds`, `heartbeatSeconds`.
+- **Transactional.** It is plain DML in the caller's transaction, so a trigger, a `pg_cron` entry, `psql`, or a service in any language can enqueue atomically with its own write. Jobs created this way are ordinary abay jobs, worked by Go workers like any other.
+- **Errors.** Unknown queue or dead-letter queue raises SQLSTATE `QB001`. An unknown option key, a wrong type or an out-of-range value raises `22023` and names the key, so a typo is not ignored. A dropped job returns NULL and never raises.
+- **Permissions.** `SECURITY INVOKER`. The minimal grant set, found by adding only what each permission error demanded and tested with a restricted role (each grant is revoked in turn and a call must fail), is:
+
+  ```sql
+  GRANT USAGE ON SCHEMA abay TO app;
+  GRANT EXECUTE ON FUNCTION abay.send(text, jsonb, jsonb) TO app;
+  GRANT EXECUTE ON FUNCTION abay.send_batch(text, jsonb) TO app;
+  GRANT EXECUTE ON FUNCTION abay.job_now() TO app;
+  GRANT SELECT ON abay.queue TO app;
+  GRANT INSERT, SELECT (id, start_after) ON abay.job_common TO app;
+  -- and, for each queue created with its own partition, the same grant on its table:
+  -- SELECT table_name FROM abay.queue WHERE name = '<queue>';
+  ```
+
+  The `SELECT` on the job table is column-level (`id` for `RETURNING`, `start_after` for the NOTIFY check), so the role cannot read other jobs' data. The `EXECUTE` grants only matter once `EXECUTE` has been revoked from `PUBLIC`. The test reads these statements from `doc.go`, so documentation and test cannot drift apart. A `SECURITY DEFINER` variant, which would let a role enqueue with `EXECUTE` alone, is left for later because it must come with `REVOKE ... FROM PUBLIC` and a pinned `search_path` to be safe.
+- **Schema changes.** The functions belong to the schema version. A migration that changes the job table replaces them in the same step, so they cannot go stale.
+- **Test.** For every policy and a matrix of options, a job created by `abay.send` must equal, column by column apart from id and timestamps, a job created by Go's `Send`.
+
+### D8. Schedules faster than once a second (abay addition)
+
+pg-boss's floor is one second (`precision: 'second'`, since 12.39.0). The instance that wins the cron claim holds a lease and ticks on a one-second grid while it lasts. Nothing below one second exists, and worker polling cannot go below 500 ms.
+
+abay adds interval schedules:
+
+```go
+abayClient.ScheduleEvery(ctx, "dispatch.tick", 250*time.Millisecond, data, abay.ScheduleOptions{})
+```
+
+- **Occurrences** are the multiples of the interval since the Unix epoch, so every instance computes the same instants with no shared state. The lease holder runs one timer per distinct interval and files each occurrence with the same compare-and-set on `schedule.sent_on` that cron uses, so an occurrence is created at most once across a lease handoff.
+- **Floor: 100 ms.** Each occurrence is one insert and one cursor update. Below that, a row per tick costs more than it is worth; see the last point.
+- **Storage** is a `schedule` row with `kind = 'every'` and the interval as text in the `cron` column (`250ms`). The table's CHECK constraint gains `'every'` as a third kind. This is abay's first change to the copied layout and is part of schema version 1.
+- **Missed ticks are skipped, always.** After a lease handoff (up to the cron claim interval, 30 s by default) the new holder starts from the current occurrence. It never files the backlog.
+- **Schedule changes reach the holder at once.** The statements that store and remove schedules send a NOTIFY on the schema's channel with the payload `schedules:changed`, which no queue name can match because it holds a colon. It commits with the write, so a rolled-back transaction sends nothing. The holder's listener hands it to the scheduler, which reads every schedule again and replaces its caches without a new claim; a write on the holder's own pool, and `DeleteQueue` there, call the same reload directly. An instance without the lease ignores it. It is a hint: a lost notification, or `ListenNotify` off on the holder, leaves the change to the next claim. Reads that replace the caches are serialized with their swaps, so an older read never overwrites a newer one, and the compare-and-set on `sent_on` still guards every occurrence. pg-boss reads schedules only at the next pass.
+- **Pickup latency** is what the worker adds on top. It depends on the wake-ups in "What wakes a worker": local send, NOTIFY on the queue, and a polling floor abay can set lower than pg-boss's 500 ms. An interval schedule requires the queue to have `notify` set, and `ScheduleEvery` says so in its error.
+- **Overlap.** If a tick takes longer than the interval, jobs pile up. `ScheduleEvery` refuses a queue whose policy is `standard` unless `AllowBacklog` is set; `short` (at most one queued job) is the recommended policy, so a slow tick drops the next one instead of queueing it.
+- **When a job per tick is the wrong tool.** For work that needs no durable record per tick (a dispatch loop that re-reads current state each time), `abayClient.Leader(ctx, name, interval, fn)` runs `fn` in process on whichever instance holds a lease, with no job rows at all. This is the better fit below 100 ms and for loops where a skipped tick is harmless.
+
+How `Leader` works:
+- **One row per name** in a new table `leader (name text primary key, holder uuid not null, expires_on timestamptz not null)`, part of schema version 1.
+- **Claim and renew** are one statement: insert the row, or take it over when it is ours or has expired by `job_now()`. The lease lasts `LeaseTTL` (default 5 s) and the holder renews it every third of that. The tick interval is independent of the lease, so a 20 ms loop still writes to the database only about once every 1.7 s.
+- **Ticks** run in process on a fixed grid while the lease is held. Ticks never overlap: a tick that is still running when the next is due makes that one skipped, and skipped ticks are not replayed.
+- **Losing the lease** (a renewal fails, or does not confirm before the lease's own expiry by this process's monotonic clock, with a safety margin) cancels the context of a running tick and stops ticking until the lease is won again. This bounds, but cannot eliminate, the window in which two instances both believe they lead: `fn` must tolerate a rare overlapping run, as with any lease.
+- **Failover** takes up to `LeaseTTL`. A clean `Stop` deletes the row so another instance takes over at its next attempt.
+- **Errors and panics** from `fn` go to `OnError` and do not end leadership.
+
+## 3. Package layout
+
+Owner's decision, 2026-12-07: keep the layout as it is. The public package lives in the repository root, with its tests beside it. A restructure to a slim root was considered on 2026-12-05 and cancelled before any file moved.
+
+The root has to hold the public package, because a Go package's import path is its directory, and users import `github.com/dagimg-dot/abay`. Keeping the package's source and tests there is the common layout for Go libraries. Root-level Go files on each project's default branch, counted through the GitHub API on 2026-12-07:
+
+| Library | Go files in the root | Of them tests |
+|---|---|---|
+| redis/go-redis | 301 | 218 |
+| riverqueue/river | 83 | 55 |
+| gin-gonic/gin | 40 | 21 |
+| hibiken/asynq | 38 | 18 |
+| uber-go/zap | 38 | 22 |
+| abay | 36 | 19 |
+| jackc/pgx | 34 | 22 |
+| nats-io/nats.go | 20 | 6 |
+| go-chi/chi | 10 | 5 |
+
+```
+abay/
+  NOTICE  go.mod
+  doc.go  client.go  config.go  errors.go      the public package: exported types and Client methods,
+  queue.go  cache.go  job.go  find.go          with each file's tests beside it (*_test.go)
+  send.go  fetch.go  settle.go
+  worker.go  worker_manager.go  worker_loop.go
+  schedule.go  leader.go  supervise.go
+  internal/
+    pgdb/                 DB interface, transaction helper, advisory-lock helper, error classification
+    schema/               install SQL, versions and migrations, name validation
+    plans/                SQL builders for every statement
+    supervisor/           monitor pass (expiry, heartbeat), maintain pass (retention)
+    cron/                 cron expression parser and per-instant matcher, DST rules
+    timekeeper/           schedule pass: claim, due evaluation, sent_on compare-and-set send
+    leader/               lease engine behind Client.Leader
+    listener/             LISTEN/NOTIFY connection with heartbeat and reconnect
+    claimtimer/           pacing of the interval claims, with a fake clock for tests
+    testdb/               test helper: connect, create a throwaway schema, clean up
+  docs/
+    DESIGN.md             this file
+    pgboss-study/         study notes on pg-boss 12.41.0
+    research/             tracker survey and the Go landscape briefing
+```
+
+Rules:
+- Internal packages do not import the root package. The root wires them together. This keeps each area compilable and testable on its own.
+- Anything that is not public API goes under `internal/`, so users cannot depend on it and it can change freely.
+- Tests sit beside the code they test.
+
+## 4. Milestones
+
+| | Scope | State |
+|---|---|---|
+| M1a | Module, `pgdb`, `schema` (install v48, check, manifest test), `testdb`, `Config`, `Client` with `Start`/`Stop` skeleton, queue create/update/delete/get/list/pause/resume, queue cache | done |
+| M1b | `plans` + root API: send, sendAfter, throttled, debounced, bulk insert, fetch (all six policies, pause, priority bounds), complete, fail (retry, backoff, dead letter), cancel, resume, retry, delete, touch, attempt fencing, getJob, findJobs | done |
+| M1c | SQL API (D7): `abay.send`, `abay.send_batch` inside the abay schema, generated from the M1b insert builder, with the equality test against Go's `Send`; abay's own schema versions and migrations | done |
+| M2 | Worker runtime: `Work`/`OffWork`, polling loop, local concurrency, handler timeout, heartbeats, graceful `Stop`, LISTEN/NOTIFY wake-ups | done |
+| M3 | Supervisor: claim timer, per-queue monitor claim with expiry and heartbeat failure, per-queue maintain claim with retention deletes, manual `Supervise` | done |
+| M4 | Scheduling: cron parser and matcher, `Schedule`/`Unschedule`/`GetSchedules`, cron pass with exactly-once send, time zones and DST, `missed: skip|once` | done, including second precision (moved up from M6), interval schedules and `Leader` (D8). RRULE is rejected as not supported |
+| M5 | Pub/sub, dead letter redrive, flows and the flow resolver, group concurrency, update/upsert | planned |
+| M6 | Operations: monitoring statistics, `queue_stats`, instance registry, warnings table, RRULE, second precision | planned |
+
+### Runtime fixes that the SQL does not carry
+
+About half of pg-boss's 2026 concurrency fixes live in its JavaScript, not its SQL. Copying the statements does not bring them. Each is a required item in its milestone, with a test built from the pg-boss issue's reproduction.
+
+| Fix | pg-boss issue | Milestone |
+|---|---|---|
+| Cancel the job's context when a heartbeat finds the claim gone | #925 | M2 |
+| Retry a settle that lost its connection, at most twice (safe only because settles are fenced) | 12.40.0 | M2 |
+| `Stop` settles a claim that was in flight when shutdown began | #951 | M2 |
+| Wait for an overrunning handler before fetching again, with a warning | #555 | M2 |
+| LISTEN on a dedicated connection with keepalive, a periodic `pg_listening_channels()` check, reconnect with backoff, and a wake-up of every worker after reconnect | #850, #1028 | M2 |
+| After each fetch on a notify queue, read the next future `start_after` and arm one timer, so deferred jobs do not wait for the next poll (pg-boss has accepted this but not built it) | #969 | M2 |
+| `Stop` waits a bounded time (`StopHandlerWait`, 3 s) for handlers it cancelled, then returns `ErrHandlersRunning` naming them and stops everything else. pg-boss waits without a bound | abay | M2 |
+| Wake local workers after a fail, `Retry` or `Resume` on the client's own pool, including the dead letter queue's workers after a fail; the fail, retry and resume statements also send NOTIFY (see "What wakes a worker") | abay | M2 |
+| The scheduler's lease holder reads its schedules again when a schedule is stored, changed or removed, instead of at the next claim (see D8) | abay | M4 |
+| Expiry and retention in batches, one transaction per batch | 12.38.0 | M3 |
+| A cron instance that lost the claim retries timed from the claimed row's age | #914 | M4 |
+| Group concurrency give-back loop, and a wake-up after a give-back | #976, #1023 | M5 |
+| Upsert as update, insert with `upsert_by_key`, update again | #942 | M5 |
+| Periodic rebuild of bloated job indexes. Until this lands, Go-only deployments should schedule `REINDEX INDEX CONCURRENTLY` on the job indexes themselves | #876 | M6 |
+
+### What wakes a worker (M2)
+
+Users of pg-boss name polling latency as its main cost: a job waits up to one polling interval before a worker sees it, and a chain of jobs pays that at every step (see `docs/research/go-background-jobs.md` section 9.1). pg-boss 12.41.0 does not wake a local worker on `send`, and its LISTEN/NOTIFY support is off by default. abay keeps polling as the only thing correctness depends on, and adds the wake-ups below on top. None of them changes the schema.
+
+| Wake-up | When | Limits |
+|---|---|---|
+| Local send | `Send` or `Insert` in this process created a job that is due now, on the client's own pool | Not used when the caller passes its own transaction, because abay cannot know when it commits. Those sends rely on the next two rows |
+| NOTIFY | Another process, or a caller transaction at commit, inserted into a queue that has `notify` set | A hint only. The payload is ignored beyond the queue name (the payload `schedules:changed` goes to the scheduler instead, see D8), a missed notification costs one polling interval, and the listener reconnects as in the table above |
+| Next-due timer | The last fetch saw a job whose `start_after` is in the future | One timer per worker, re-armed after each fetch (#969) |
+| Local fail, retry, resume | `Fail`, `FailByID`, a worker's fail or a supervisor expiry sweep on the client's own pool failed jobs; or `Retry` or `Resume` there moved jobs back to queued | The statements do not report which jobs were retried at once, retried later or dead lettered, so a fail wakes the queue's workers and those of the queue's dead letter queue (and of a job's own dead letter queue when the job was read with metadata). A worker that then finds nothing due reads the next due time and sets its timer. Not used on a caller's transaction |
+| NOTIFY on fail, retry, resume | The fail statements (`FailJobsByID`, `FailJobsByTimeout`, `FailJobsByHeartbeat`) send one transactional NOTIFY per queue with `notify` set that now holds a job due at once: the job's queue for a retry without delay, the dead letter queue for a copy. `RetryJobs` and `ResumeJobs` do the same for their queue. Gated as `InsertJobs` is (`start_after <= job_now()`) | abay addition: pg-boss 12.41.0 sends no NOTIFY from these statements. A retry with a delay sends nothing; the next-due timer or the next poll finds it |
+
+A wake-up only makes the worker fetch sooner. It never carries the job, so a duplicate or late wake-up is harmless.
+
+Flows have a second source of delay: the resolver that releases the next step runs on an interval claim (5 seconds by default in pg-boss). Whether abay can shorten that without breaking the shared claim is decided in M5.
+
+### Positioning and documentation duties
+
+- abay is for durable work at low to moderate volume, with the job written in the same transaction as the business data. It is not a replacement for a broker under sustained high throughput. pg-boss publishes no throughput figures, so abay must measure its own (a benchmark in the repository) before the README states any number.
+- It needs no Postgres extension, so it runs on managed services. Keep it that way.
+- The README must say that a job can run more than once (a worker killed mid-run is retried after expiry or a missed heartbeat), that handlers therefore have to be safe to repeat, and how `Stop` behaves when the platform sends a shutdown signal.
+
+Later additions that the tracker suggests and that need no schema change: typed queue handles with generics (`Queue[T]`, pg-boss #692), `Drain` for run-until-empty processes (#973), a handler error that sends one job straight to the dead letter queue (#516).
+
+## 5. Not planned
+
+- Backends other than PostgreSQL 13+.
+- Sharing a database with Node pg-boss, reading or migrating a pg-boss schema, and the BAM background-migration runner.
+- A web dashboard, HTTP proxy and CLI, for now.
+- ORM adapters. `DB` covers pgx; a `database/sql` adapter can come later.
+- Not in the first release, but no longer ruled out now that abay owns its schema: UUIDv7 ids, strict per-group counters, group limits stored on the queue row, a cancel-children flag for flows. Each needs a column or index beyond the copied layout and goes in as a numbered migration.
+- Using `queue.singletons_active` as a fetch filter (it caused pg-boss #956), an advisory lock on every group fetch (rejected upstream as too slow), and a table of job lifecycle events (rejected upstream for write volume).
+
+## 6. Attribution
+
+The schema and SQL statements are derived from pg-boss, copyright (c) 2016 Tim Jones, MIT license. The notice is kept in `NOTICE`.
