@@ -220,7 +220,7 @@ abay/
   NOTICE  go.mod
   doc.go  client.go  config.go  errors.go      the public package: exported types and Client methods,
   queue.go  cache.go  job.go  find.go          with each file's tests beside it (*_test.go)
-  send.go  fetch.go  settle.go
+  send.go  fetch.go  settle.go  redrive.go
   worker.go  worker_manager.go  worker_loop.go
   schedule.go  leader.go  supervise.go
   internal/
@@ -256,7 +256,8 @@ Rules:
 | M3 | Supervisor: claim timer, per-queue monitor claim with expiry and heartbeat failure, per-queue maintain claim with retention deletes, manual `Supervise` | done |
 | M4 | Scheduling: cron parser and matcher, `Schedule`/`Unschedule`/`GetSchedules`, cron pass with exactly-once send, time zones and DST, `missed: skip|once` | done, including second precision (moved up from M6), interval schedules and `Leader` (D8). RRULE is rejected as not supported |
 | M5a | Group concurrency: `GroupConcurrency` on fetch and work (default limit and tiers) with the post-commit give-back, `LocalGroupConcurrency` on work, wake-ups when a slot frees (see "Group concurrency" below) | done |
-| M5b | Pub/sub, dead letter redrive, flows and the flow resolver, update/upsert | planned |
+| M5b | Dead letter redrive: `Redrive` and `PreviewRedrive` with every pg-boss filter, policy conflicts failed in place, dependency rows moved to the redriven job, wake-ups of the destination queues (see "Dead letter redrive" below) | done |
+| M5c | Pub/sub, flows and the flow resolver, update/upsert | planned |
 | M6 | Operations: monitoring statistics, `queue_stats`, instance registry, warnings table, RRULE, second precision | planned |
 
 ### Runtime fixes that the SQL does not carry
@@ -278,7 +279,8 @@ About half of pg-boss's 2026 concurrency fixes live in its JavaScript, not its S
 | A cron instance that lost the claim retries timed from the claimed row's age | #914 | M4 |
 | Group concurrency give-back loop, and a wake-up after a give-back | #976, #1023 | M5a |
 | Wake local workers after a complete, cancel or delete on the client's own pool that freed a group or policy slot, and after a local group slot frees; the settle statements also send NOTIFY (see "What wakes a worker") | abay | M5a |
-| Upsert as update, insert with `upsert_by_key`, update again | #942 | M5b |
+| Wake local workers of each destination queue after a `Redrive` on the client's own pool; the redrive statement also sends NOTIFY (see "What wakes a worker") | abay | M5b |
+| Upsert as update, insert with `upsert_by_key`, update again | #942 | M5c |
 | Periodic rebuild of bloated job indexes. Until this lands, Go-only deployments should schedule `REINDEX INDEX CONCURRENTLY` on the job indexes themselves | #876 | M6 |
 
 ### Group concurrency (M5a)
@@ -296,6 +298,24 @@ abay additions:
 - When a local give-back fails, the jobs it was giving back are left out of the batch and the rest of the batch runs. pg-boss runs none of the batch. Jobs the policy refuses to take back run, as with the global give-back.
 - The slot-freeing wake-ups below. pg-boss wakes nobody when a slot frees: a job held back by a group limit or a policy waits for the next poll.
 
+### Dead letter redrive (M5b)
+
+Ported from pg-boss 12.41.0:
+- One statement (`plans.ts` `redriveJobs`, abay's `plans.RedriveJobs`). It locks up to `limit` candidates oldest first with `FOR UPDATE SKIP LOCKED`, gives each a new id up front, re-creates them in the queue each came from (`source_name`, or the `destination` override) with that queue's current settings through the parent job table with `ON CONFLICT DO NOTHING`, deletes the dead letter rows it re-created, and fails in place the ones a policy refused, with the `redrive_conflict` output (`redriveConflictSet`). In a `key_strict_fifo` dead letter queue only the oldest refused job per key is failed (`redriveConflictFailable`).
+- The candidate predicate (`redriveWhere`), shared by the redrive and the preview, so a preview never counts a job the redrive would skip or skips one it would move. Only jobs not yet active are candidates, and a `key_strict_fifo` job whose key is held by an active, retrying or failed job is not one. The filters are `destination`, `sourceName`, `data` (containment), `createdBefore` and `ids`, each NULL when unset.
+- The columns of a redriven job (`REDRIVE_INSERT_COLUMNS`, `redriveInsertValues`): data, priority, singleton key, group and trace context carried over, `source_root_id` carried on, every queue setting from the destination as configured now, `blocking` when the failed job still has dependents.
+- The dependency move (`repointed`): `job_dependency` rows whose parent is the failed job point at the redriven job. Schema version 1 has `job_dependency` and the `blocking`, `blocked` and `pending_dependencies` columns. The port needed no schema change. abay has no flow API yet. The test writes the rows directly.
+- `previewRedrive`: at most `limit` jobs a redrive would move and at most `limit` it would leave in place, unordered, grouped by destination in Go, most first.
+- Validation (`manager.ts` `#redriveFilterValues`, `redrive`, `previewRedrive`): queue names checked, `data` a JSON object, `ids` non-empty, redrive limit at least 1 (default 1000), preview limit 1 to 100000 (default 1000).
+- Skipped: the CockroachDB multi-statement path (`selectRedriveCandidates` and the statements after it).
+
+abay additions:
+- `Redrive` returns the jobs created per destination queue and the number failed in place, not only the count moved. The statement reports them from `ins` and `conflicted`.
+- The redrive statement sends one NOTIFY per destination queue that has `notify` set and received a job due now, joined to the live `queue.notify`, in the same statement. On the client's own pool `Redrive` also wakes this process's workers of every destination queue.
+- One `RedriveOptions` type serves both calls. The same value gives the same match. Its `Limit` has each call's bounds.
+- `ids` must be uuids, checked in Go. A malformed one is `ErrInvalidArgument`, not a database error.
+- No SQL function for redrive. The SQL API (D7) is for creating jobs from other clients, and a function would belong to the schema version and its manifest. Redrive stays a Go call.
+
 ### What wakes a worker (M2)
 
 Users of pg-boss name polling latency as its main cost: a job waits up to one polling interval before a worker sees it, and a chain of jobs pays that at every step (see `docs/research/go-background-jobs.md` section 9.1). pg-boss 12.41.0 does not wake a local worker on `send`, and its LISTEN/NOTIFY support is off by default. abay keeps polling as the only thing correctness depends on, and adds the wake-ups below on top. None of them changes the schema.
@@ -309,10 +329,12 @@ Users of pg-boss name polling latency as its main cost: a job waits up to one po
 | NOTIFY on fail, retry, resume | The fail statements (`FailJobsByID`, `FailJobsByTimeout`, `FailJobsByHeartbeat`) send one transactional NOTIFY per queue with `notify` set that now holds a job due at once: the job's queue for a retry without delay, the dead letter queue for a copy. `RetryJobs` and `ResumeJobs` do the same for their queue. Gated as `InsertJobs` is (`start_after <= job_now()`) | abay addition: pg-boss 12.41.0 sends no NOTIFY from these statements. A retry with a delay sends nothing; the next-due timer or the next poll finds it |
 | Local slot freed (M5a) | `Complete`, `Cancel`, `DeleteJob` or their `ByID` variants, or a worker's completion, on the client's own pool settled a job with a `group_id` or a `singleton`, `stately` or `key_strict_fifo` policy (a delete counts only a job that was not completed or cancelled). The statements report this as a `freed` column. A fail already wakes the queue (above). With `LocalGroupConcurrency`, a handler that returns wakes the other workers of its `Work` call | abay addition. Not used on a caller's transaction. A completion wakes every worker of the queue in this process, as a NOTIFY does |
 | NOTIFY on slot freed (M5a) | `CompleteJobs`, `CancelJobs` and `DeleteJobsByID` send one NOTIFY for their queue, in the same statement, when a settled row frees a slot as above. They are built with the notify CTE only when the client's cached queue has `notify` set, as `InsertJobs` is, so a queue without `notify` runs the statement it ran before plus the `freed` column. The fail statements add the queue of a failed job that was active and had a `group_id` or a `singleton` or `stately` policy to `failNotified`, behind its live `queue.notify` join. A `key_strict_fifo` job still holds its key once failed, so its fail adds nothing | abay addition. A NOTIFY for a slot nobody waits for costs each listening instance one fetch per worker of the queue |
+| Local redrive (M5b) | `Redrive` on the client's own pool re-created jobs in one or more queues | abay addition. Every destination queue's workers wake, since a redriven job is due at once. Not used on a caller's transaction |
+| NOTIFY on redrive (M5b) | The redrive statement sends one NOTIFY per destination queue with `notify` set that received a job due now (`start_after <= job_now()`), joined to the live `queue.notify` as `failNotified` is | abay addition: pg-boss 12.41.0 sends no NOTIFY from `redriveJobs` |
 
 A wake-up only makes the worker fetch sooner. It never carries the job, so a duplicate or late wake-up is harmless.
 
-Flows have a second source of delay: the resolver that releases the next step runs on an interval claim (5 seconds by default in pg-boss). Whether abay can shorten that without breaking the shared claim is decided in M5b.
+Flows have a second source of delay: the resolver that releases the next step runs on an interval claim (5 seconds by default in pg-boss). Whether abay can shorten that without breaking the shared claim is decided in M5c.
 
 ### Positioning and documentation duties
 

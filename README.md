@@ -271,6 +271,33 @@ err = abayClient.CreateQueue(ctx, "email", abay.QueueOptions{
 
 With `RetryBackoff`, the delay before retry number `c+1` is drawn at random from `[base * 2^c, base * 2^(c+1))` seconds, where `base` is `RetryDelay` (at least one second), capped by `RetryDelayMax`. A job that fails for the last time on a queue with a dead letter queue is copied there as a new job with the same data; the copy's `SourceName`, `SourceID`, `SourceRetryCount` and `SourceOutput` say where it came from (read them with `IncludeMetadata`). `Retry` moves failed jobs back to `retry` by id, and `Resume` brings back cancelled ones.
 
+### Redriving dead letter jobs
+
+Once the cause of the failures is fixed, `Redrive` moves the jobs waiting in a dead letter queue back to the queue each came from (its `SourceName`). Each moved job is a new job with a new id, retry count 0 and no output. It takes that queue's current retry, expiry, retention, deletion, heartbeat, policy and dead letter settings, and keeps its data, priority, singleton key and group. Settings the original `Send` set on the job are not restored. `SourceRootID` still names the job `Send` created, however many trips it has made.
+
+```go
+// Move back what is in the dead letter queue now, 500 jobs per call.
+opts := abay.RedriveOptions{CreatedBefore: time.Now(), Limit: 500}
+for {
+	res, err := abayClient.Redrive(ctx, "email.dead", opts)
+	if err != nil {
+		return err
+	}
+	if res.Moved+res.Conflicted == 0 {
+		break
+	}
+}
+left, err := abayClient.PreviewRedrive(ctx, "email.dead", opts)
+// left.Unroutable jobs have no source queue to go back to.
+```
+
+- **Filters.** `SourceName`, `Data` (payload containment, as in `FindJobs`), `CreatedBefore` and `IDs` narrow what moves. `Destination` sends every matched job to one queue instead, and is the only way to move a job with no source queue. `Limit` caps one call (default 1000), oldest jobs first.
+- **Preview.** `PreviewRedrive` with the same options uses the same matching. It reports the queues the jobs would go to (`Destinations`, with counts) and the jobs a redrive would leave in place (`Unroutable`: no source queue and no `Destination`, or a queue that no longer exists). It reads at most `Limit` jobs of each kind instead of counting them all.
+- **What moves.** Only jobs still waiting in the dead letter queue (created, or retry). A job its workers already failed stays.
+- **Conflicts.** A job the destination's `short`, `stately` or `exclusive` policy refuses, because a job with the same singleton key is already there or moved earlier in the same call, stays in the dead letter queue as failed. Its `Output` says why (`"reason": "redrive_conflict"`, the constant `abay.RedriveConflictReason`). `Retry` it after the job it collided with has finished, and the next redrive moves it. The result's `Conflicted` counts these. The preview cannot see them ahead of time.
+- **Safety.** Redrives running at once on one dead letter queue take different jobs. With `RedriveOptions.DB` the move commits or rolls back with your transaction.
+- **Wake-ups.** Workers of the queues that received jobs wake at once (see [Latency](#latency)).
+
 ### Manual fetch and settle
 
 Without a worker loop, `Fetch` claims jobs and you settle them with `Complete`, `Fail`, `Cancel` or `DeleteJob` before their `ExpireIn` passes (and `Touch` them within their `Heartbeat`, if they have one).
@@ -487,6 +514,7 @@ Polling is what correctness depends on: an idle worker fetches every `WorkOption
 | Next-due timer | The worker's last fetch, or a local send, saw a job whose start time is in the future. One timer per worker. |
 | `ResumeQueue` | The queue was resumed after a pause. |
 | Fail, `Retry`, `Resume` | On abay's own pool: `Fail`, `FailByID`, a worker's fail or the supervisor's expiry sweep failed jobs of the queue (the workers of the queue and of its dead letter queue wake), or `Retry` or `Resume` made jobs runnable again. From any process, or your transaction at commit: the same statements send a NOTIFY for a queue with `Notify` set that now holds a job due at once, a retry without delay or a dead letter copy. |
+| `Redrive` | `Redrive` moved jobs back to their queues. On abay's own pool the workers of each of those queues wake. From any process, or your transaction at commit: the statement sends a NOTIFY for each of those queues with `Notify` set. |
 | A slot freed | A job that held a slot another job waits for was completed, cancelled, deleted, failed or expired: a job of a [group](#group-concurrency), or one of a `PolicySingleton`, `PolicyStately` or `PolicyKeyStrictFIFO` queue (a failed `PolicyKeyStrictFIFO` job still holds its key). On abay's own pool the queue's workers wake. From any process, or your transaction at commit: the statement sends a NOTIFY for a queue with `Notify` set. With `LocalGroupConcurrency`, a handler that returns also wakes the other workers of its `Work` call. |
 
 Measured by this project's tests on one development machine against a local database, with the notify polling interval at 30 seconds so that polling did not help. These are observations, not guarantees:
@@ -500,6 +528,7 @@ Measured by this project's tests on one development machine against a local data
 | A failed job retried without delay, or its dead letter copy | 2 to 95 ms after the fail, whether by `Fail` in the same process, by NOTIFY after a `Fail` in another client, or after a supervisor expiry sweep |
 | A failed job retried with a 1 second delay | picked up 1.01 s after the fail |
 | A job held back by a group limit or a singleton key, once the job holding the slot is completed, cancelled, deleted, failed or expired | 1 to 21 ms after the call, in the same process or by NOTIFY from another client |
+| A job moved back by `Redrive` | 4 to 39 ms after the call, in the same process or by NOTIFY from another client |
 | A new 250 ms interval schedule, stored on the lease holder, by another client, or in a transaction | first job 10 to 185 ms after `ScheduleEvery` returned or the transaction committed (at the schedule's next grid instant), with the default 30 second claim interval |
 
 A retry with a delay sends no NOTIFY, because nothing can run yet: a worker woken by the fail in the same process reads the next due time and sets its timer, and other processes' workers find it at their next poll or through their own next-due timer. A dead letter queue named only on the job (`SendOptions.DeadLetter`), and not read back with the job, is not woken in the same process; its NOTIFY (with `Notify` set) or its next poll covers it.
