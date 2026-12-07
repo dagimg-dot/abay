@@ -1,0 +1,614 @@
+# abay
+
+abay is a job queue for Go that stores its queues and jobs in PostgreSQL. You send a job (a JSON payload for a named queue), and workers in any of your processes fetch it, run your handler, and mark it completed or failed. Failed jobs are retried, and jobs that keep failing can go to a dead letter queue. There is no broker and no extra service: everything is rows in one PostgreSQL schema, so a job can be written in the same transaction as the business data it belongs to.
+
+abay is for durable background work at low to moderate volume: emails, webhooks, exports, scheduled tasks, follow-up work after a write. It is not a message broker and not built for sustained high throughput; for that, use a broker such as NATS JetStream, Kafka or SQS.
+
+The design and SQL are derived from the Node.js library [pg-boss](https://github.com/timgit/pg-boss) (see [Credits](#credits)). abay is a standalone Go library: it does not share a database with pg-boss and cannot read a pg-boss schema.
+
+abay is pre-release. See [Status](#status).
+
+## Contents
+
+- [Requirements and install](#requirements-and-install)
+- [Quick start](#quick-start)
+- [Core concepts](#core-concepts)
+- [Scheduling](#scheduling)
+- [Creating jobs from SQL](#creating-jobs-from-sql)
+- [Delivery guarantees](#delivery-guarantees)
+- [Latency](#latency)
+- [Operations](#operations)
+- [Configuration reference](#configuration-reference)
+- [Errors and warnings](#errors-and-warnings)
+- [Benchmark](#benchmark)
+- [How it compares](#how-it-compares)
+- [Status](#status)
+- [Development](#development)
+- [Credits](#credits)
+- [License](#license)
+
+## Requirements and install
+
+- Go 1.25 or later.
+- PostgreSQL 13 or later is the design target. The test suite runs on PostgreSQL 18 only, so older versions are untested.
+- No PostgreSQL extension is needed, so managed services such as Amazon RDS work.
+- The only dependency is [pgx v5](https://github.com/jackc/pgx).
+
+```sh
+go get github.com/dagimg-dot/abay
+```
+
+On first `Start`, abay creates the schema `abay` (or the one you configure) with its tables and functions. The database role needs permission to create a schema. Otherwise create the schema beforehand, let the role create tables in it, and set `CreateSchema` to false (see the [configuration reference](#configuration-reference)).
+
+## Quick start
+
+This program connects, starts abay, creates a queue, starts a worker, sends one job, and stops cleanly on Ctrl-C or SIGTERM. Run it with `DATABASE_URL` set to a PostgreSQL connection string.
+
+<!-- program: example_quickstart_test.go -->
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/dagimg-dot/abay"
+)
+
+func main() {
+	// ctx is cancelled on Ctrl-C (SIGINT) or SIGTERM.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// For example postgres://user:password@localhost:5432/app
+	cfg := abay.Config{ConnString: os.Getenv("DATABASE_URL")}
+	if err := run(ctx, cfg); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// welcome is the job's payload. It is stored as JSON.
+type welcome struct {
+	Email string `json:"email"`
+}
+
+func run(ctx context.Context, cfg abay.Config) error {
+	abayClient, err := abay.New(cfg)
+	if err != nil {
+		return err
+	}
+	// Start connects, installs the schema on first use and starts the background work.
+	if err := abayClient.Start(ctx); err != nil {
+		return err
+	}
+	defer func() {
+		// ctx is already cancelled here. Stop with a fresh context that outlasts
+		// Config.StopTimeout (30s by default), so running handlers get that long to finish.
+		stopCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		if err := abayClient.Stop(stopCtx); err != nil {
+			log.Print(err)
+		}
+	}()
+
+	// Creating a queue that exists already does nothing.
+	if err := abayClient.CreateQueue(ctx, "welcome-email", abay.QueueOptions{}); err != nil {
+		return err
+	}
+
+	// A job can run more than once, so the handler must be safe to repeat.
+	_, err = abayClient.WorkJob(ctx, "welcome-email", func(ctx context.Context, job *abay.Job) error {
+		var w welcome
+		if err := job.Unmarshal(&w); err != nil {
+			return err
+		}
+		fmt.Println("sending welcome email to", w.Email)
+		return nil // nil completes the job; an error fails it and it is retried
+	}, abay.WorkOptions{})
+	if err != nil {
+		return err
+	}
+
+	if _, err := abayClient.Send(ctx, "welcome-email", welcome{Email: "ada@example.com"}, abay.SendOptions{}); err != nil {
+		return err
+	}
+
+	<-ctx.Done() // work until a signal arrives
+	return nil
+}
+```
+
+The same program is kept in [`example_quickstart_test.go`](example_quickstart_test.go), where the test suite runs it against a real database, and a test checks that this block matches it. More examples, each run by the test suite, are in the `example_*_test.go` files and on the package documentation.
+
+A `Client` is safe for concurrent use. Create one per process and share it. Every method takes a `context.Context` first, and durations are `time.Duration`. Optional settings whose unset state differs from their zero value are pointers; `abay.Ptr(v)` makes one, for example `RetryLimit: abay.Ptr(0)`.
+
+## Core concepts
+
+### Queues and policies
+
+A queue must be created before jobs are sent to it. `CreateQueue` on an existing queue does nothing; `UpdateQueue` changes its settings for jobs sent afterwards. Queue names may hold letters, digits, underscores, hyphens, periods and slashes.
+
+```go
+err := abayClient.CreateQueue(ctx, "invoice.render", abay.QueueOptions{
+	Policy:     abay.PolicyStandard,
+	RetryLimit: abay.Ptr(5),
+	RetryDelay: 10 * time.Second,
+	ExpireIn:   5 * time.Minute,
+	Notify:     true,
+})
+```
+
+A queue's policy decides which jobs may exist side by side for the same singleton key (`SendOptions.SingletonKey`). Each policy is a unique partial index in the database, so it holds across every process. A send the policy refuses is dropped: `Send` returns an empty id and a nil error. The policy and `Partition` cannot change after the queue is created.
+
+| Policy | Meaning |
+|---|---|
+| `PolicyStandard` | No limit. The default. |
+| `PolicyShort` | At most one waiting (created) job per key. |
+| `PolicySingleton` | At most one active job per key. |
+| `PolicyStately` | At most one job per key in each of the created, retry and active states. |
+| `PolicyExclusive` | At most one job per key across the created, retry and active states. |
+| `PolicyKeyStrictFIFO` | The jobs of each key run one at a time, in creation order. A key is blocked while one of its jobs is active, waiting for a retry, or failed. Every job needs a singleton key. |
+
+Jobs without a singleton key all count as one key, so a `PolicyShort` queue holds at most one waiting job without a key. `PolicyKeyStrictFIFO` queues refuse jobs without a key.
+
+`Partition: true` gives a queue its own job table instead of the shared `job_common` table. Deleting such a queue drops its table. Every duration on a queue or job is stored in whole seconds and must be a whole number of seconds.
+
+### Sending
+
+`Send` returns the new job's id. The payload is any value `encoding/json` can marshal.
+
+```go
+id, err := abayClient.Send(ctx, "invoice.render", invoice{ID: 1001}, abay.SendOptions{
+	Priority:     10,               // higher is fetched first; default 0
+	StartAfter:   30 * time.Second, // or StartAt: a time.Time
+	SingletonKey: "invoice-1001",   // the key the queue's policy applies to
+	RetryLimit:   abay.Ptr(3),      // unset options inherit the queue's settings
+})
+if err != nil {
+	return err
+}
+if id == "" {
+	// The queue's policy, a throttle slot or an existing id refused the job.
+}
+```
+
+Shorthands for common options:
+
+```go
+abayClient.SendAfter(ctx, "reminder", data, time.Hour, abay.SendOptions{})
+abayClient.SendAt(ctx, "reminder", data, tomorrow9am, abay.SendOptions{})
+
+// At most one job per key in each one-minute slot (slots are aligned to the Unix epoch).
+abayClient.SendThrottled(ctx, "reindex", data, time.Minute, "account-42", abay.SendOptions{})
+
+// As SendThrottled, but a job refused by the current slot goes into the next one, deferred to its
+// start. It returns "" only when both slots are taken.
+abayClient.SendDebounced(ctx, "reindex", data, time.Minute, "account-42", abay.SendOptions{})
+```
+
+`Insert` sends many jobs in one statement and returns the ids of those inserted. Jobs a policy refuses are skipped, so the ids can be fewer than the jobs and are not in their order.
+
+```go
+ids, err := abayClient.Insert(ctx, "thumbnails", []abay.JobInsert{
+	{Data: image{ID: 1}},
+	{Data: image{ID: 2}, Priority: 5},
+}, abay.InsertOptions{})
+```
+
+**Sending inside your own transaction.** Pass a `pgx.Tx` (or any `abay.DB`: `*pgxpool.Pool`, `*pgx.Conn`, `pgx.Tx`) as `SendOptions.DB`. The job then exists only if your transaction commits, and it is never visible to workers before the data it refers to. abay never begins, commits or rolls back your transaction.
+
+```go
+tx, err := pool.Begin(ctx)
+if err != nil {
+	return err
+}
+defer tx.Rollback(ctx)
+
+if _, err := tx.Exec(ctx, `INSERT INTO invoices (id, total) VALUES ($1, $2)`, 1001, 4200); err != nil {
+	return err
+}
+if _, err := abayClient.Send(ctx, "invoice.email", invoice{ID: 1001}, abay.SendOptions{DB: tx}); err != nil {
+	return err
+}
+return tx.Commit(ctx)
+```
+
+`Insert`, `Fetch`, `Complete`, `Fail`, `Schedule` and the other data methods take the same `DB` option. A job sent in your transaction does not wake this process's workers directly, because abay cannot see when you commit; on a queue with `Notify` set, the NOTIFY sent at commit wakes them (see [Latency](#latency)).
+
+### Workers
+
+`Work` starts workers that fetch jobs, call your handler and settle the jobs by what it returns: `nil` completes them, an error fails them, and a panic is recovered and fails them with a `*abay.PanicError`.
+
+```go
+// A batch handler: up to BatchSize jobs per call.
+id, err := abayClient.Work(ctx, "thumbnails", func(ctx context.Context, jobs []*abay.Job) error {
+	for _, job := range jobs {
+		var img image
+		if err := job.Unmarshal(&img); err != nil {
+			return err // fails every job of the batch
+		}
+		// ...
+	}
+	return nil // completes every job of the batch
+}, abay.WorkOptions{
+	BatchSize:        10, // jobs per fetch and per handler call; default 1
+	LocalConcurrency: 4,  // worker loops in this process; default 1
+})
+
+// A single-job handler.
+id, err = abayClient.WorkJob(ctx, "invoice.render", func(ctx context.Context, job *abay.Job) error {
+	// Record a result on the completed job.
+	return abay.SetOutput(ctx, map[string]string{"pdf": "invoices/1001.pdf"})
+}, abay.WorkOptions{})
+```
+
+- **Concurrency.** Each of the `LocalConcurrency` workers handles one batch at a time, so at most `LocalConcurrency` handlers of one `Work` call run at once in this process. Every process that calls `Work` adds its own workers; `SELECT ... FOR UPDATE SKIP LOCKED` keeps them from claiming the same job.
+- **Handler timeout.** A handler's context ends when the batch has run longer than the largest `ExpireIn` of its jobs (15 minutes by default). The jobs are failed, and `context.Cause(ctx)` is `abay.ErrHandlerTimeout`. A handler that ignores its context keeps its worker from fetching until it returns, and abay emits `WarningHandlerOverrun`.
+- **Heartbeats.** On a queue or job with `Heartbeat` set (at least 10 seconds), the worker touches the running jobs every half heartbeat (`WorkOptions.HeartbeatRefresh`). The supervisor fails an active job whose heartbeat is late, so a dead worker is noticed sooner than `ExpireIn`. When a touch finds that a job is no longer held by this worker, that job's context is cancelled with `abay.ErrClaimLost` (`abay.JobContext` gives each job's own context in a batch).
+- **Output.** `abay.SetOutput(ctx, v)` stores `v` on the jobs when the handler returns nil. A handler error is stored as the output of a failed job. A JSON object is stored as it is, `null` as no output, and anything else as `{"value": ...}`.
+- **Stopping workers.** `OffWork(ctx, queueOrID)` stops the workers of one queue or of one `Work` call and waits until their last batch is settled. `Stop` stops all of them.
+
+### Retries, backoff and dead letter queues
+
+A failed job with retries left moves to the `retry` state and runs again after its retry delay; otherwise it ends `failed`. `RetryLimit` (default 2) counts retries, so a job runs at most `RetryLimit + 1` times. `Job.RetryCount` tells the handler which attempt is running (0 for the first).
+
+```go
+err := abayClient.CreateQueue(ctx, "email.dead", abay.QueueOptions{})
+err = abayClient.CreateQueue(ctx, "email", abay.QueueOptions{
+	RetryLimit:    abay.Ptr(5),
+	RetryDelay:    10 * time.Second,           // the delay, or the base of the backoff
+	RetryBackoff:  true,                       // exponential delays with jitter
+	RetryDelayMax: abay.Ptr(10 * time.Minute), // cap on the backoff delay
+	DeadLetter:    "email.dead",               // must already exist
+})
+```
+
+With `RetryBackoff`, the delay before retry number `c+1` is drawn at random from `[base * 2^c, base * 2^(c+1))` seconds, where `base` is `RetryDelay` (at least one second), capped by `RetryDelayMax`. A job that fails for the last time on a queue with a dead letter queue is copied there as a new job with the same data; the copy's `SourceName`, `SourceID`, `SourceRetryCount` and `SourceOutput` say where it came from (read them with `IncludeMetadata`). `Retry` moves failed jobs back to `retry` by id, and `Resume` brings back cancelled ones.
+
+### Manual fetch and settle
+
+Without a worker loop, `Fetch` claims jobs and you settle them with `Complete`, `Fail`, `Cancel` or `DeleteJob` before their `ExpireIn` passes (and `Touch` them within their `Heartbeat`, if they have one).
+
+```go
+jobs, err := abayClient.Fetch(ctx, "exports", abay.FetchOptions{BatchSize: 10})
+if err != nil {
+	return err
+}
+for _, job := range jobs {
+	// ...
+}
+res, err := abayClient.Complete(ctx, "exports", jobs, nil, abay.CompleteOptions{})
+if errors.Is(err, abay.ErrNotSettled) {
+	// Some jobs expired or were claimed again since this fetch; res.Settled lists the others.
+}
+```
+
+**Attempt fencing.** A fetched `*Job` carries the attempt it was fetched at (`RetryCount`). `Complete`, `Fail`, `Cancel`, `Touch` and `DeleteJob` act only on that attempt. If the job expired, failed or was claimed again since, the call changes nothing for that job and returns an error wrapping `ErrNotSettled`, so inside your transaction you can roll back. The `ByID` variants (`CompleteByID`, `FailByID` and so on) act on whatever attempt is current and are not fenced. Fetching or settling inside your transaction works through `FetchOptions.DB` and the `DB` field of the settle options.
+
+## Scheduling
+
+Schedules are stored in the database. Every started client with `Config.Schedule` (the default) takes part: every `CronMonitorInterval` (30 seconds by default) each instance tries one claim, and the winner sends what is due for the whole deployment and holds a lease until the next claim. Each occurrence is sent at most once, because the statement that inserts its jobs also moves the schedule's cursor. A schedule you store, change or remove takes effect at once on the instance that holds the lease: the statement that writes it also sends a NOTIFY, and that instance reads its schedules again when it arrives (and right away when the write ran on its own pool). Without LISTEN (`ListenNotify` off on the lease holder), or when the notification is lost, the change takes effect at the next claim, up to `CronMonitorInterval` later. A schedule written in your transaction takes effect when it commits. Cron schedules at the default minute precision are evaluated at each claim, so they are sent up to `CronMonitorInterval` after their minute begins, as before.
+
+### Cron
+
+```go
+err := abayClient.Schedule(ctx, "digest", "0 7 * * 1-5", digest{Edition: "morning"}, abay.ScheduleOptions{
+	Key:      "weekday-morning", // several schedules per queue; default ""
+	TimeZone: "Europe/Berlin",   // IANA zone, default UTC; daylight saving is handled as cron does
+	Missed:   abay.MissedOnce,   // default MissedSkip
+	Job:      abay.SendOptions{Priority: 5},
+})
+```
+
+- Expressions have 5 fields (minute hour day-of-month month day-of-week) or 6 with seconds first.
+- `Precision: abay.PrecisionSecond` evaluates the schedule every second on the lease holder, so a 6-field expression can fire several times a minute. The default, `PrecisionMinute`, sends at most one job per minute.
+- `Missed` decides what happens to occurrences that came due while no instance was scheduling: `MissedSkip` sends nothing for them, `MissedOnce` sends one job for all of them.
+- `Unschedule` removes a schedule, `GetSchedules` lists them, and `DeleteQueue` removes a queue's schedules with it. RRULE schedules are not supported (`ErrNotSupported`).
+
+### Interval schedules
+
+`ScheduleEvery` sends a job at every multiple of an interval since the Unix epoch, so every instance computes the same instants. The lease holder ticks each interval on its own timer.
+
+```go
+err := abayClient.CreateQueue(ctx, "dispatch.tick", abay.QueueOptions{Policy: abay.PolicyShort, Notify: true})
+err = abayClient.ScheduleEvery(ctx, "dispatch.tick", 250*time.Millisecond, nil, abay.ScheduleOptions{})
+```
+
+- The floor is 100 ms (`abay.MinScheduleEvery`), and the interval must be a whole number of milliseconds. Each tick is one insert and one cursor update.
+- The queue must have `Notify` set. Pickup below a second depends on NOTIFY waking workers; polling alone would add up to a polling interval to every tick.
+- The queue must not have `PolicyStandard` unless you set `AllowBacklog`. With `PolicyShort`, if handling a tick takes longer than the interval, the next tick is dropped instead of queued behind it.
+- Missed ticks are always skipped. After a pause or a handoff of the claim (up to `CronMonitorInterval`), the schedule resumes from the current occurrence and never sends a backlog.
+
+### Leader
+
+`Leader` runs a function in process, every interval, on whichever started client holds a named lease. It creates no jobs.
+
+```go
+l, err := abayClient.Leader(ctx, "dispatcher", 20*time.Millisecond, func(ctx context.Context) error {
+	return dispatchOnce(ctx) // re-read current state and act on it
+}, abay.LeaderOptions{})
+if err != nil {
+	return err
+}
+defer l.Stop(context.Background())
+```
+
+The lease lasts `LeaseTTL` (5 seconds by default) and is renewed every third of that, so the database sees about one write every 1.7 seconds however short the interval. Runs never overlap, and skipped ticks are not replayed. A holder that cannot renew steps down by its own clock before another instance can take over, and cancels the running function's context with cause `abay.ErrLeaseLost`. Failover after a crash takes up to `LeaseTTL`; a clean `Stop` hands over within a third of it. A rare overlapping run on two instances is still possible (for example after a long process pause), so the function must tolerate it. Errors and panics from the function go to `OnError` and do not end leadership.
+
+### Which one to use
+
+| You need | Use |
+|---|---|
+| Work at fixed wall-clock times (daily, hourly, weekdays at 07:00), in a time zone | `Schedule` (cron) |
+| A durable job every N seconds or milliseconds, retried on failure and visible in the job table | `ScheduleEvery` |
+| An in-process loop on one instance, where a skipped tick is harmless, or an interval below 100 ms | `Leader` |
+
+## Creating jobs from SQL
+
+Every abay schema has two functions that create jobs with the same statement `Send` and `Insert` run. A trigger, a `pg_cron` entry, `psql`, or a service in another language can use them to enqueue in its own transaction. Use them rather than inserting into the job table: they copy the queue's policy onto the job, inherit the queue's settings, compute throttle slots, skip a job a policy refuses instead of failing the transaction, and send NOTIFY on a notify queue.
+
+```sql
+abay.send(queue text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS uuid
+abay.send_batch(queue text, jobs jsonb) RETURNS SETOF uuid
+```
+
+```sql
+SELECT abay.send('orders.assign', '{"orderId": 42}');
+SELECT abay.send('orders.assign', '{"orderId": 42}', '{"startAfter": 30, "singletonKey": "42"}');
+SELECT abay.send_batch('orders.assign', '[{"data": {"orderId": 1}}, {"data": {"orderId": 2}, "priority": 5}]');
+```
+
+`send` returns the new job's id, or NULL when a policy, a throttle slot or an existing id refused the job. `send_batch` returns the ids it created, which may be fewer than the jobs and are not in their order. The functions live in the configured schema: `myschema.send` for `Schema: "myschema"`.
+
+The options object of `send`, and each job object of `send_batch`, take these keys. A missing key or a JSON null inherits the queue's setting, then the default. Durations are whole seconds.
+
+| Key | Value | Go equivalent |
+|---|---|---|
+| `id` | uuid | `SendOptions.ID` |
+| `priority` | integer, higher is fetched first | `Priority` |
+| `startAfter` | seconds as a number, an interval such as `"5 minutes"`, or a timestamp such as `"2026-12-05T10:00:00Z"` | `StartAfter`, `StartAt` |
+| `singletonKey` | non-empty string; required on a `key_strict_fifo` queue | `SingletonKey` |
+| `singletonSeconds` | throttle slot width, at least 1 | `Throttle` |
+| `singletonNextSlot` | true or false; `send` only | `Debounce` |
+| `groupId`, `groupTier` | concurrency group; `groupTier` needs `groupId` | `Group` |
+| `deadLetter` | name of an existing queue | `DeadLetter` |
+| `retryLimit` | at least 0 | `RetryLimit` |
+| `retryDelay` | at least 0 | `RetryDelay` |
+| `retryBackoff` | true or false | `RetryBackoff` |
+| `retryDelayMax` | at least 0, only with `retryBackoff` true | `RetryDelayMax` |
+| `expireInSeconds` | 1 to 1209600 (14 days) | `ExpireIn` |
+| `retentionSeconds` | at least 1 | `Retention` |
+| `deleteAfterSeconds` | at least 0; 0 keeps the job forever | `DeleteAfter` |
+| `heartbeatSeconds` | at least 10 | `Heartbeat` |
+| `data` | the payload; `send_batch` job objects only | the `data` argument |
+
+Errors raise and abort the statement, and with it the caller's transaction:
+
+| SQLSTATE | When |
+|---|---|
+| `QB001` | The queue, or the `deadLetter` queue, does not exist. |
+| `22023` (`invalid_parameter_value`) | An unknown key, a value of the wrong type or out of range, a missing required key, or a malformed argument. The message names the key. |
+
+A job a policy or throttle refuses never raises.
+
+The functions run in the caller's transaction, so a job sent from a trigger commits or rolls back with the row that fired it:
+
+```sql
+CREATE FUNCTION app.enqueue_order() RETURNS trigger AS $$
+BEGIN
+  PERFORM abay.send('orders.assign', jsonb_build_object('orderId', NEW.id),
+                    jsonb_build_object('singletonKey', NEW.id::text));
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER enqueue_order AFTER INSERT ON app.orders
+  FOR EACH ROW EXECUTE FUNCTION app.enqueue_order();
+```
+
+**Permissions.** The functions are `SECURITY INVOKER`, so they run with the caller's privileges. This is the minimal set a role needs to call them, here for schema `abay` and role `app`. A test revokes each grant in turn and checks that the call then fails.
+
+```sql
+GRANT USAGE ON SCHEMA abay TO app;
+GRANT EXECUTE ON FUNCTION abay.send(text, jsonb, jsonb) TO app;
+GRANT EXECUTE ON FUNCTION abay.send_batch(text, jsonb) TO app;
+GRANT EXECUTE ON FUNCTION abay.job_now() TO app;
+GRANT SELECT ON abay.queue TO app;
+GRANT INSERT, SELECT (id, start_after) ON abay.job_common TO app;
+```
+
+The `EXECUTE` grants matter only where `EXECUTE` was revoked from `PUBLIC`; PostgreSQL grants it to `PUBLIC` by default. The column-level `SELECT` is what the insert's `RETURNING` reads, so the role cannot read other jobs' data. `job_common` holds every queue created without `Partition`. A queue with `Partition` has its own table, which needs the same grant after `CreateQueue`:
+
+```sql
+SELECT table_name FROM abay.queue WHERE name = 'orders.assign';
+GRANT INSERT, SELECT (id, start_after) ON abay.<table_name> TO app;
+```
+
+Jobs created this way are ordinary jobs, worked by Go workers like any other.
+
+## Delivery guarantees
+
+**At least once.** abay runs every job until it is completed, cancelled, deleted, or out of retries, and it can run a job more than once:
+
+- A worker is killed, or loses its connection, after doing the work but before recording it. The job stays active until its `ExpireIn` passes (or its heartbeat is late, with `Heartbeat` set), the supervisor fails it, and it is retried.
+- A handler runs past its timeout. Its job is failed and retried, possibly while the first run is still going if the handler ignores its context.
+- The supervisor fails a job whose heartbeat was late although its worker was only slow.
+
+So **handlers must be safe to repeat**: check whether the work was already done, use an idempotency key with external services, or make the effect idempotent.
+
+**What attempt fencing protects.** Settling is keyed on the job id and the attempt (`RetryCount`) a fetch handed out. A stale worker whose job was failed and claimed again cannot complete it, fail it or touch its heartbeat: the call affects nothing. In `Work` that shows up as `WarningJobNotSettled`; in `Complete` and the other fenced calls as `ErrNotSettled`. Fencing does not stop the stale handler's own side effects. Two runs of the same job can overlap in time, which is why handlers must be safe to repeat.
+
+**What `Stop` does.** `Stop` first stops the leaders and the scheduler, so this instance creates no more jobs. Then workers stop fetching at once and their running handlers get `Config.StopTimeout` (30 seconds by default) to finish. Jobs still held after that, or when `Stop`'s context ends sooner, are failed so they are retried at once rather than after `ExpireIn`, and the handlers' contexts are cancelled with cause `abay.ErrShutdown`. `Stop` then waits for the handlers to return for at most `abay.StopHandlerWait` (3 seconds), or until its context ends. A handler that has not returned by then is left running in its goroutine, and `Stop` returns an error wrapping `abay.ErrHandlersRunning` (a `*abay.HandlersRunningError` with the count and the queues). In every case `Stop` closes the listener, the supervisor and the pool if abay opened it, and the client can be started again. So with `context.Background()`, `Stop` returns after at most `StopTimeout` plus `StopHandlerWait`, plus a few seconds for statements in flight.
+
+**Wiring it to signals.** A context that is already done is a fast path: `Stop` skips the grace period, fails the held jobs at once, cancels the handlers and does not wait for them. The context from `signal.NotifyContext` is done once the signal arrives, so passing it to `Stop` takes that fast path by accident. Call `Stop` with a fresh context whose deadline is longer than `StopTimeout`, as the [quick start](#quick-start) does. Container platforms send SIGTERM and kill the process after their own grace period (30 seconds on Kubernetes by default), so keep `StopTimeout` plus `StopHandlerWait` shorter than that.
+
+## Latency
+
+Polling is what correctness depends on: an idle worker fetches every `WorkOptions.PollingInterval` (2 seconds by default, at least 100 ms). These wake-ups make it fetch sooner. A wake-up never carries the job, so a duplicate or late wake-up is harmless.
+
+| Wake-up | When |
+|---|---|
+| Local send | `Send` or `Insert` in this process created a job that is due now, on abay's own pool. Not when you pass your own transaction, because abay cannot know when it commits. |
+| NOTIFY | Any process, or your transaction at commit, inserted into a queue that has `Notify` set, and this client's LISTEN connection is up (`Config.ListenNotify`, on by default). While it is up, workers on notify queues poll only every `NotifyPollingInterval` (30 seconds by default). |
+| Next-due timer | The worker's last fetch, or a local send, saw a job whose start time is in the future. One timer per worker. |
+| `ResumeQueue` | The queue was resumed after a pause. |
+| Fail, `Retry`, `Resume` | On abay's own pool: `Fail`, `FailByID`, a worker's fail or the supervisor's expiry sweep failed jobs of the queue (the workers of the queue and of its dead letter queue wake), or `Retry` or `Resume` made jobs runnable again. From any process, or your transaction at commit: the same statements send a NOTIFY for a queue with `Notify` set that now holds a job due at once, a retry without delay or a dead letter copy. |
+
+Measured by this project's tests on one development machine against a local database, with the notify polling interval at 30 seconds so that polling did not help. These are observations, not guarantees:
+
+| Path | Time from send to the handler starting |
+|---|---|
+| Send in the same process | 3 to 12 ms |
+| NOTIFY from another client | 6 to 43 ms |
+| A job sent with a 1 second delay | picked up 1.01 to 1.03 s after the send |
+| A 250 ms interval schedule | handled about 1 ms after its grid instant typically, at most 9 ms |
+| A failed job retried without delay, or its dead letter copy | 2 to 95 ms after the fail, whether by `Fail` in the same process, by NOTIFY after a `Fail` in another client, or after a supervisor expiry sweep |
+| A failed job retried with a 1 second delay | picked up 1.01 s after the fail |
+| A new 250 ms interval schedule, stored on the lease holder, by another client, or in a transaction | first job 10 to 185 ms after `ScheduleEvery` returned or the transaction committed (at the schedule's next grid instant), with the default 30 second claim interval |
+
+A retry with a delay sends no NOTIFY, because nothing can run yet: a worker woken by the fail in the same process reads the next due time and sets its timer, and other processes' workers find it at their next poll or through their own next-due timer. A dead letter queue named only on the job (`SendOptions.DeadLetter`), and not read back with the job, is not woken in the same process; its NOTIFY (with `Notify` set) or its next poll covers it.
+
+## Operations
+
+**Supervision.** The supervisor fails active jobs that ran past their `ExpireIn` or missed their heartbeat, so they are retried, and deletes jobs past their retention (`Retention`: how long a job may wait to start; `DeleteAfter`: how long a finished job is kept). It runs every `SuperviseInterval` in every started client unless `Supervise` is false, checks each queue at most every `MonitorInterval` for expiry and every `MaintenanceInterval` for retention, and deletes in batches, each in its own transaction. `abayClient.Supervise(ctx, queues...)` runs a pass on demand.
+
+**Several instances.** Every instance may run supervision and scheduling. They coordinate through claims in the database (a conditional update on a timestamp column), so no job is failed or deleted twice and each schedule occurrence is sent once. You can turn either off on some instances, for example short-lived ones, with `Supervise: abay.Ptr(false)` or `Schedule: abay.Ptr(false)`.
+
+**Connections.** With `ListenNotify` on (the default), each started client holds one dedicated connection for LISTEN, opened outside the pool from the same connection settings. It checks every 10 seconds that it is still listening, and reconnects with backoff when it is not. Turn it off with `ListenNotify: abay.Ptr(false)`; workers then rely on local sends, timers and polling.
+
+**PgBouncer.** In transaction pooling mode, PgBouncer does not keep a session on one server connection, so LISTEN does not stay registered. The listener's check then fails, abay emits `WarningListenNotifyUnavailable` and reconnects, and notifications are not delivered reliably. Set `ListenNotify: abay.Ptr(false)` for a client connected through such a pooler. Apart from LISTEN, abay keeps no session state: its advisory locks and `SET LOCAL` settings are transaction-scoped, and it sends no multi-statement strings. abay has not been tested behind PgBouncer. Configure pgx's statement handling for your PgBouncer version as for any pgx program (for example `default_query_exec_mode` in the connection string).
+
+**Schema and versions.** `Config.Schema` names the schema (default `abay`). At `Start`:
+
+| The schema holds | `Start` does |
+|---|---|
+| Nothing | Installs the current version (`abay.SchemaVersion`), or fails with `ErrSchemaNotInstalled` when `Migrate` is false. |
+| The current version | Runs on it. It warns (`WarningJobIndexes`) about job indexes that are missing or not valid yet. |
+| An older abay version | Upgrades it step by step under an advisory lock, or fails with `ErrSchemaTooOld` when `Migrate` is false. |
+| A newer version, or a pg-boss schema | Fails with `ErrSchemaTooNew`, whatever `Migrate` says. |
+
+Several instances starting at once are safe: the install and upgrades run under one advisory lock.
+
+**Dead rows.** Every claim, completion and delete leaves dead rows that autovacuum must clean up, as in any PostgreSQL queue. In an early version of the benchmark below, one fetch and complete at a time on the shared table fell from about 2,000 to 370 jobs a second when earlier runs had filled the same table and deleted their queues, leaving dead rows behind. Keep autovacuum able to keep up (no long-running transactions on the same database), consider `Partition` for a high-volume queue, and, because abay does not yet rebuild bloated job indexes itself, schedule `REINDEX INDEX CONCURRENTLY` on the job indexes if they grow.
+
+**Monitoring.** Queue statistics are not implemented yet. The count fields of `Queue` (`QueuedCount`, `ActiveCount` and the like) stay at zero, `TotalCount` counts only retained finished jobs, and `WarningQueueSize` emits no warning. Use `FindJobs`, `GetJob`, or SQL on the job table to inspect jobs, and `OnError` and `OnWarning` to see background trouble.
+
+## Configuration reference
+
+Exactly one of `ConnString` and `Pool` must be set. Every other field is optional, and its zero value selects the default. A field set out of range makes `New` fail with an error wrapping `ErrInvalidConfig`.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `ConnString` | `string` | none | PostgreSQL connection string, in any form `pgxpool.ParseConfig` accepts. abay opens its own pool from it at `Start` and closes it at `Stop`. Pool settings such as `pool_max_conns` go in the string. |
+| `Pool` | `*pgxpool.Pool` | none | A pool you own, used instead of `ConnString`. abay never closes it. |
+| `Schema` | `string` | `"abay"` | Schema holding abay's tables and functions. A bare name holds letters, digits and underscores and is folded to lower case; write it in double quotes to use it verbatim. At most 50 bytes. |
+| `Migrate` | `*bool` | true | Lets `Start` install a missing schema and upgrade an older one. When false, `Start` only checks the version. |
+| `CreateSchema` | `*bool` | true | Lets the install run `CREATE SCHEMA IF NOT EXISTS`. When false the schema must exist. |
+| `AllowSchemaCaseVariant` | `bool` | false | Installs even when a schema whose name differs only by case already holds abay. Otherwise `Start` fails with `ErrSchemaCaseVariant`. |
+| `Supervise` | `*bool` | true | Runs the supervisor (expiry, heartbeat failure, retention) in this process. |
+| `Schedule` | `*bool` | true | Runs the scheduler (cron and interval schedules) in this process. |
+| `SuperviseInterval` | `time.Duration` | 60s | How often the supervisor runs a pass. 1s to 24h. |
+| `MonitorInterval` | `time.Duration` | 60s | How often each queue is checked for expired and heartbeat-lost jobs. 1s to 24h. |
+| `MaintenanceInterval` | `time.Duration` | 24h | How often each queue's retention is enforced. 1s to 24h. |
+| `SlowQueryWarning` | `time.Duration` | 30s | A supervisor statement slower than this emits `WarningSlowQuery`. At least 1s. |
+| `QueueCacheInterval` | `time.Duration` | 60s | How often the in-memory queue cache is reloaded. 1s to 24h. |
+| `CronMonitorInterval` | `time.Duration` | 30s | How often each instance tries the scheduler's claim, and how long a won claim lasts. Whole seconds, 1s to 45s. |
+| `ClockMonitorInterval` | `time.Duration` | 10m | How often the scheduler compares this machine's clock with the database's. 1s to 10m. |
+| `StartAttempts` | `int` | 1 | How many times `Start` tries before returning the last error, waiting 1s, doubling to at most 30s, between attempts. |
+| `ListenNotify` | `*bool` | true | Keeps a dedicated LISTEN connection so a NOTIFY on a queue with `Notify` wakes this process's workers. |
+| `StopTimeout` | `time.Duration` | 30s | How long `Stop` lets running handlers finish before failing their jobs. 1s to 24h. |
+| `OnError` | `func(error)` | nil | Receives errors from background work as `*abay.OpError`. Errors from method calls are returned instead. |
+| `OnWarning` | `func(Warning)` | nil | Receives warnings (`abay.Warning`). |
+
+A panic in `OnError` or `OnWarning` is recovered. Worker settings (`BatchSize`, `LocalConcurrency`, `PollingInterval`, `NotifyPollingInterval`, `HeartbeatRefresh`, priority bounds) are in `WorkOptions`, and queue settings in `QueueOptions`; see the package documentation.
+
+## Errors and warnings
+
+Errors returned by abay wrap these sentinels. Test them with `errors.Is`.
+
+| Error | Meaning and what to do |
+|---|---|
+| `ErrInvalidConfig` | `New` rejected the `Config`. Fix the configuration; `Start` never retries it. |
+| `ErrInvalidArgument` | A method rejected an argument, such as a queue name or an option out of range. Fix the call. |
+| `ErrNotStarted` | The method needs a started client: call `Start` first, or do not call it after `Stop`. |
+| `ErrQueueNotFound` | The queue, or a dead letter queue it names, does not exist. Create it with `CreateQueue`. |
+| `ErrQueueInUse` | `DeleteQueue` refused a queue that another queue or job names as its dead letter queue. Change or delete those first. |
+| `ErrQueueBusy` | `DeleteQueue` could not lock a partitioned queue's table within about three seconds. The queue is left in place; try again. |
+| `ErrNotSettled` | A fenced `Complete`, `Fail`, `Cancel`, `Touch` or `DeleteJob` settled fewer jobs than given: they expired or were claimed again. The result lists the jobs settled; `errors.As` with `*abay.NotSettledError` gives the missing ids. Roll back your transaction if it depends on them. |
+| `ErrNotSupported` | The feature is not implemented, such as an RRULE schedule. |
+| `ErrLeaseLost` | Cause of a `Leader` function's context when this instance lost the lease. Stop the current run. |
+| `ErrHandlersRunning` | `Stop` cancelled handlers that had not returned `StopHandlerWait` later. Their jobs were failed and everything else was stopped; `errors.As` with `*abay.HandlersRunningError` gives the count and the queues. Make the handlers return when their context is done. |
+| `ErrSchemaNotInstalled` | `Start` with `Migrate` false found no abay schema. Install it with a client that may migrate. |
+| `ErrSchemaTooOld` | The schema is older than this release and was not upgraded. Start with `Migrate` on. |
+| `ErrSchemaTooNew` | The schema was installed by a newer abay release, or by pg-boss. Use that release or another schema. |
+| `ErrSchemaCaseVariant` | Another schema whose name differs only by case holds abay. Check `Schema`, or set `AllowSchemaCaseVariant`. |
+
+A handler's context is cancelled with one of these causes, read with `context.Cause(ctx)`: `ErrHandlerTimeout` (the batch ran past its `ExpireIn`), `ErrClaimLost` (a heartbeat found the job no longer held), `ErrShutdown` (`Stop` ran out of time).
+
+`abay.IsTransient(err)` reports whether an error is a failure that clears up on its own: a lost or refused connection, a server shutdown, a deadlock or a serialization failure. Retrying the same call later is reasonable for those. Background errors reach `OnError` as `*abay.OpError`, which names the operation and the queue and has a `Transient` field; no background loop stops on an error.
+
+Warnings reach `OnWarning` as `abay.Warning` with a `Type`, a message and data. The types are the `Warning*` constants: `WarningStartRetry`, `WarningJobIndexes`, `WarningSlowQuery`, `WarningClockSkew`, `WarningInvalidSchedule`, `WarningHandlerOverrun`, `WarningJobNotSettled`, `WarningWorkerQueueDeleted` and `WarningListenNotifyUnavailable`.
+
+## Benchmark
+
+`bench_test.go` measures the main paths against a real database. Each run starts a client with default settings (and a pool of up to 32 connections) on a new schema and an empty queue, either in the shared job table or with its own partition, and handlers do nothing. Figures are jobs per second of measured time, measured on this machine in one run of `go test -run '^$' -bench . -benchtime 3s .`:
+
+| Benchmark | What one iteration does | Shared table | Own partition |
+|---|---|---|---|
+| `Send` | send one job | 3,004 | 2,889 |
+| `Insert100` | insert 100 jobs in one call | 36,015 | 33,674 |
+| `FetchComplete` | fetch one job, complete it | 1,531 | 2,199 |
+| `FetchComplete100` | fetch 100 jobs, complete them | 19,152 | 18,385 |
+| `WorkBacklog`, 1 worker | work off a queue filled beforehand, one job per fetch | 1,422 | 1,517 |
+| `Work`, 1 worker | insert and work at the same time, one job per fetch | 615 | 804 |
+| `Work`, 4 workers | as above | 774 | 1,060 |
+| `Work`, 16 workers | as above | 1,589 | 2,133 |
+
+`WorkBacklog` is the row to compare with `FetchComplete`: the queue is filled before the clock starts, and each job costs the same two statements, a fetch and a complete. The worker loop runs no other statement for a full batch, and one more (the read of the next due time) after a fetch that came back short. Counted with a pgx tracer over 2,000 jobs, that is 2.0 statements per job with one job per fetch and 0.02 with 100 per fetch. A CPU profile showed the process idle most of the time, waiting for the database. In three runs of the shared-table pair, made one after the other on this machine, `FetchComplete` measured 1,507 to 1,764 jobs per second and `WorkBacklog` 1,458 to 1,622, so the worker loop's own cost is small next to this machine's noise. The `Work` rows measure something else: they insert the jobs in batches of 100 while the workers run, so the clock includes the inserts, and the fetches compete with them on the same table and index. They stop the clock when the last job is completed.
+
+The machine: an Apple M1 Pro (8 cores: 6 performance, 2 efficiency) with 16 GB of RAM, running Arch Linux ARM (Linux 7.2), Go 1.27.4 for linux/arm64. PostgreSQL 18.7 (the `postgres:18.7-alpine` image) runs in Docker on the same machine with its data on tmpfs and default settings. The machine was in ordinary desktop use, with memory under pressure, and repeated runs of the same benchmark differed by as much as 40 percent, more than most differences between the two columns. tmpfs makes writes faster than a real disk would, so these figures are upper bounds for this machine, not a promise for yours.
+
+## How it compares
+
+[River](https://github.com/riverqueue/river) is the default choice for background jobs in Go on PostgreSQL. It is mature, has a web UI, a larger community and active maintainers, and its open-source edition covers what most applications need. If you have no specific reason to pick abay, pick River.
+
+What abay has that differs:
+
+- Queue policies (`short`, `singleton`, `stately`, `exclusive`, `key_strict_fifo`) and dead letter queues, with no paid tier. River keeps its dead letter queue, strict per-key ordering (sequences) and durable periodic jobs in River Pro.
+- SQL functions (`abay.send`, `abay.send_batch`) that create jobs correctly from triggers, `pg_cron` or any language.
+- Schedules stored in the database, including interval schedules down to 100 ms, and `Leader` for in-process loops on one instance.
+- Wake-ups on local sends, NOTIFY and the next due time, so most jobs do not wait for a polling interval.
+
+What abay lacks: a web UI, workflows (flows), pub/sub, group concurrency limits, RRULE schedules, queue statistics, any production track record, and more than one maintainer.
+
+Other free options with features River keeps in Pro include [Workhorse](https://github.com/stablemates/workhorse) (Apache-2.0, PostgreSQL, workers in several languages, young), [DBOS Transact](https://github.com/dbos-inc/dbos-transact-golang) (MIT, durable workflows and queues on your PostgreSQL) and, if you already run Redis, [asynq](https://github.com/hibiken/asynq) (which cannot enqueue in a transaction with your SQL data).
+
+## Status
+
+Pre-release. The API and the database schema may change without notice before a first tagged release, and abay has not been used in production yet. The test suite (unit and integration tests against a real PostgreSQL) passes with the race detector.
+
+## Development
+
+The tests need a PostgreSQL database. `compose.yaml` starts one on `127.0.0.1:5466` with its data on tmpfs:
+
+```sh
+docker compose up -d
+go test -race ./...
+```
+
+Tests connect to `ABAY_TEST_DATABASE_URL`, by default `postgres://abay:abay@127.0.0.1:5466/abay?sslmode=disable`. Each test creates a schema with a random name and drops it afterwards, so tests run in parallel and leave nothing behind. Tests skip when the database is unreachable; the examples cannot skip, so they fail. Benchmarks run only when asked for: `go test -run '^$' -bench . -benchtime 3s .`
+
+The public package is in the repository root with its tests beside it, and everything else is under `internal/` (SQL builders, schema install, supervisor, scheduler, leader, listener). Design decisions are in [`docs/DESIGN.md`](docs/DESIGN.md).
+
+## Credits
+
+abay's design and SQL are derived from [pg-boss](https://github.com/timgit/pg-boss) by Tim Jones, MIT license, studied at version 12.41.0. "Derived" means that abay's schema (tables, indexes, the job state enum) began as a copy of pg-boss's schema version 48, and that abay's SQL statements are ported from pg-boss statement for statement, keeping the fixes for races and deadlocks they carry. The Go code, the API, and the additions (the SQL send functions, interval schedules, `Leader`, the wake-ups) are abay's own. abay does not interoperate with pg-boss. The pg-boss license notice is in [`NOTICE`](NOTICE).
+
+## License
+
+License: to be decided by the author.
