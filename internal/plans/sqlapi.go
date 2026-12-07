@@ -8,20 +8,23 @@ import (
 	"github.com/dagimg-dot/abay/internal/schema"
 )
 
-// The SQL API (DESIGN D7): <schema>.send and <schema>.send_batch, plpgsql functions installed with
-// the schema that create jobs from SQL, for triggers, pg_cron, psql or services in other languages.
-// Their insert is InsertJobs, the statement Go's Send and Insert run, embedded as a format()
-// template: the text is identical except that the target table is spelled %I.%I, filled from the
-// queue's table_name at run time, and every other % is doubled. The functions validate the options
-// first, from the key table below, then run the insert with EXECUTE ... USING, binding the recordset
-// JSON as $1 and the queue name as $2 exactly as Go binds them.
+// The SQL API (DESIGN D7): <schema>.send, <schema>.send_batch and <schema>.publish, plpgsql
+// functions installed with the schema that create jobs from SQL, for triggers, pg_cron, psql or
+// services in other languages. The insert of send and send_batch is InsertJobs, the statement Go's
+// Send and Insert run, embedded as a format() template: the text is identical except that the
+// target table is spelled %I.%I, filled from the queue's table_name at run time, and every other %
+// is doubled. publish embeds PublishJobs, the statement Go's Publish runs, unchanged, since the
+// tables it names do not vary. The functions validate the options first, from the key table below,
+// then run the statement with EXECUTE ... USING, binding the recordset JSON as $1 and the queue
+// name (the event, for publish) as $2 exactly as Go binds them.
 
 func init() { schema.RegisterAPIFunctions(SQLAPIFunctions) }
 
 // SQLSTATEs the SQL API raises.
 const (
-	// SQLStateQueueNotFound is raised by send and send_batch when the queue, or a deadLetter queue
-	// named in the options, does not exist. It is an abay code in an implementation-defined class.
+	// SQLStateQueueNotFound is raised by send and send_batch when the queue, or by any function when
+	// a deadLetter queue named in the options, does not exist. It is an abay code in an
+	// implementation-defined class.
 	SQLStateQueueNotFound = "QB001"
 	// SQLStateInvalidOption is raised for an option key that is unknown, a value of the wrong type
 	// or out of range, a missing required option and a malformed argument. It is PostgreSQL's
@@ -95,17 +98,18 @@ func keyNames(keys []apiKey) []string {
 	return out
 }
 
-// SendOptionKeys returns the keys <schema>.send accepts in its options object.
+// SendOptionKeys returns the keys the options object of <schema>.send and <schema>.publish
+// accepts.
 func SendOptionKeys() []string { return keyNames(sendKeys()) }
 
 // SendBatchJobKeys returns the keys each object of <schema>.send_batch's jobs array accepts.
 func SendBatchJobKeys() []string { return keyNames(batchKeys()) }
 
-// SQLAPIFunctions returns the CREATE OR REPLACE FUNCTION statements of send and send_batch for the
-// configured schema string s, which must have passed schema.ValidateName. The schema package
-// installs them with every schema version.
+// SQLAPIFunctions returns the CREATE OR REPLACE FUNCTION statements of send, send_batch and
+// publish for the configured schema string s, which must have passed schema.ValidateName. The
+// schema package installs them with every schema version.
 func SQLAPIFunctions(s string) []string {
-	return []string{sendFunction(s), sendBatchFunction(s)}
+	return []string{sendFunction(s), sendBatchFunction(s), publishFunction(s)}
 }
 
 // apiTableToken stands for the target table while InsertJobs is turned into a format() template.

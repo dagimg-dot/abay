@@ -5,11 +5,12 @@ import (
 	"fmt"
 )
 
-// The SQL API (DESIGN D7) is a pair of functions, <schema>.send and <schema>.send_batch, installed
-// with the tables as part of every schema version. Their bodies are generated from the job insert
-// builder in package plans, so they run the same statement as Go's Send. plans imports this package
-// for names and qualification, so the dependency is inverted: plans registers its generator here
-// when it is initialized, and every program that installs a schema through abay links plans.
+// The SQL API (DESIGN D7) is three functions, <schema>.send, <schema>.send_batch and
+// <schema>.publish, installed with the tables as part of every schema version. Their bodies are
+// generated from the statement builders in package plans, so they run the same statements as Go's
+// Send, Insert and Publish. plans imports this package for names and qualification, so the
+// dependency is inverted: plans registers its generator here when it is initialized, and every
+// program that installs a schema through abay links plans.
 
 // apiFunctions builds the CREATE OR REPLACE FUNCTION statements of the SQL API for a configured
 // schema string. Set once, by package plans at init.

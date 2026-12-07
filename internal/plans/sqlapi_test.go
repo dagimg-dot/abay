@@ -11,19 +11,27 @@ import (
 func TestSQLAPIEmbedsInsertJobs(t *testing.T) {
 	for _, s := range []string{"abay", `"My-Schema"`} {
 		fns := SQLAPIFunctions(s)
-		if len(fns) != 2 {
+		if len(fns) != 3 {
 			t.Fatalf("%s: %d functions", s, len(fns))
 		}
 		for _, notify := range []bool{false, true} {
 			want := InsertJobs(s, InsertJobsOptions{Table: "T", Notify: notify})
 			want = strings.Replace(strings.ReplaceAll(want, "%", "%%"), q(s, "T"), "%I.%I", 1)
-			for i, fn := range fns {
+			for i, fn := range fns[:2] {
 				if !strings.Contains(fn, apiInsertTag+want+apiInsertTag) {
 					t.Errorf("%s: function %d does not embed InsertJobs (notify=%v)", s, i, notify)
 				}
 			}
 		}
-		if !strings.Contains(fns[0], "FUNCTION "+s+".send(") || !strings.Contains(fns[1], "FUNCTION "+s+".send_batch(") {
+		// publish embeds PublishJobs verbatim, both variants.
+		for _, debounce := range []bool{false, true} {
+			want := PublishJobs(s, PublishJobsOptions{Debounce: debounce})
+			if !strings.Contains(fns[2], publishTag+want+publishTag) {
+				t.Errorf("%s: publish does not embed PublishJobs (debounce=%v)", s, debounce)
+			}
+		}
+		if !strings.Contains(fns[0], "FUNCTION "+s+".send(") || !strings.Contains(fns[1], "FUNCTION "+s+".send_batch(") ||
+			!strings.Contains(fns[2], "FUNCTION "+s+".publish(") {
 			t.Errorf("%s: functions are not created in the schema", s)
 		}
 		for _, fn := range fns {

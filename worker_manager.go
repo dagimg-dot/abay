@@ -352,7 +352,18 @@ func (m *workerManager) inserted(queue string, recs []jobRecord) {
 	if due < 0 {
 		return
 	}
-	at := time.Now().Add(due)
+	m.dueIn(queue, due)
+}
+
+// dueIn is called after a job that becomes due in d was inserted into queue on the client's own
+// pool. A job due now (d <= 0) wakes the queue's workers; a deferred one gives them a hint of when
+// it becomes due, as inserted does.
+func (m *workerManager) dueIn(queue string, d time.Duration) {
+	if d <= 0 {
+		m.wakeQueue(queue)
+		return
+	}
+	at := time.Now().Add(d)
 	m.each(func(w *worker) bool { return w.queue == queue }, func(w *worker) { w.dueHint(at) })
 }
 

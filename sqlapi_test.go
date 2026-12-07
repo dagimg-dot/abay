@@ -780,7 +780,15 @@ func sqlAPIGrants(s, role string, tables []string) []string {
 			`GRANT SELECT (id) ON `+s+`.`+table+` TO `+role,
 			`GRANT SELECT (start_after) ON `+s+`.`+table+` TO `+role)
 	}
-	return grants
+	// publish inserts through the parent job table, whose privileges are the only ones checked, and
+	// reads the subscriptions. Its RETURNING reads name, id and start_after.
+	return append(grants,
+		`GRANT EXECUTE ON FUNCTION `+s+`.publish(text, jsonb, jsonb) TO `+role,
+		`GRANT SELECT ON `+s+`.subscription TO `+role,
+		`GRANT INSERT ON `+s+`.job TO `+role,
+		`GRANT SELECT (name) ON `+s+`.job TO `+role,
+		`GRANT SELECT (id) ON `+s+`.job TO `+role,
+		`GRANT SELECT (start_after) ON `+s+`.job TO `+role)
 }
 
 // docGrants returns the GRANT statements doc.go documents for the SQL API, for schema s, role and a
@@ -798,18 +806,18 @@ func docGrants(t *testing.T, s, role, own string) []string {
 			out = append(out, r.Replace("GRANT "+g))
 		}
 	}
-	if len(out) != 7 {
-		t.Fatalf("doc.go documents %d GRANT statements, want 7: %q", len(out), out)
+	if len(out) != 10 {
+		t.Fatalf("doc.go documents %d GRANT statements, want 10: %q", len(out), out)
 	}
 	return out
 }
 
 // The documented grants are enough, and nothing less is: a restricted role calls send and
 // send_batch on a notify queue on the shared table, a partitioned notify queue and a queue with a
-// dead letter queue, throttled and debounced, with only sqlAPIGrants; without any one of those
-// grants some call fails with insufficient_privilege; and a role with USAGE alone gets a
-// permission error and creates nothing. EXECUTE is revoked from PUBLIC first, so every function the
-// calls need shows up in the grant set.
+// dead letter queue, throttled and debounced, and publish to all three, with only sqlAPIGrants;
+// without any one of those grants some call fails with insufficient_privilege; and a role with
+// USAGE alone gets a permission error and creates nothing. EXECUTE is revoked from PUBLIC first, so
+// every function the calls need shows up in the grant set.
 func TestSQLAPIPermissions(t *testing.T) {
 	t.Parallel()
 	c, _ := startNew(t)
@@ -819,6 +827,7 @@ func TestSQLAPIPermissions(t *testing.T) {
 	mustCreate(t, c, "own", QueueOptions{Partition: true, Policy: PolicyShort, Notify: true})
 	mustCreate(t, c, "dead", QueueOptions{DeadLetter: "dlq"})
 	own := mustGet(t, c, "own").Table
+	mustSubscribe(t, c, "ev", "loud", "own", "dead")
 	pool := poolOf(t, c)
 
 	role := "abay_r_" + strings.TrimPrefix(s, "abay_t_")
@@ -869,6 +878,7 @@ func TestSQLAPIPermissions(t *testing.T) {
 	}
 	send := `SELECT ` + s + `.send($1, '{"n": 1}', $2::text::jsonb)::text`
 	batch := `SELECT id::text FROM ` + s + `.send_batch($1, '[{"data": {"n": 1}, "singletonKey": "b1"}, {"priority": 2, "singletonKey": "b2"}]') AS id`
+	publish := `SELECT id::text FROM ` + s + `.publish('ev', '{"n": 1}', $1::text::jsonb)`
 
 	for _, tc := range []struct {
 		queue string
@@ -894,24 +904,40 @@ func TestSQLAPIPermissions(t *testing.T) {
 			t.Errorf("send_batch %s as %s: %v %v", q, role, ids, err)
 		}
 	}
-	if n := queryInt(t, c, `SELECT count(*) FROM `+s+`.job`); n != 12 {
-		t.Errorf("%d jobs, want 12", n)
+	// own has the short policy, so it drops a second job of a key; with singletonNextSlot the others
+	// take the second into the next slot.
+	for _, tc := range []struct {
+		opts string
+		want int
+	}{
+		{`{"singletonKey": "p1"}`, 3},
+		{`{"singletonKey": "p1"}`, 2},
+		{`{"singletonSeconds": 3600, "singletonKey": "pd", "singletonNextSlot": true}`, 3},
+		{`{"singletonSeconds": 3600, "singletonKey": "pd", "singletonNextSlot": true}`, 2},
+		{`{"singletonKey": "p2", "deadLetter": "dlq", "retryLimit": 0}`, 3},
+	} {
+		if ids, err := as(role, publish, tc.opts); err != nil || len(ids) != tc.want {
+			t.Errorf("publish %s as %s: %v %v", tc.opts, role, ids, err)
+		}
+	}
+	if n := queryInt(t, c, `SELECT count(*) FROM `+s+`.job`); n != 25 {
+		t.Errorf("%d jobs, want 25", n)
 	}
 
-	for _, call := range [][]any{{send, "loud", `{}`}, {batch, "loud"}} {
+	for _, call := range [][]any{{send, "loud", `{}`}, {batch, "loud"}, {publish, `{"singletonKey": "x"}`}} {
 		_, err := as(bare, call[0].(string), call[1:]...)
 		if sqlState(err) != "42501" {
 			t.Errorf("as %s with USAGE only: want insufficient_privilege, got %v", bare, err)
 		}
 	}
-	if n := queryInt(t, c, `SELECT count(*) FROM `+s+`.job`); n != 12 {
-		t.Errorf("%d jobs after the refused calls, want 12", n)
+	if n := queryInt(t, c, `SELECT count(*) FROM `+s+`.job`); n != 25 {
+		t.Errorf("%d jobs after the refused calls, want 25", n)
 	}
 
 	// Each grant is needed: without it some call fails with insufficient_privilege.
 	calls := [][]any{
 		{send, "loud", `{}`}, {send, "own", `{"singletonKey": "x"}`}, {send, "dead", `{"deadLetter": "dlq"}`},
-		{batch, "loud"}, {batch, "own"},
+		{batch, "loud"}, {batch, "own"}, {publish, `{"singletonKey": "x"}`},
 	}
 	for _, g := range grants {
 		revoke := strings.Replace(strings.Replace(g, "GRANT ", "REVOKE ", 1), " TO ", " FROM ", 1)

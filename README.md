@@ -15,6 +15,7 @@ abay is pre-release. See [Status](#status).
 - [Core concepts](#core-concepts)
 - [Group concurrency](#group-concurrency)
 - [Scheduling](#scheduling)
+- [Pub/sub](#pubsub)
 - [Creating jobs from SQL](#creating-jobs-from-sql)
 - [Delivery guarantees](#delivery-guarantees)
 - [Latency](#latency)
@@ -404,24 +405,55 @@ The lease lasts `LeaseTTL` (5 seconds by default) and is renewed every third of 
 | A durable job every N seconds or milliseconds, retried on failure and visible in the job table | `ScheduleEvery` |
 | An in-process loop on one instance, where a skipped tick is harmless, or an interval below 100 ms | `Leader` |
 
+## Pub/sub
+
+`Subscribe` stores that a queue receives a job whenever an event is published. `Publish` sends one job to every queue subscribed to the event.
+
+```go
+for _, queue := range []string{"email.welcome", "crm.sync"} {
+	if err := abayClient.Subscribe(ctx, "user.signed-up", queue, abay.SubscribeOptions{}); err != nil {
+		return err
+	}
+}
+
+res, err := abayClient.Publish(ctx, "user.signed-up", signup{UserID: 7}, abay.SendOptions{SingletonKey: "user-7"})
+if err != nil {
+	return err
+}
+for _, job := range res.Jobs {
+	// job.Queue received the job job.ID.
+}
+// res.Dropped names the queues whose policy, a throttle slot or an existing id refused the job.
+```
+
+- **Each queue as `Send` would.** The job takes each queue's settings, policy and dead letter queue. The `SendOptions` apply to every queue; `ID`, when set, is the job's id in each of them. A queue that drops the job does not stop the others from getting it.
+- **One statement.** The jobs for all subscribed queues are created by one statement, so they commit together or not at all. With `SendOptions.DB` they commit with your transaction. pg-boss sends to each queue separately; this is an abay addition.
+- **No subscribers.** Publishing an event no queue subscribes to is not an error. The result is empty.
+- **`PolicyKeyStrictFIFO` queues** need a `SingletonKey`. When one is subscribed and the key is unset, `Publish` creates no job in any queue and returns an error wrapping `ErrInvalidArgument`.
+- **Managing subscriptions.** Subscribing again is not an error. `Unsubscribe` removes one subscription, and `DeleteQueue` removes a queue's subscriptions with it. `GetSubscriptions` lists them in event and queue order, filtered by `Event` and paged with `Limit` and `After`. All of them take a `DB` option.
+- **Wake-ups.** Workers of the queues that received a job wake at once (see [Latency](#latency)).
+- **From SQL.** `abay.publish` does the same from a trigger or any client (see [Creating jobs from SQL](#creating-jobs-from-sql)).
+
 ## Creating jobs from SQL
 
-Every abay schema has two functions that create jobs with the same statement `Send` and `Insert` run. A trigger, a `pg_cron` entry, `psql`, or a service in another language can use them to enqueue in its own transaction. Use them rather than inserting into the job table: they copy the queue's policy onto the job, inherit the queue's settings, compute throttle slots, skip a job a policy refuses instead of failing the transaction, and send NOTIFY on a notify queue.
+Every abay schema has functions that create jobs with the same statements `Send`, `Insert` and `Publish` run. A trigger, a `pg_cron` entry, `psql`, or a service in another language can use them to enqueue in its own transaction. Use them rather than inserting into the job table: they copy the queue's policy onto the job, inherit the queue's settings, compute throttle slots, skip a job a policy refuses instead of failing the transaction, and send NOTIFY on a notify queue.
 
 ```sql
 abay.send(queue text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS uuid
 abay.send_batch(queue text, jobs jsonb) RETURNS SETOF uuid
+abay.publish(event text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS TABLE (queue text, id uuid)
 ```
 
 ```sql
 SELECT abay.send('orders.assign', '{"orderId": 42}');
 SELECT abay.send('orders.assign', '{"orderId": 42}', '{"startAfter": 30, "singletonKey": "42"}');
 SELECT abay.send_batch('orders.assign', '[{"data": {"orderId": 1}}, {"data": {"orderId": 2}, "priority": 5}]');
+SELECT queue, id FROM abay.publish('user.signed-up', '{"userId": 7}');
 ```
 
-`send` returns the new job's id, or NULL when a policy, a throttle slot or an existing id refused the job. `send_batch` returns the ids it created, which may be fewer than the jobs and are not in their order. The functions live in the configured schema: `myschema.send` for `Schema: "myschema"`.
+`send` returns the new job's id, or NULL when a policy, a throttle slot or an existing id refused the job. `send_batch` returns the ids it created, which may be fewer than the jobs and are not in their order. `publish` sends one job to every queue subscribed to the event, as [`Publish`](#pubsub) does, and returns one row per subscribed queue in name order, with `id` NULL where that queue refused the job. An event nobody subscribes to returns no rows. It returns the queue with each id because the `id` option, when given, is the job's id in every queue. The functions live in the configured schema: `myschema.send` for `Schema: "myschema"`.
 
-The options object of `send`, and each job object of `send_batch`, take these keys. A missing key or a JSON null inherits the queue's setting, then the default. Durations are whole seconds.
+The options object of `send` and `publish`, and each job object of `send_batch`, take these keys. A missing key or a JSON null inherits the queue's setting, then the default. Durations are whole seconds.
 
 | Key | Value | Go equivalent |
 |---|---|---|
@@ -430,7 +462,7 @@ The options object of `send`, and each job object of `send_batch`, take these ke
 | `startAfter` | seconds as a number, an interval such as `"5 minutes"`, or a timestamp such as `"2026-12-05T10:00:00Z"` | `StartAfter`, `StartAt` |
 | `singletonKey` | non-empty string; required on a `key_strict_fifo` queue | `SingletonKey` |
 | `singletonSeconds` | throttle slot width, at least 1 | `Throttle` |
-| `singletonNextSlot` | true or false; `send` only | `Debounce` |
+| `singletonNextSlot` | true or false; `send` and `publish` only | `Debounce` |
 | `groupId`, `groupTier` | concurrency group; `groupTier` needs `groupId` | `Group` |
 | `deadLetter` | name of an existing queue | `DeadLetter` |
 | `retryLimit` | at least 0 | `RetryLimit` |
@@ -448,7 +480,7 @@ Errors raise and abort the statement, and with it the caller's transaction:
 | SQLSTATE | When |
 |---|---|
 | `QB001` | The queue, or the `deadLetter` queue, does not exist. |
-| `22023` (`invalid_parameter_value`) | An unknown key, a value of the wrong type or out of range, a missing required key, or a malformed argument. The message names the key. |
+| `22023` (`invalid_parameter_value`) | An unknown key, a value of the wrong type or out of range, a missing required key, or a malformed argument. The message names the key. For `publish` also an empty event, or no `singletonKey` while a `key_strict_fifo` queue is subscribed; then no queue gets a job. |
 
 A job a policy or throttle refuses never raises.
 
@@ -467,7 +499,7 @@ CREATE TRIGGER enqueue_order AFTER INSERT ON app.orders
   FOR EACH ROW EXECUTE FUNCTION app.enqueue_order();
 ```
 
-**Permissions.** The functions are `SECURITY INVOKER`, so they run with the caller's privileges. This is the minimal set a role needs to call them, here for schema `abay` and role `app`. A test revokes each grant in turn and checks that the call then fails.
+**Permissions.** The functions are `SECURITY INVOKER`, so they run with the caller's privileges. This is the minimal set a role needs to call `send` and `send_batch`, here for schema `abay` and role `app`. A test revokes each grant in turn and checks that the call then fails.
 
 ```sql
 GRANT USAGE ON SCHEMA abay TO app;
@@ -483,6 +515,14 @@ The `EXECUTE` grants matter only where `EXECUTE` was revoked from `PUBLIC`; Post
 ```sql
 SELECT table_name FROM abay.queue WHERE name = 'orders.assign';
 GRANT INSERT, SELECT (id, start_after) ON abay.<table_name> TO app;
+```
+
+`publish` needs the `USAGE`, `job_now` and `queue` grants above, and these three. It inserts through the parent job table, and PostgreSQL checks privileges only on that table, so `publish` needs no grant per partition. Its column `SELECT` is what its `RETURNING` reads. Through the parent it covers those three columns of every queue's jobs, never their data.
+
+```sql
+GRANT EXECUTE ON FUNCTION abay.publish(text, jsonb, jsonb) TO app;
+GRANT SELECT ON abay.subscription TO app;
+GRANT INSERT, SELECT (name, id, start_after) ON abay.job TO app;
 ```
 
 Jobs created this way are ordinary jobs, worked by Go workers like any other.
@@ -509,7 +549,7 @@ Polling is what correctness depends on: an idle worker fetches every `WorkOption
 
 | Wake-up | When |
 |---|---|
-| Local send | `Send` or `Insert` in this process created a job that is due now, on abay's own pool. Not when you pass your own transaction, because abay cannot know when it commits. |
+| Local send | `Send`, `Insert` or `Publish` in this process created a job that is due now, on abay's own pool (`Publish` wakes each queue that received one). Not when you pass your own transaction, because abay cannot know when it commits. |
 | NOTIFY | Any process, or your transaction at commit, inserted into a queue that has `Notify` set, and this client's LISTEN connection is up (`Config.ListenNotify`, on by default). While it is up, workers on notify queues poll only every `NotifyPollingInterval` (30 seconds by default). |
 | Next-due timer | The worker's last fetch, or a local send, saw a job whose start time is in the future. One timer per worker. |
 | `ResumeQueue` | The queue was resumed after a pause. |
@@ -529,6 +569,7 @@ Measured by this project's tests on one development machine against a local data
 | A failed job retried with a 1 second delay | picked up 1.01 s after the fail |
 | A job held back by a group limit or a singleton key, once the job holding the slot is completed, cancelled, deleted, failed or expired | 1 to 21 ms after the call, in the same process or by NOTIFY from another client |
 | A job moved back by `Redrive` | 4 to 39 ms after the call, in the same process or by NOTIFY from another client |
+| A job `Publish` sent to two subscribed queues, one with its own table | 4 to 29 ms after the call for each queue, in the same process or by NOTIFY from another client |
 | A new 250 ms interval schedule, stored on the lease holder, by another client, or in a transaction | first job 10 to 185 ms after `ScheduleEvery` returned or the transaction committed (at the schedule's next grid instant), with the default 30 second claim interval |
 
 A retry with a delay sends no NOTIFY, because nothing can run yet: a worker woken by the fail in the same process reads the next due time and sets its timer, and other processes' workers find it at their next poll or through their own next-due timer. A dead letter queue named only on the job (`SendOptions.DeadLetter`), and not read back with the job, is not woken in the same process; its NOTIFY (with `Notify` set) or its next poll covers it.
@@ -640,11 +681,12 @@ The machine: an Apple M1 Pro (8 cores: 6 performance, 2 efficiency) with 16 GB o
 What abay has that differs:
 
 - Queue policies (`short`, `singleton`, `stately`, `exclusive`, `key_strict_fifo`) and dead letter queues, with no paid tier. River keeps its dead letter queue, strict per-key ordering (sequences) and durable periodic jobs in River Pro.
-- SQL functions (`abay.send`, `abay.send_batch`) that create jobs correctly from triggers, `pg_cron` or any language.
+- SQL functions (`abay.send`, `abay.send_batch`, `abay.publish`) that create jobs correctly from triggers, `pg_cron` or any language.
+- `Publish` sends to every subscribed queue in one statement, so the jobs commit together.
 - Schedules stored in the database, including interval schedules down to 100 ms, and `Leader` for in-process loops on one instance.
 - Wake-ups on local sends, NOTIFY and the next due time, so most jobs do not wait for a polling interval.
 
-What abay lacks: a web UI, workflows (flows), pub/sub, RRULE schedules, queue statistics, any production track record, and more than one maintainer.
+What abay lacks: a web UI, workflows (flows), RRULE schedules, queue statistics, any production track record, and more than one maintainer.
 
 Other free options with features River keeps in Pro include [Workhorse](https://github.com/stablemates/workhorse) (Apache-2.0, PostgreSQL, workers in several languages, young), [DBOS Transact](https://github.com/dbos-inc/dbos-transact-golang) (MIT, durable workflows and queues on your PostgreSQL) and, if you already run Redis, [asynq](https://github.com/hibiken/asynq) (which cannot enqueue in a transaction with your SQL data).
 
@@ -667,7 +709,7 @@ The public package is in the repository root with its tests beside it, and every
 
 ## Credits
 
-abay's design and SQL are derived from [pg-boss](https://github.com/timgit/pg-boss) by Tim Jones, MIT license, studied at version 12.41.0. "Derived" means that abay's schema (tables, indexes, the job state enum) began as a copy of pg-boss's schema version 48, and that abay's SQL statements are ported from pg-boss statement for statement, keeping the fixes for races and deadlocks they carry. The Go code, the API, and the additions (the SQL send functions, interval schedules, `Leader`, the wake-ups) are abay's own. abay does not interoperate with pg-boss. The pg-boss license notice is in [`NOTICE`](NOTICE).
+abay's design and SQL are derived from [pg-boss](https://github.com/timgit/pg-boss) by Tim Jones, MIT license, studied at version 12.41.0. "Derived" means that abay's schema (tables, indexes, the job state enum) began as a copy of pg-boss's schema version 48, and that abay's SQL statements are ported from pg-boss statement for statement, keeping the fixes for races and deadlocks they carry. The Go code, the API, and the additions (the SQL send and publish functions, the one-statement publish, interval schedules, `Leader`, the wake-ups) are abay's own. abay does not interoperate with pg-boss. The pg-boss license notice is in [`NOTICE`](NOTICE).
 
 ## License
 

@@ -138,21 +138,24 @@ pg-boss has no SQL function for sending a job. Its installed functions are `crea
 | Returns no id when a policy or throttle drops the job | Raises a unique violation, which aborts the caller's transaction |
 | Sends NOTIFY when the queue has `notify` and the job is due | Sends nothing, so workers wait for the next poll |
 
-abay installs functions that run the same statement its Go `Send` runs:
+abay installs functions that run the same statements its Go `Send`, `Insert` and `Publish` run:
 
 ```sql
 SELECT abay.send('orders.assign', '{"orderId": 42}');                              -- returns the job id, or NULL when dropped
 SELECT abay.send('orders.assign', '{"orderId": 42}', '{"startAfter": 30, "singletonKey": "42"}');
 SELECT abay.send_batch('orders.assign', '[{"data": {...}}, {"data": {...}, "priority": 5}]');   -- returns the ids created
+SELECT queue, id FROM abay.publish('user.signed-up', '{"userId": 7}');            -- one row per subscribed queue, id NULL when dropped
 ```
+
+`publish(event text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS TABLE (queue text, id uuid)` was added in M5c, as part of schema version 1, which is not released yet. It returns the queue with each id rather than `SETOF uuid`: the `id` option, when given, is the job's id in every queue (the primary key is `(name, id)`), so ids alone cannot say which queue got a job, and a NULL id names the queue that dropped it, as `send` returns NULL.
 
 Rules:
 
 - **Inside the abay schema.** The functions are installed in the same schema as the tables (`abay` by default, or whatever `Config.Schema` names), so there is one schema to grant on, back up and drop. This is the owner's decision; an earlier draft kept them in a separate schema.
 - **Installed with the schema.** They are part of schema version 1 and are created with the tables, always. There is no switch to leave them out.
-- **One source.** The function body is generated from the same statement builder as Go's `Send` (`internal/plans`). Option keys are the ones that builder already reads: `id`, `priority`, `startAfter`, `singletonKey`, `singletonSeconds`, `singletonNextSlot` (debounce, `send` only), `groupId`, `groupTier`, `deadLetter`, `retryLimit`, `retryDelay`, `retryBackoff`, `retryDelayMax`, `expireInSeconds`, `retentionSeconds`, `deleteAfterSeconds`, `heartbeatSeconds`.
+- **One source.** The function body is generated from the same statement builder as Go's `Send` (`internal/plans`): `send` and `send_batch` embed `InsertJobs`, `publish` embeds `PublishJobs`, the statement of Go's `Publish`. Option keys are the ones those builders already read: `id`, `priority`, `startAfter`, `singletonKey`, `singletonSeconds`, `singletonNextSlot` (debounce, `send` and `publish` only), `groupId`, `groupTier`, `deadLetter`, `retryLimit`, `retryDelay`, `retryBackoff`, `retryDelayMax`, `expireInSeconds`, `retentionSeconds`, `deleteAfterSeconds`, `heartbeatSeconds`.
 - **Transactional.** It is plain DML in the caller's transaction, so a trigger, a `pg_cron` entry, `psql`, or a service in any language can enqueue atomically with its own write. Jobs created this way are ordinary abay jobs, worked by Go workers like any other.
-- **Errors.** Unknown queue or dead-letter queue raises SQLSTATE `QB001`. An unknown option key, a wrong type or an out-of-range value raises `22023` and names the key, so a typo is not ignored. A dropped job returns NULL and never raises.
+- **Errors.** Unknown queue or dead-letter queue raises SQLSTATE `QB001`. An unknown option key, a wrong type or an out-of-range value raises `22023` and names the key, so a typo is not ignored. A dropped job returns NULL and never raises. `publish` raises `22023` for an empty event, and for a job without `singletonKey` when a `key_strict_fifo` queue is subscribed (no queue then gets the job). An event nobody subscribes to returns no rows.
 - **Permissions.** `SECURITY INVOKER`. The minimal grant set, found by adding only what each permission error demanded and tested with a restricted role (each grant is revoked in turn and a call must fail), is:
 
   ```sql
@@ -166,9 +169,19 @@ Rules:
   -- SELECT table_name FROM abay.queue WHERE name = '<queue>';
   ```
 
-  The `SELECT` on the job table is column-level (`id` for `RETURNING`, `start_after` for the NOTIFY check), so the role cannot read other jobs' data. The `EXECUTE` grants only matter once `EXECUTE` has been revoked from `PUBLIC`. The test reads these statements from `doc.go`, so documentation and test cannot drift apart. A `SECURITY DEFINER` variant, which would let a role enqueue with `EXECUTE` alone, is left for later because it must come with `REVOKE ... FROM PUBLIC` and a pinned `search_path` to be safe.
+  `publish` needs `USAGE`, `job_now` and `queue` from the set above, and:
+
+  ```sql
+  GRANT EXECUTE ON FUNCTION abay.publish(text, jsonb, jsonb) TO app;
+  GRANT SELECT ON abay.subscription TO app;
+  GRANT INSERT, SELECT (name, id, start_after) ON abay.job TO app;
+  ```
+
+  It inserts through the parent job table, and PostgreSQL checks privileges only on the table a statement names, so `publish` needs no grant per partition. Its column `SELECT` covers those three columns of every queue's jobs through the parent.
+
+  The `SELECT` on the job table is column-level (`id` for `RETURNING`, `start_after` for the NOTIFY check, and for `publish` also `name`), so the role cannot read other jobs' data. The `EXECUTE` grants only matter once `EXECUTE` has been revoked from `PUBLIC`. The test reads these statements from `doc.go`, so documentation and test cannot drift apart. A `SECURITY DEFINER` variant, which would let a role enqueue with `EXECUTE` alone, is left for later because it must come with `REVOKE ... FROM PUBLIC` and a pinned `search_path` to be safe.
 - **Schema changes.** The functions belong to the schema version. A migration that changes the job table replaces them in the same step, so they cannot go stale.
-- **Test.** For every policy and a matrix of options, a job created by `abay.send` must equal, column by column apart from id and timestamps, a job created by Go's `Send`.
+- **Test.** For every policy and a matrix of options, a job created by `abay.send` must equal, column by column apart from id and timestamps, a job created by Go's `Send`. The same holds for each queue's job from `abay.publish` against Go's `Publish`, and for each queue's job from Go's `Publish` against Go's `Send` to that queue.
 
 ### D8. Schedules faster than once a second (abay addition)
 
@@ -257,7 +270,8 @@ Rules:
 | M4 | Scheduling: cron parser and matcher, `Schedule`/`Unschedule`/`GetSchedules`, cron pass with exactly-once send, time zones and DST, `missed: skip|once` | done, including second precision (moved up from M6), interval schedules and `Leader` (D8). RRULE is rejected as not supported |
 | M5a | Group concurrency: `GroupConcurrency` on fetch and work (default limit and tiers) with the post-commit give-back, `LocalGroupConcurrency` on work, wake-ups when a slot frees (see "Group concurrency" below) | done |
 | M5b | Dead letter redrive: `Redrive` and `PreviewRedrive` with every pg-boss filter, policy conflicts failed in place, dependency rows moved to the redriven job, wake-ups of the destination queues (see "Dead letter redrive" below) | done |
-| M5c | Pub/sub, flows and the flow resolver, update/upsert | planned |
+| M5c | Pub/sub: `Subscribe`, `Unsubscribe`, `GetSubscriptions`, and `Publish` as one statement that sends to every subscribed queue, with the SQL function `publish` and wake-ups of the subscribed queues (see "Pub/sub" below) | done |
+| M5d | Flows and the flow resolver, update/upsert | planned |
 | M6 | Operations: monitoring statistics, `queue_stats`, instance registry, warnings table, RRULE, second precision | planned |
 
 ### Runtime fixes that the SQL does not carry
@@ -280,7 +294,8 @@ About half of pg-boss's 2026 concurrency fixes live in its JavaScript, not its S
 | Group concurrency give-back loop, and a wake-up after a give-back | #976, #1023 | M5a |
 | Wake local workers after a complete, cancel or delete on the client's own pool that freed a group or policy slot, and after a local group slot frees; the settle statements also send NOTIFY (see "What wakes a worker") | abay | M5a |
 | Wake local workers of each destination queue after a `Redrive` on the client's own pool; the redrive statement also sends NOTIFY (see "What wakes a worker") | abay | M5b |
-| Upsert as update, insert with `upsert_by_key`, update again | #942 | M5c |
+| Wake local workers of each subscribed queue that received a job after a `Publish` on the client's own pool; the publish statement also sends NOTIFY (see "What wakes a worker") | abay | M5c |
+| Upsert as update, insert with `upsert_by_key`, update again | #942 | M5d |
 | Periodic rebuild of bloated job indexes. Until this lands, Go-only deployments should schedule `REINDEX INDEX CONCURRENTLY` on the job indexes themselves | #876 | M6 |
 
 ### Group concurrency (M5a)
@@ -316,13 +331,31 @@ abay additions:
 - `ids` must be uuids, checked in Go. A malformed one is `ErrInvalidArgument`, not a database error.
 - No SQL function for redrive. The SQL API (D7) is for creating jobs from other clients, and a function would belong to the schema version and its manifest. Redrive stays a Go call.
 
+### Pub/sub (M5c)
+
+Ported from pg-boss 12.41.0:
+- `Subscribe` (`manager.ts` `subscribe`, `plans.ts` `subscribe`): an upsert of `(event, name)` into the `subscription` table that refreshes `updated_on`, so subscribing again is not an error. `Unsubscribe` (`unsubscribe`) deletes the row; a missing row is not an error.
+- `GetSubscriptions` (`index.ts` `getSubscriptions`, `plans.ts` `getSubscriptions` and `getSubscriptionsByEvent`): every subscription in `(event, name)` order, or one event's in `name` order, keyset-paged with `after` on `(event, name)`. The limit is 1 to 100000, default 1000 (`attorney.ts` `assertListLimit`).
+- Validation (`manager.ts` `subscribe`, `publish`): the event must not be empty. abay also checks the queue name by the queue name rule.
+- The `subscription` table and its `ON DELETE CASCADE` to `queue` were already in schema version 1. `DeleteQueue` removes a queue's subscriptions with the queue row.
+- What each queue's job is: what `send` would create there, with the queue's settings, policy and dead letter queue (pg-boss `publish` calls `send` per queue). A queue whose policy refuses the job does not affect the others. A subscribed queue deleted while `Publish` runs is skipped on abay's own pool, and reported on a caller's transaction, as pg-boss documents.
+
+abay additions:
+- `Publish` is one statement (`plans.PublishJobs`), not a read followed by one `send` per queue. It joins the event's subscriptions to their queue rows, builds each queue's row with `JobInsertValues` (the select list `InsertJobs` and the scheduler share), and inserts through the parent job table with `ON CONFLICT DO NOTHING`, so every queue, on the shared table or its own partition, gets its job or drops it in the same statement, and they all commit or none do. Rows go in queue name order, so two publishes reaching the same queues take their index entries in one order (the reason `InsertJobs` sorts by singleton key, pg-boss #1015). pg-boss's sends run in parallel and independently, and the ones that succeeded stay when another fails.
+- Debounce in the same statement: a second insert tries each queue that took nothing in the next throttle slot, deferred by pg-boss's `getDebounceStartAfter` computed from `job_now()`, as the SQL `send` computes it.
+- A `key_strict_fifo` queue requires a singleton key, as `Send` does. When one is subscribed and the job has none, the statement inserts nothing and reports the queue, and `Publish` returns `ErrInvalidArgument`. pg-boss would reject that queue's send and keep the others.
+- `Publish` returns the job created in each queue and the queues that dropped it. pg-boss returns nothing. An event nobody subscribes to returns an empty result, not an error, as in pg-boss.
+- A deleted subscriber is detected by the statement's foreign key (`q_fkey`, deferred, so at commit) or a dropped partition. On abay's own pool `Publish` runs the statement again, at most three times; the new snapshot no longer has the subscription, which went with the queue row.
+- The wake-ups in "What wakes a worker": one NOTIFY per subscribed queue with `notify` set that received a job due now, in the statement, and on abay's own pool a local wake of each queue that received a job.
+- The SQL function `publish` (D7).
+
 ### What wakes a worker (M2)
 
 Users of pg-boss name polling latency as its main cost: a job waits up to one polling interval before a worker sees it, and a chain of jobs pays that at every step (see `docs/research/go-background-jobs.md` section 9.1). pg-boss 12.41.0 does not wake a local worker on `send`, and its LISTEN/NOTIFY support is off by default. abay keeps polling as the only thing correctness depends on, and adds the wake-ups below on top. None of them changes the schema.
 
 | Wake-up | When | Limits |
 |---|---|---|
-| Local send | `Send` or `Insert` in this process created a job that is due now, on the client's own pool | Not used when the caller passes its own transaction, because abay cannot know when it commits. Those sends rely on the next two rows |
+| Local send | `Send`, `Insert` or `Publish` in this process created a job that is due now, on the client's own pool (`Publish` wakes each queue that received a job, or sets its workers' next-due timer for a deferred one) | Not used when the caller passes its own transaction, because abay cannot know when it commits. Those sends rely on the next two rows |
 | NOTIFY | Another process, or a caller transaction at commit, inserted into a queue that has `notify` set | A hint only. The payload is ignored beyond the queue name (the payload `schedules:changed` goes to the scheduler instead, see D8), a missed notification costs one polling interval, and the listener reconnects as in the table above |
 | Next-due timer | The last fetch saw a job whose `start_after` is in the future | One timer per worker, re-armed after each fetch (#969) |
 | Local fail, retry, resume | `Fail`, `FailByID`, a worker's fail or a supervisor expiry sweep on the client's own pool failed jobs; or `Retry` or `Resume` there moved jobs back to queued | The statements do not report which jobs were retried at once, retried later or dead lettered, so a fail wakes the queue's workers and those of the queue's dead letter queue (and of a job's own dead letter queue when the job was read with metadata). A worker that then finds nothing due reads the next due time and sets its timer. Not used on a caller's transaction |
@@ -331,10 +364,11 @@ Users of pg-boss name polling latency as its main cost: a job waits up to one po
 | NOTIFY on slot freed (M5a) | `CompleteJobs`, `CancelJobs` and `DeleteJobsByID` send one NOTIFY for their queue, in the same statement, when a settled row frees a slot as above. They are built with the notify CTE only when the client's cached queue has `notify` set, as `InsertJobs` is, so a queue without `notify` runs the statement it ran before plus the `freed` column. The fail statements add the queue of a failed job that was active and had a `group_id` or a `singleton` or `stately` policy to `failNotified`, behind its live `queue.notify` join. A `key_strict_fifo` job still holds its key once failed, so its fail adds nothing | abay addition. A NOTIFY for a slot nobody waits for costs each listening instance one fetch per worker of the queue |
 | Local redrive (M5b) | `Redrive` on the client's own pool re-created jobs in one or more queues | abay addition. Every destination queue's workers wake, since a redriven job is due at once. Not used on a caller's transaction |
 | NOTIFY on redrive (M5b) | The redrive statement sends one NOTIFY per destination queue with `notify` set that received a job due now (`start_after <= job_now()`), joined to the live `queue.notify` as `failNotified` is | abay addition: pg-boss 12.41.0 sends no NOTIFY from `redriveJobs` |
+| NOTIFY on publish (M5c) | The publish statement sends one NOTIFY per subscribed queue with `notify` set that received a job due now, reading `notify` from the queue rows it joined, not from the client's cache as `InsertJobs` does | pg-boss's `publish` calls `send`, which notifies each queue with `notify` set. abay's statement does the same for all queues at once |
 
 A wake-up only makes the worker fetch sooner. It never carries the job, so a duplicate or late wake-up is harmless.
 
-Flows have a second source of delay: the resolver that releases the next step runs on an interval claim (5 seconds by default in pg-boss). Whether abay can shorten that without breaking the shared claim is decided in M5c.
+Flows have a second source of delay: the resolver that releases the next step runs on an interval claim (5 seconds by default in pg-boss). Whether abay can shorten that without breaking the shared claim is decided in M5d.
 
 ### Positioning and documentation duties
 

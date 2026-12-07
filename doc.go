@@ -85,29 +85,48 @@
 // table, handled by whichever worker is free. Use Leader for a loop that re-reads current state
 // each time, where a skipped tick is harmless, or for intervals below 100ms.
 //
+// # Pub/sub
+//
+//	err := abayClient.Subscribe(ctx, "user.signed-up", "email.welcome", abay.SubscribeOptions{})
+//	res, err := abayClient.Publish(ctx, "user.signed-up", signup, abay.SendOptions{})
+//
+// Subscribe stores that a queue receives a job when an event is published; Unsubscribe and
+// GetSubscriptions remove and list subscriptions, and DeleteQueue removes a queue's subscriptions
+// with it. Publish sends one job to every subscribed queue in one statement: each queue applies its
+// own settings, policy and dead letter queue as Send would, a queue whose policy refuses the job is
+// reported in PublishResult.Dropped without affecting the others, and the jobs commit together (in
+// a caller's transaction with SendOptions.DB). An event nobody subscribes to creates nothing and is
+// not an error.
+//
 // # Sending jobs from SQL
 //
-// Every schema has two functions that create jobs with the same statement Send and Insert run, so
-// a trigger, a pg_cron entry, psql or a service in another language can enqueue in its own
+// Every schema has functions that create jobs with the same statements Send, Insert and Publish
+// run, so a trigger, a pg_cron entry, psql or a service in another language can enqueue in its own
 // transaction. Use them rather than inserting into the job table: they copy the queue's policy
 // onto the job, inherit the queue's settings, compute throttle slots, skip a job a policy refuses
 // instead of failing the transaction, and send NOTIFY on a notify queue.
 //
 //	abay.send(queue text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS uuid
 //	abay.send_batch(queue text, jobs jsonb) RETURNS SETOF uuid
+//	abay.publish(event text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS TABLE (queue text, id uuid)
 //
 // send returns the new job's id, or NULL when the queue's policy, a throttle slot or an existing id
 // refused the job, which is when Send returns "". send_batch takes a JSON array of job objects and
 // returns the ids it created, which may be fewer than the jobs and are not in their order, as
-// Insert returns them. The schema name is the configured one: myschema.send for Schema "myschema".
+// Insert returns them. publish sends one job to every queue subscribed to event, as Publish does,
+// and returns one row per subscribed queue in name order, with id NULL where that queue refused the
+// job; an event nobody subscribes to returns no rows. It returns the queue with each id because the
+// id option, when given, is the job's id in every queue. The schema name is the configured one:
+// myschema.send for Schema "myschema".
 //
 //	SELECT abay.send('orders.assign', '{"orderId": 42}');
 //	SELECT abay.send('orders.assign', '{"orderId": 42}', '{"startAfter": 30, "singletonKey": "42"}');
 //	SELECT abay.send_batch('orders.assign', '[{"data": {"orderId": 1}}, {"data": {"orderId": 2}, "priority": 5}]');
+//	SELECT queue, id FROM abay.publish('user.signed-up', '{"userId": 7}');
 //
-// The options object of send, and each job object of send_batch, takes these keys. A missing key or
-// a JSON null inherits the queue's setting, then the default, as SendOptions does. Durations are
-// whole seconds:
+// The options object of send and publish, and each job object of send_batch, takes these keys. A
+// missing key or a JSON null inherits the queue's setting, then the default, as SendOptions does.
+// Durations are whole seconds:
 //
 //	id                  uuid of the job (SendOptions.ID)
 //	priority            integer, higher is fetched first (Priority)
@@ -126,20 +145,21 @@
 //	deleteAfterSeconds  at least 0; 0 keeps the job forever (DeleteAfter)
 //	heartbeatSeconds    at least 10 (Heartbeat)
 //
-// send's options also take singletonNextSlot (true or false): with singletonSeconds, a job its slot
-// refuses is sent once more into the next slot, deferred to that slot's start, as SendDebounced
-// does. Each send_batch job object also takes data, the job's payload; send takes the payload as
-// its data argument instead.
+// The options of send and publish also take singletonNextSlot (true or false): with
+// singletonSeconds, a job its slot refuses is sent once more into the next slot, deferred to that
+// slot's start, as SendDebounced does. Each send_batch job object also takes data, the job's
+// payload; send and publish take the payload as their data argument instead.
 //
 // Errors raise and abort the statement, and with it the caller's transaction. A queue, or a
 // deadLetter queue, that does not exist raises SQLSTATE QB001. An unknown key, a value of the wrong
 // type or out of range, a missing required key or a malformed argument raises SQLSTATE 22023
-// (invalid_parameter_value) with the key in the message. A job a policy or throttle refuses never
-// raises.
+// (invalid_parameter_value) with the key in the message, as does an empty event for publish, or a
+// publish without singletonKey to an event a key_strict_fifo queue subscribes to (then no queue
+// gets a job). A job a policy or throttle refuses never raises.
 //
 // The functions are SECURITY INVOKER, so they run with the caller's privileges. This is the minimal
-// set a role needs to call them, here for schema abay and role app (each grant is required, which
-// a test checks):
+// set a role needs to call send and send_batch, here for schema abay and role app (each grant is
+// required, which a test checks):
 //
 //	GRANT USAGE ON SCHEMA abay TO app;
 //	GRANT EXECUTE ON FUNCTION abay.send(text, jsonb, jsonb) TO app;
@@ -156,6 +176,15 @@
 //
 //	SELECT table_name FROM abay.queue WHERE name = 'orders.assign';
 //	GRANT INSERT, SELECT (id, start_after) ON abay.<table_name> TO app;
+//
+// publish needs the USAGE, job_now and queue grants above and these three. It inserts through the
+// parent job table, and PostgreSQL checks only that table's privileges, so it needs no grant per
+// partition. The column SELECT is what its RETURNING reads; through the parent it covers those
+// three columns of every queue's jobs, never their data:
+//
+//	GRANT EXECUTE ON FUNCTION abay.publish(text, jsonb, jsonb) TO app;
+//	GRANT SELECT ON abay.subscription TO app;
+//	GRANT INSERT, SELECT (name, id, start_after) ON abay.job TO app;
 //
 // The functions run in the caller's transaction, so a job sent from a trigger commits or rolls
 // back with the row that fired it:
