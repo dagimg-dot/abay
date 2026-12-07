@@ -1,0 +1,1663 @@
+{
+  "_generated": "abay's schema manifest. It began as pg-boss 12.41.0's src/schema.json (schema 48, partitioned shape) and is abay's own from schema version 1. TestInstallMatchesManifest compares the installed schema against it string for string, so every schema change edits this file in the same change.",
+  "version": 1,
+  "schemaToken": "{{schema}}",
+  "partitioned": {
+    "tables": [
+      "bam",
+      "instance",
+      "job",
+      "job_common",
+      "job_dependency",
+      "leader",
+      "queue",
+      "queue_stats",
+      "schedule",
+      "subscription",
+      "version",
+      "warning"
+    ],
+    "columns": [
+      {
+        "table": "bam",
+        "column": "command",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "bam",
+        "column": "completed_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "bam",
+        "column": "created_on",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "clock_timestamp()"
+      },
+      {
+        "table": "bam",
+        "column": "error",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "bam",
+        "column": "id",
+        "type": "uuid",
+        "notNull": true,
+        "default": "gen_random_uuid()"
+      },
+      {
+        "table": "bam",
+        "column": "name",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "bam",
+        "column": "queue",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "bam",
+        "column": "started_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "bam",
+        "column": "status",
+        "type": "text",
+        "notNull": true,
+        "default": "'pending'::text"
+      },
+      {
+        "table": "bam",
+        "column": "table_name",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "bam",
+        "column": "version",
+        "type": "integer",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "application_name",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "config",
+        "type": "jsonb",
+        "notNull": true,
+        "default": "'{}'::jsonb"
+      },
+      {
+        "table": "instance",
+        "column": "crash_restarts",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "instance",
+        "column": "crash_restarts_since",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "heartbeat_on",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "now()"
+      },
+      {
+        "table": "instance",
+        "column": "heartbeat_seconds",
+        "type": "integer",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "host",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "id",
+        "type": "uuid",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "metrics",
+        "type": "jsonb",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "migrate",
+        "type": "boolean",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "name",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "node_version",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "persist_queue_stats",
+        "type": "boolean",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "persist_warnings",
+        "type": "boolean",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "pid",
+        "type": "integer",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "pool_idle",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "pool_max",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "pool_total",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "pool_waiting",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "schedule",
+        "type": "boolean",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "started_on",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "now()"
+      },
+      {
+        "table": "instance",
+        "column": "stopped_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "supervise",
+        "type": "boolean",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "version",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "instance",
+        "column": "workers",
+        "type": "jsonb",
+        "notNull": true,
+        "default": "'[]'::jsonb"
+      },
+      {
+        "table": "job_common",
+        "column": "blocked",
+        "type": "boolean",
+        "notNull": true,
+        "default": "false"
+      },
+      {
+        "table": "job_common",
+        "column": "blocking",
+        "type": "boolean",
+        "notNull": true,
+        "default": "false"
+      },
+      {
+        "table": "job_common",
+        "column": "completed_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "created_on",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "now()"
+      },
+      {
+        "table": "job_common",
+        "column": "data",
+        "type": "jsonb",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "dead_letter",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "deletion_seconds",
+        "type": "integer",
+        "notNull": true,
+        "default": "604800"
+      },
+      {
+        "table": "job_common",
+        "column": "expire_seconds",
+        "type": "integer",
+        "notNull": true,
+        "default": "900"
+      },
+      {
+        "table": "job_common",
+        "column": "group_id",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "group_tier",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "heartbeat_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "heartbeat_seconds",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "id",
+        "type": "uuid",
+        "notNull": true,
+        "default": "gen_random_uuid()"
+      },
+      {
+        "table": "job_common",
+        "column": "keep_until",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "(now() + '336:00:00'::interval)"
+      },
+      {
+        "table": "job_common",
+        "column": "name",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "output",
+        "type": "jsonb",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "pending_dependencies",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "job_common",
+        "column": "policy",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "priority",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "job_common",
+        "column": "retry_backoff",
+        "type": "boolean",
+        "notNull": true,
+        "default": "false"
+      },
+      {
+        "table": "job_common",
+        "column": "retry_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "job_common",
+        "column": "retry_delay",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "job_common",
+        "column": "retry_delay_max",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "retry_limit",
+        "type": "integer",
+        "notNull": true,
+        "default": "2"
+      },
+      {
+        "table": "job_common",
+        "column": "singleton_key",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "singleton_on",
+        "type": "timestamp without time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "source_created_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "source_id",
+        "type": "uuid",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "source_name",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "source_output",
+        "type": "jsonb",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "source_retry_count",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "source_root_id",
+        "type": "uuid",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "start_after",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "now()"
+      },
+      {
+        "table": "job_common",
+        "column": "started_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "state",
+        "type": "{{schema}}.job_state",
+        "notNull": true,
+        "default": "'created'::{{schema}}.job_state"
+      },
+      {
+        "table": "job_common",
+        "column": "trace_context",
+        "type": "jsonb",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_common",
+        "column": "upsert_by_key",
+        "type": "boolean",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job_dependency",
+        "column": "child_id",
+        "type": "uuid",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "job_dependency",
+        "column": "child_name",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "job_dependency",
+        "column": "parent_id",
+        "type": "uuid",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "job_dependency",
+        "column": "parent_name",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "leader",
+        "column": "expires_on",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "leader",
+        "column": "holder",
+        "type": "uuid",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "leader",
+        "column": "name",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "blocked",
+        "type": "boolean",
+        "notNull": true,
+        "default": "false"
+      },
+      {
+        "table": "job",
+        "column": "blocking",
+        "type": "boolean",
+        "notNull": true,
+        "default": "false"
+      },
+      {
+        "table": "job",
+        "column": "completed_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "created_on",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "now()"
+      },
+      {
+        "table": "job",
+        "column": "data",
+        "type": "jsonb",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "dead_letter",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "deletion_seconds",
+        "type": "integer",
+        "notNull": true,
+        "default": "604800"
+      },
+      {
+        "table": "job",
+        "column": "expire_seconds",
+        "type": "integer",
+        "notNull": true,
+        "default": "900"
+      },
+      {
+        "table": "job",
+        "column": "group_id",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "group_tier",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "heartbeat_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "heartbeat_seconds",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "id",
+        "type": "uuid",
+        "notNull": true,
+        "default": "gen_random_uuid()"
+      },
+      {
+        "table": "job",
+        "column": "keep_until",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "(now() + '336:00:00'::interval)"
+      },
+      {
+        "table": "job",
+        "column": "name",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "output",
+        "type": "jsonb",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "pending_dependencies",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "job",
+        "column": "policy",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "priority",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "job",
+        "column": "retry_backoff",
+        "type": "boolean",
+        "notNull": true,
+        "default": "false"
+      },
+      {
+        "table": "job",
+        "column": "retry_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "job",
+        "column": "retry_delay",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "job",
+        "column": "retry_delay_max",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "retry_limit",
+        "type": "integer",
+        "notNull": true,
+        "default": "2"
+      },
+      {
+        "table": "job",
+        "column": "singleton_key",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "singleton_on",
+        "type": "timestamp without time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "source_created_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "source_id",
+        "type": "uuid",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "source_name",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "source_output",
+        "type": "jsonb",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "source_retry_count",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "source_root_id",
+        "type": "uuid",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "start_after",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "now()"
+      },
+      {
+        "table": "job",
+        "column": "started_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "state",
+        "type": "{{schema}}.job_state",
+        "notNull": true,
+        "default": "'created'::{{schema}}.job_state"
+      },
+      {
+        "table": "job",
+        "column": "trace_context",
+        "type": "jsonb",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "job",
+        "column": "upsert_by_key",
+        "type": "boolean",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue_stats",
+        "column": "active_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue_stats",
+        "column": "captured_on",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "now()"
+      },
+      {
+        "table": "queue_stats",
+        "column": "completed_delta",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue_stats",
+        "column": "created_delta",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue_stats",
+        "column": "deferred_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue_stats",
+        "column": "delta_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue_stats",
+        "column": "delta_seconds",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue_stats",
+        "column": "failed_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue_stats",
+        "column": "failed_delta",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue_stats",
+        "column": "id",
+        "type": "uuid",
+        "notNull": true,
+        "default": "gen_random_uuid()"
+      },
+      {
+        "table": "queue_stats",
+        "column": "name",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "queue_stats",
+        "column": "queued_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue_stats",
+        "column": "ready_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue_stats",
+        "column": "ready_oldest_seconds",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue_stats",
+        "column": "run_bins",
+        "type": "integer[]",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue_stats",
+        "column": "total_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue_stats",
+        "column": "wait_bins",
+        "type": "integer[]",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "active_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue",
+        "column": "blocked_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue",
+        "column": "completed_delta",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue",
+        "column": "created_delta",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue",
+        "column": "created_on",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "now()"
+      },
+      {
+        "table": "queue",
+        "column": "dead_letter",
+        "type": "text",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "deferred_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue",
+        "column": "deletion_seconds",
+        "type": "integer",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "delta_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "delta_seconds",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "expire_seconds",
+        "type": "integer",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "failed_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue",
+        "column": "failed_delta",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue",
+        "column": "heartbeat_seconds",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "maintain_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "monitor_claim_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "monitor_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "name",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "notify",
+        "type": "boolean",
+        "notNull": true,
+        "default": "false"
+      },
+      {
+        "table": "queue",
+        "column": "partition",
+        "type": "boolean",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "paused_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "policy",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "queued_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue",
+        "column": "ready_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue",
+        "column": "ready_history",
+        "type": "integer[]",
+        "notNull": true,
+        "default": "'{}'::integer[]"
+      },
+      {
+        "table": "queue",
+        "column": "ready_oldest_seconds",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "retained_count",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "retained_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "retention_seconds",
+        "type": "integer",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "retry_backoff",
+        "type": "boolean",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "retry_delay",
+        "type": "integer",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "retry_delay_max",
+        "type": "integer",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "retry_limit",
+        "type": "integer",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "run_bins",
+        "type": "integer[]",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "singletons_active",
+        "type": "text[]",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "table_name",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "total_count",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "queue",
+        "column": "updated_on",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "now()"
+      },
+      {
+        "table": "queue",
+        "column": "wait_bins",
+        "type": "integer[]",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "queue",
+        "column": "warning_queued",
+        "type": "integer",
+        "notNull": true,
+        "default": "0"
+      },
+      {
+        "table": "schedule",
+        "column": "created_on",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "now()"
+      },
+      {
+        "table": "schedule",
+        "column": "cron",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "schedule",
+        "column": "data",
+        "type": "jsonb",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "schedule",
+        "column": "key",
+        "type": "text",
+        "notNull": true,
+        "default": "''::text"
+      },
+      {
+        "table": "schedule",
+        "column": "kind",
+        "type": "text",
+        "notNull": true,
+        "default": "'cron'::text"
+      },
+      {
+        "table": "schedule",
+        "column": "last_job_id",
+        "type": "uuid",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "schedule",
+        "column": "name",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "schedule",
+        "column": "options",
+        "type": "jsonb",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "schedule",
+        "column": "sent_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "schedule",
+        "column": "timezone",
+        "type": "text",
+        "notNull": false,
+        "default": "'UTC'::text"
+      },
+      {
+        "table": "schedule",
+        "column": "updated_on",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "now()"
+      },
+      {
+        "table": "subscription",
+        "column": "created_on",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "now()"
+      },
+      {
+        "table": "subscription",
+        "column": "event",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "subscription",
+        "column": "name",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "subscription",
+        "column": "updated_on",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "now()"
+      },
+      {
+        "table": "version",
+        "column": "bam_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "version",
+        "column": "cron_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "version",
+        "column": "flow_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "version",
+        "column": "monitor_backoff_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "version",
+        "column": "reindex_on",
+        "type": "timestamp with time zone",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "version",
+        "column": "version",
+        "type": "integer",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "warning",
+        "column": "created_on",
+        "type": "timestamp with time zone",
+        "notNull": true,
+        "default": "now()"
+      },
+      {
+        "table": "warning",
+        "column": "data",
+        "type": "jsonb",
+        "notNull": false,
+        "default": null
+      },
+      {
+        "table": "warning",
+        "column": "id",
+        "type": "uuid",
+        "notNull": true,
+        "default": "gen_random_uuid()"
+      },
+      {
+        "table": "warning",
+        "column": "message",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "warning",
+        "column": "type",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      }
+    ],
+    "constraints": [
+      {
+        "table": "bam",
+        "def": "PRIMARY KEY (id)"
+      },
+      {
+        "table": "instance",
+        "def": "PRIMARY KEY (id)"
+      },
+      {
+        "table": "job_common",
+        "def": "CHECK ((NOT ((policy = 'key_strict_fifo'::text) AND (singleton_key IS NULL))))"
+      },
+      {
+        "table": "job_common",
+        "def": "FOREIGN KEY (dead_letter) REFERENCES {{schema}}.queue(name) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED"
+      },
+      {
+        "table": "job_common",
+        "def": "FOREIGN KEY (name) REFERENCES {{schema}}.queue(name) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED"
+      },
+      {
+        "table": "job_common",
+        "def": "PRIMARY KEY (name, id)"
+      },
+      {
+        "table": "job_dependency",
+        "def": "PRIMARY KEY (child_name, child_id, parent_name, parent_id)"
+      },
+      {
+        "table": "leader",
+        "def": "PRIMARY KEY (name)"
+      },
+      {
+        "table": "job",
+        "def": "PRIMARY KEY (name, id)"
+      },
+      {
+        "table": "queue_stats",
+        "def": "PRIMARY KEY (id, captured_on)"
+      },
+      {
+        "table": "queue",
+        "def": "CHECK ((dead_letter IS DISTINCT FROM name))"
+      },
+      {
+        "table": "queue",
+        "def": "FOREIGN KEY (dead_letter) REFERENCES {{schema}}.queue(name)"
+      },
+      {
+        "table": "queue",
+        "def": "PRIMARY KEY (name)"
+      },
+      {
+        "table": "schedule",
+        "def": "CHECK ((kind = ANY (ARRAY['cron'::text, 'rrule'::text, 'every'::text])))"
+      },
+      {
+        "table": "schedule",
+        "def": "FOREIGN KEY (name) REFERENCES {{schema}}.queue(name) ON DELETE CASCADE"
+      },
+      {
+        "table": "schedule",
+        "def": "PRIMARY KEY (name, key)"
+      },
+      {
+        "table": "subscription",
+        "def": "FOREIGN KEY (name) REFERENCES {{schema}}.queue(name) ON DELETE CASCADE"
+      },
+      {
+        "table": "subscription",
+        "def": "PRIMARY KEY (event, name)"
+      },
+      {
+        "table": "version",
+        "def": "PRIMARY KEY (version)"
+      },
+      {
+        "table": "warning",
+        "def": "PRIMARY KEY (id)"
+      }
+    ],
+    "indexes": [
+      {
+        "name": "job_common_i1",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE UNIQUE INDEX job_common_i1 ON {{schema}}.job_common USING btree (name, COALESCE(singleton_key, ''::text)) WHERE ((state = 'created'::{{schema}}.job_state) AND (policy = 'short'::text))"
+      },
+      {
+        "name": "job_common_i10",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE INDEX job_common_i10 ON {{schema}}.job_common USING btree (name, singleton_key, state DESC, created_on, id) INCLUDE (start_after) WHERE ((state < 'active'::{{schema}}.job_state) AND (NOT blocked) AND (policy = 'key_strict_fifo'::text))"
+      },
+      {
+        "name": "job_common_i11",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE INDEX job_common_i11 ON {{schema}}.job_common USING btree (name, priority DESC, created_on, start_after) WHERE ((state < 'active'::{{schema}}.job_state) AND (NOT blocked))"
+      },
+      {
+        "name": "job_common_i12",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE INDEX job_common_i12 ON {{schema}}.job_common USING btree (source_root_id) WHERE (source_root_id IS NOT NULL)"
+      },
+      {
+        "name": "job_common_i13",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE UNIQUE INDEX job_common_i13 ON {{schema}}.job_common USING btree (name, singleton_key) WHERE ((state = 'created'::{{schema}}.job_state) AND upsert_by_key)"
+      },
+      {
+        "name": "job_common_i14",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE INDEX job_common_i14 ON {{schema}}.job_common USING btree (name, state, blocked, start_after) WHERE (state = ANY (ARRAY['created'::{{schema}}.job_state, 'retry'::{{schema}}.job_state, 'active'::{{schema}}.job_state, 'failed'::{{schema}}.job_state]))"
+      },
+      {
+        "name": "job_common_i15",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE INDEX job_common_i15 ON {{schema}}.job_common USING btree (name, created_on)"
+      },
+      {
+        "name": "job_common_i16",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE INDEX job_common_i16 ON {{schema}}.job_common USING btree (name, completed_on) WHERE (completed_on IS NOT NULL)"
+      },
+      {
+        "name": "job_common_i17",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE INDEX job_common_i17 ON {{schema}}.job_common USING btree (name, singleton_key, created_on) WHERE ((state < 'active'::{{schema}}.job_state) AND (singleton_key IS NOT NULL))"
+      },
+      {
+        "name": "job_common_i2",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE UNIQUE INDEX job_common_i2 ON {{schema}}.job_common USING btree (name, COALESCE(singleton_key, ''::text)) WHERE ((state = 'active'::{{schema}}.job_state) AND (policy = 'singleton'::text))"
+      },
+      {
+        "name": "job_common_i3",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE UNIQUE INDEX job_common_i3 ON {{schema}}.job_common USING btree (name, state, COALESCE(singleton_key, ''::text)) WHERE ((state <= 'active'::{{schema}}.job_state) AND (policy = 'stately'::text))"
+      },
+      {
+        "name": "job_common_i4",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE UNIQUE INDEX job_common_i4 ON {{schema}}.job_common USING btree (name, singleton_on, COALESCE(singleton_key, ''::text)) WHERE ((state <> 'cancelled'::{{schema}}.job_state) AND (singleton_on IS NOT NULL))"
+      },
+      {
+        "name": "job_common_i6",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE UNIQUE INDEX job_common_i6 ON {{schema}}.job_common USING btree (name, COALESCE(singleton_key, ''::text)) WHERE ((state <= 'active'::{{schema}}.job_state) AND (policy = 'exclusive'::text))"
+      },
+      {
+        "name": "job_common_i7",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE INDEX job_common_i7 ON {{schema}}.job_common USING btree (name, group_id) WHERE ((state = 'active'::{{schema}}.job_state) AND (group_id IS NOT NULL))"
+      },
+      {
+        "name": "job_common_i8",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE UNIQUE INDEX job_common_i8 ON {{schema}}.job_common USING btree (name, singleton_key) WHERE ((state = ANY (ARRAY['active'::{{schema}}.job_state, 'retry'::{{schema}}.job_state, 'failed'::{{schema}}.job_state])) AND (policy = 'key_strict_fifo'::text))"
+      },
+      {
+        "name": "job_common_i9",
+        "table": "job_common",
+        "valid": true,
+        "def": "CREATE INDEX job_common_i9 ON {{schema}}.job_common USING btree (name, id) WHERE (blocking AND (state = 'completed'::{{schema}}.job_state))"
+      },
+      {
+        "name": "job_dep_parent_idx",
+        "table": "job_dependency",
+        "valid": true,
+        "def": "CREATE INDEX job_dep_parent_idx ON {{schema}}.job_dependency USING btree (parent_name, parent_id)"
+      },
+      {
+        "name": "queue_stats_i1",
+        "table": "queue_stats",
+        "valid": true,
+        "def": "CREATE INDEX queue_stats_i1 ON ONLY {{schema}}.queue_stats USING btree (name, captured_on DESC) INCLUDE (deferred_count, queued_count, ready_count, active_count, failed_count, total_count)"
+      },
+      {
+        "name": "warning_i1",
+        "table": "warning",
+        "valid": true,
+        "def": "CREATE INDEX warning_i1 ON {{schema}}.warning USING btree (created_on DESC)"
+      }
+    ],
+    "functions": [
+      {
+        "name": "create_queue",
+        "def": "CREATE OR REPLACE FUNCTION {{schema}}.create_queue(queue_name text, options jsonb)\n RETURNS void\n LANGUAGE plpgsql\nAS $function$\n    DECLARE\n      tablename varchar := CASE WHEN options->>'partition' = 'true'\n                            THEN 'j' || encode(sha224(queue_name::bytea), 'hex')\n                            ELSE 'job_common'\n                            END;\n      queue_created_on timestamptz;\n    BEGIN\n\n      WITH q as (\n        INSERT INTO {{schema}}.queue (\n          name,\n          policy,\n          retry_limit,\n          retry_delay,\n          retry_backoff,\n          retry_delay_max,\n          expire_seconds,\n          retention_seconds,\n          deletion_seconds,\n          warning_queued,\n          dead_letter,\n          partition,\n          table_name,\n          heartbeat_seconds,\n          notify,\n          created_on,\n          updated_on\n        )\n        VALUES (\n          queue_name,\n          options->>'policy',\n          COALESCE((options->>'retryLimit')::int, 2),\n          COALESCE((options->>'retryDelay')::int, 0),\n          COALESCE((options->>'retryBackoff')::bool, false),\n          (options->>'retryDelayMax')::int,\n          COALESCE((options->>'expireInSeconds')::int, 900),\n          COALESCE((options->>'retentionSeconds')::int, 1209600),\n          COALESCE((options->>'deleteAfterSeconds')::int, 604800),\n          COALESCE((options->>'warningQueueSize')::int, 0),\n          options->>'deadLetter',\n          COALESCE((options->>'partition')::bool, false),\n          tablename,\n          (options->>'heartbeatSeconds')::int,\n          COALESCE((options->>'notify')::bool, false),\n          {{schema}}.job_now(),\n          {{schema}}.job_now()\n        )\n        ON CONFLICT DO NOTHING\n        RETURNING created_on\n      )\n      SELECT created_on into queue_created_on from q;\n\n      IF queue_created_on IS NULL OR options->>'partition' IS DISTINCT FROM 'true' THEN\n        RETURN;\n      END IF;\n\n      EXECUTE format('CREATE TABLE {{schema}}.%I (LIKE {{schema}}.job INCLUDING DEFAULTS)', tablename);\n\n      EXECUTE {{schema}}.job_table_format($cmd$ALTER TABLE {{schema}}.job ADD PRIMARY KEY (name, id)$cmd$, tablename);\n      EXECUTE {{schema}}.job_table_format($cmd$ALTER TABLE {{schema}}.job ADD CONSTRAINT q_fkey FOREIGN KEY (name) REFERENCES {{schema}}.queue (name) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED$cmd$, tablename);\n      EXECUTE {{schema}}.job_table_format($cmd$ALTER TABLE {{schema}}.job ADD CONSTRAINT dlq_fkey FOREIGN KEY (dead_letter) REFERENCES {{schema}}.queue (name) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED$cmd$, tablename);\n\n      EXECUTE {{schema}}.job_table_format($cmd$CREATE INDEX job_i11 ON {{schema}}.job (name, priority DESC, created_on, start_after) WHERE state < 'active' AND NOT blocked$cmd$, tablename);\n      EXECUTE {{schema}}.job_table_format($cmd$CREATE UNIQUE INDEX job_i4 ON {{schema}}.job (name, singleton_on, COALESCE(singleton_key, '')) WHERE state <> 'cancelled' AND singleton_on IS NOT NULL$cmd$, tablename);\n      EXECUTE {{schema}}.job_table_format($cmd$CREATE INDEX job_i7 ON {{schema}}.job (name, group_id) WHERE state = 'active' AND group_id IS NOT NULL$cmd$, tablename);\n      EXECUTE {{schema}}.job_table_format($cmd$CREATE INDEX job_i9 ON {{schema}}.job (name, id) WHERE blocking AND state = 'completed'$cmd$, tablename);\n      EXECUTE {{schema}}.job_table_format($cmd$CREATE INDEX job_i12 ON {{schema}}.job (source_root_id) WHERE source_root_id IS NOT NULL$cmd$, tablename);\n      EXECUTE {{schema}}.job_table_format($cmd$CREATE UNIQUE INDEX job_i13 ON {{schema}}.job (name, singleton_key) WHERE state = 'created' AND upsert_by_key$cmd$, tablename);\n      EXECUTE {{schema}}.job_table_format($cmd$CREATE INDEX job_i14 ON {{schema}}.job (name, state, blocked, start_after) WHERE state IN ('created', 'retry', 'active', 'failed')$cmd$, tablename);\n      EXECUTE {{schema}}.job_table_format($cmd$CREATE INDEX job_i15 ON {{schema}}.job (name, created_on)$cmd$, tablename);\n      EXECUTE {{schema}}.job_table_format($cmd$CREATE INDEX job_i16 ON {{schema}}.job (name, completed_on) WHERE completed_on IS NOT NULL$cmd$, tablename);\n      EXECUTE {{schema}}.job_table_format($cmd$CREATE INDEX job_i17 ON {{schema}}.job (name, singleton_key, created_on) WHERE state < 'active' AND singleton_key IS NOT NULL$cmd$, tablename);\n\n      IF options->>'policy' = 'short' THEN\n        EXECUTE {{schema}}.job_table_format($cmd$CREATE UNIQUE INDEX job_i1 ON {{schema}}.job (name, COALESCE(singleton_key, '')) WHERE state = 'created' AND policy = 'short'$cmd$, tablename);\n      ELSIF options->>'policy' = 'singleton' THEN\n        EXECUTE {{schema}}.job_table_format($cmd$CREATE UNIQUE INDEX job_i2 ON {{schema}}.job (name, COALESCE(singleton_key, '')) WHERE state = 'active' AND policy = 'singleton'$cmd$, tablename);\n      ELSIF options->>'policy' = 'stately' THEN\n        EXECUTE {{schema}}.job_table_format($cmd$CREATE UNIQUE INDEX job_i3 ON {{schema}}.job (name, state, COALESCE(singleton_key, '')) WHERE state <= 'active' AND policy = 'stately'$cmd$, tablename);\n      ELSIF options->>'policy' = 'exclusive' THEN\n        EXECUTE {{schema}}.job_table_format($cmd$CREATE UNIQUE INDEX job_i6 ON {{schema}}.job (name, COALESCE(singleton_key, '')) WHERE state <= 'active' AND policy = 'exclusive'$cmd$, tablename);\n      ELSIF options->>'policy' = 'key_strict_fifo' THEN\n        EXECUTE {{schema}}.job_table_format($cmd$CREATE UNIQUE INDEX job_i8 ON {{schema}}.job (name, singleton_key) WHERE state IN ('active', 'retry', 'failed') AND policy = 'key_strict_fifo'$cmd$, tablename);\n        EXECUTE {{schema}}.job_table_format($cmd$CREATE INDEX job_i10 ON {{schema}}.job (name, singleton_key, state DESC, created_on, id) INCLUDE (start_after) WHERE state < 'active' AND NOT blocked AND policy = 'key_strict_fifo'$cmd$, tablename);\n        EXECUTE {{schema}}.job_table_format($cmd$ALTER TABLE {{schema}}.job ADD CONSTRAINT job_key_strict_fifo_singleton_key_check CHECK (NOT (policy = 'key_strict_fifo' AND singleton_key IS NULL))$cmd$, tablename);\n      END IF;\n\n      EXECUTE format('ALTER TABLE {{schema}}.%I ADD CONSTRAINT cjc CHECK (name=%L)', tablename, queue_name);\n      EXECUTE format('ALTER TABLE {{schema}}.job ATTACH PARTITION {{schema}}.%I FOR VALUES IN (%L)', tablename, queue_name);\n    END;\n    $function$\n"
+      },
+      {
+        "name": "delete_queue",
+        "def": "CREATE OR REPLACE FUNCTION {{schema}}.delete_queue(queue_name text)\n RETURNS void\n LANGUAGE plpgsql\nAS $function$\n    DECLARE\n      v_table varchar;\n      v_partition bool;\n    BEGIN\n      \n      SELECT table_name, partition\n      FROM {{schema}}.queue\n      WHERE name = queue_name\n      INTO v_table, v_partition;\n\n      IF v_partition THEN\n        EXECUTE format('DROP TABLE IF EXISTS {{schema}}.%I', v_table);\n      ELSE\n        EXECUTE format('DELETE FROM {{schema}}.%I WHERE name = %L', v_table, queue_name);\n      END IF;\n    \n      DELETE FROM {{schema}}.queue WHERE name = queue_name;\n    END;\n    $function$\n"
+      },
+      {
+        "name": "job_now",
+        "def": "CREATE OR REPLACE FUNCTION {{schema}}.job_now()\n RETURNS timestamp with time zone\n LANGUAGE sql\n STABLE\nAS $function$\n      SELECT pg_catalog.now();\n    $function$\n"
+      },
+      {
+        "name": "job_table_format",
+        "def": "CREATE OR REPLACE FUNCTION {{schema}}.job_table_format(command text, table_name text)\n RETURNS text\n LANGUAGE sql\n IMMUTABLE\nAS $function$\n      SELECT format(\n        regexp_replace(\n          regexp_replace(command, '\\.job\\y', '.%1$I', 'g'),\n          '\\yjob_i(\\d+)', '%1$s_i\\1', 'g'\n        ),\n        table_name\n      );\n    $function$\n"
+      },
+      {
+        "name": "job_table_run",
+        "def": "CREATE OR REPLACE FUNCTION {{schema}}.job_table_run(command text, tbl_name text DEFAULT NULL::text, queue_name text DEFAULT NULL::text)\n RETURNS void\n LANGUAGE plpgsql\nAS $function$\n    DECLARE\n      tbl RECORD;\n    BEGIN\n      IF queue_name IS NOT NULL THEN\n        SELECT table_name INTO tbl_name FROM {{schema}}.queue WHERE name = queue_name;\n      END IF;\n\n      IF tbl_name IS NOT NULL THEN\n        EXECUTE {{schema}}.job_table_format(command, tbl_name);\n        RETURN;\n      END IF;\n\n      EXECUTE {{schema}}.job_table_format(command, 'job_common');\n\n      FOR tbl IN SELECT table_name FROM {{schema}}.queue WHERE partition = true\n      LOOP\n        EXECUTE {{schema}}.job_table_format(command, tbl.table_name);\n      END LOOP;\n    END;\n    $function$\n"
+      },
+      {
+        "name": "job_table_run_async",
+        "def": "CREATE OR REPLACE FUNCTION {{schema}}.job_table_run_async(command_name text, version integer, command text, tbl_name text DEFAULT NULL::text, queue_name text DEFAULT NULL::text)\n RETURNS void\n LANGUAGE plpgsql\nAS $function$\n    BEGIN\n      IF queue_name IS NOT NULL THEN\n        SELECT table_name INTO tbl_name FROM {{schema}}.queue WHERE name = queue_name;\n      END IF;\n\n      IF tbl_name IS NOT NULL THEN\n        INSERT INTO {{schema}}.bam (name, version, status, queue, table_name, command)\n        VALUES (\n          command_name,\n          version,\n          'pending',\n          queue_name,\n          tbl_name,\n          {{schema}}.job_table_format(command, tbl_name)\n        );\n        RETURN;\n      END IF;\n\n      INSERT INTO {{schema}}.bam (name, version, status, queue, table_name, command)\n      SELECT\n        command_name,\n        version,\n        'pending',\n        NULL,\n        'job_common',\n        {{schema}}.job_table_format(command, 'job_common')\n      UNION ALL\n      SELECT\n        command_name,\n        version,\n        'pending',\n        queue.name,\n        queue.table_name,\n        {{schema}}.job_table_format(command, queue.table_name)\n      FROM {{schema}}.queue\n      WHERE partition = true;\n    END;\n    $function$\n"
+      },
+      {
+        "name": "send",
+        "def": "CREATE OR REPLACE FUNCTION {{schema}}.send(queue text, data jsonb DEFAULT NULL::jsonb, options jsonb DEFAULT NULL::jsonb)\n RETURNS uuid\n LANGUAGE plpgsql\nAS $function$\n    DECLARE\n      v_ctx text := 'abay send';\n      v_table text;\n      v_policy text;\n      v_notify bool;\n      v_sql text;\n      v_job jsonb;\n      v_type text;\n      v_num numeric;\n      v_text text;\n      v_unknown text;\n      v_id uuid;\n      v_period int;\n      v_now_ms bigint;\n      v_slot_ms bigint;\n      v_start_after int;\n    BEGIN\n      SELECT q.table_name, q.policy, q.notify INTO v_table, v_policy, v_notify\n      FROM {{schema}}.queue q\n      WHERE q.name = send.queue;\n      IF NOT FOUND THEN\n        RAISE EXCEPTION '%: queue % does not exist', v_ctx, send.queue USING ERRCODE = 'QB001';\n      END IF;\n      IF jsonb_typeof(send.options) NOT IN ('object', 'null') THEN\n        RAISE EXCEPTION '%: options must be a JSON object, got %', v_ctx, send.options USING ERRCODE = '22023';\n      END IF;\n      v_job := CASE WHEN jsonb_typeof(send.options) = 'object' THEN send.options ELSE '{}'::jsonb END;\n      SELECT string_agg(k, ', ' ORDER BY k) INTO v_unknown\n      FROM jsonb_object_keys(v_job) AS k\n      WHERE k <> ALL (ARRAY['id', 'priority', 'startAfter', 'singletonKey', 'singletonSeconds', 'groupId', 'groupTier', 'deadLetter', 'retryLimit', 'retryDelay', 'retryBackoff', 'retryDelayMax', 'expireInSeconds', 'retentionSeconds', 'deleteAfterSeconds', 'heartbeatSeconds', 'singletonNextSlot']);\n      IF v_unknown IS NOT NULL THEN\n        RAISE EXCEPTION '%: unknown option %; the options are id, priority, startAfter, singletonKey, singletonSeconds, groupId, groupTier, deadLetter, retryLimit, retryDelay, retryBackoff, retryDelayMax, expireInSeconds, retentionSeconds, deleteAfterSeconds, heartbeatSeconds, singletonNextSlot', v_ctx, v_unknown USING ERRCODE = '22023';\n      END IF;\n      v_type := jsonb_typeof(v_job->'id');\n      IF v_type <> 'null' AND (v_type <> 'string' OR v_job->>'id' !~ '^([{][0-9a-fA-F]{4}(-?[0-9a-fA-F]{4}){7}[}]|[0-9a-fA-F]{4}(-?[0-9a-fA-F]{4}){7})$') THEN\n        RAISE EXCEPTION '%: option id must be a uuid, got %', v_ctx, v_job->'id' USING ERRCODE = '22023';\n      END IF;\n      v_type := jsonb_typeof(v_job->'priority');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'priority')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < -2147483648 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option priority must be an integer from -2147483648 to 2147483647, got %', v_ctx, v_job->'priority' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('priority', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'startAfter');\n      IF v_type = 'number' THEN\n        v_job := v_job || jsonb_build_object('startAfter', (v_job->>'startAfter')::numeric::text);\n      ELSIF v_type = 'string' THEN\n        v_text := v_job->>'startAfter';\n        BEGIN\n          IF (right(v_text, 1) = 'Z' OR v_text ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}') THEN\n            PERFORM CAST(v_text as timestamp with time zone);\n          ELSE\n            PERFORM CAST(v_text as interval);\n          END IF;\n        EXCEPTION WHEN data_exception THEN\n          RAISE EXCEPTION '%: option startAfter must be a number of seconds, an interval or a timestamp, got %', v_ctx, v_job->'startAfter' USING ERRCODE = '22023';\n        END;\n      ELSIF v_type <> 'null' THEN\n        RAISE EXCEPTION '%: option startAfter must be a number of seconds, an interval or a timestamp, got %', v_ctx, v_job->'startAfter' USING ERRCODE = '22023';\n      END IF;\n      v_type := jsonb_typeof(v_job->'singletonKey');\n      IF v_type <> 'null' AND (v_type <> 'string' OR v_job->>'singletonKey' = '') THEN\n        RAISE EXCEPTION '%: option singletonKey must be a non-empty string, got %', v_ctx, v_job->'singletonKey' USING ERRCODE = '22023';\n      END IF;\n      v_type := jsonb_typeof(v_job->'singletonSeconds');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'singletonSeconds')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 1 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option singletonSeconds must be an integer from 1 to 2147483647, got %', v_ctx, v_job->'singletonSeconds' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('singletonSeconds', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'groupId');\n      IF v_type <> 'null' AND (v_type <> 'string' OR v_job->>'groupId' = '') THEN\n        RAISE EXCEPTION '%: option groupId must be a non-empty string, got %', v_ctx, v_job->'groupId' USING ERRCODE = '22023';\n      END IF;\n      v_type := jsonb_typeof(v_job->'groupTier');\n      IF v_type <> 'null' AND (v_type <> 'string' OR v_job->>'groupTier' = '') THEN\n        RAISE EXCEPTION '%: option groupTier must be a non-empty string, got %', v_ctx, v_job->'groupTier' USING ERRCODE = '22023';\n      END IF;\n      v_type := jsonb_typeof(v_job->'deadLetter');\n      IF v_type <> 'null' THEN\n        IF v_type <> 'string' THEN\n          RAISE EXCEPTION '%: option deadLetter must be a queue name, got %', v_ctx, v_job->'deadLetter' USING ERRCODE = '22023';\n        END IF;\n        IF NOT EXISTS (SELECT 1 FROM {{schema}}.queue dq WHERE dq.name = v_job->>'deadLetter') THEN\n          RAISE EXCEPTION '%: dead letter queue % does not exist', v_ctx, v_job->>'deadLetter' USING ERRCODE = 'QB001';\n        END IF;\n      END IF;\n      v_type := jsonb_typeof(v_job->'retryLimit');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'retryLimit')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 0 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option retryLimit must be an integer from 0 to 2147483647, got %', v_ctx, v_job->'retryLimit' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('retryLimit', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'retryDelay');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'retryDelay')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 0 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option retryDelay must be an integer from 0 to 2147483647, got %', v_ctx, v_job->'retryDelay' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('retryDelay', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'retryBackoff');\n      IF v_type NOT IN ('null', 'boolean') THEN\n        RAISE EXCEPTION '%: option retryBackoff must be true or false, got %', v_ctx, v_job->'retryBackoff' USING ERRCODE = '22023';\n      END IF;\n      v_type := jsonb_typeof(v_job->'retryDelayMax');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'retryDelayMax')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 0 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option retryDelayMax must be an integer from 0 to 2147483647, got %', v_ctx, v_job->'retryDelayMax' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('retryDelayMax', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'expireInSeconds');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'expireInSeconds')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 1 OR v_num > 1209600 THEN\n          RAISE EXCEPTION '%: option expireInSeconds must be an integer from 1 to 1209600, got %', v_ctx, v_job->'expireInSeconds' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('expireInSeconds', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'retentionSeconds');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'retentionSeconds')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 1 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option retentionSeconds must be an integer from 1 to 2147483647, got %', v_ctx, v_job->'retentionSeconds' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('retentionSeconds', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'deleteAfterSeconds');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'deleteAfterSeconds')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 0 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option deleteAfterSeconds must be an integer from 0 to 2147483647, got %', v_ctx, v_job->'deleteAfterSeconds' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('deleteAfterSeconds', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'heartbeatSeconds');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'heartbeatSeconds')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 10 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option heartbeatSeconds must be an integer from 10 to 2147483647, got %', v_ctx, v_job->'heartbeatSeconds' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('heartbeatSeconds', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'singletonNextSlot');\n      IF v_type NOT IN ('null', 'boolean') THEN\n        RAISE EXCEPTION '%: option singletonNextSlot must be true or false, got %', v_ctx, v_job->'singletonNextSlot' USING ERRCODE = '22023';\n      END IF;\n      IF jsonb_typeof(v_job->'retryDelayMax') <> 'null' AND (v_job->'retryBackoff') IS DISTINCT FROM 'true'::jsonb THEN\n        RAISE EXCEPTION '%: option retryDelayMax can only be set when retryBackoff is true', v_ctx USING ERRCODE = '22023';\n      END IF;\n      IF jsonb_typeof(v_job->'groupTier') <> 'null' AND jsonb_typeof(v_job->'groupId') IS DISTINCT FROM 'string' THEN\n        RAISE EXCEPTION '%: option groupTier can only be set with groupId', v_ctx USING ERRCODE = '22023';\n      END IF;\n      IF v_policy = 'key_strict_fifo' AND jsonb_typeof(v_job->'singletonKey') IS DISTINCT FROM 'string' THEN\n        RAISE EXCEPTION '%: option singletonKey is required on a key_strict_fifo queue', v_ctx USING ERRCODE = '22023';\n      END IF;\n      IF (v_job->'singletonNextSlot') = 'true'::jsonb AND jsonb_typeof(v_job->'singletonSeconds') IS DISTINCT FROM 'number' THEN\n        RAISE EXCEPTION '%: option singletonNextSlot requires singletonSeconds', v_ctx USING ERRCODE = '22023';\n      END IF;\n      v_job := v_job || jsonb_build_object('data', send.data);\n      IF v_notify THEN\n        v_sql := format($abay_insert$\n    WITH ins AS (\n      \n    INSERT INTO %I.%I (\n      \n      id,\n      name,\n      data,\n      priority,\n      start_after,\n      created_on,\n      singleton_key,\n      singleton_on,\n      group_id,\n      group_tier,\n      expire_seconds,\n      deletion_seconds,\n      keep_until,\n      retry_limit,\n      retry_delay,\n      retry_backoff,\n      retry_delay_max,\n      policy,\n      dead_letter,\n      heartbeat_seconds,\n      blocked,\n      blocking,\n      pending_dependencies,\n      trace_context\n    )\n    SELECT\n      COALESCE(id, gen_random_uuid()) as id,\n      $2::text as name,\n      data,\n      COALESCE(priority, 0) as priority,\n      j.start_after,\n      {{schema}}.job_now() as created_on,\n      \"singletonKey\",\n      CASE\n        \n        WHEN \"singletonSeconds\" IS NOT NULL THEN 'epoch'::timestamp + '1s'::interval * (\"singletonSeconds\"::float8 * floor(( date_part('epoch', {{schema}}.job_now()) + COALESCE(\"singletonOffset\",0)::float8) / \"singletonSeconds\"::float8 ))\n        ELSE NULL\n        END as singleton_on,\n      \"groupId\" as group_id,\n      \"groupTier\" as group_tier,\n      COALESCE(\"expireInSeconds\", q.expire_seconds, 900) as expire_seconds,\n      COALESCE(\"deleteAfterSeconds\", q.deletion_seconds, 604800) as deletion_seconds,\n      j.start_after + (COALESCE(\"retentionSeconds\", q.retention_seconds, 1209600) * interval '1s') as keep_until,\n      COALESCE(\"retryLimit\", q.retry_limit, 2) as retry_limit,\n      COALESCE(\"retryDelay\", q.retry_delay, 0) as retry_delay,\n      COALESCE(\"retryBackoff\", q.retry_backoff, false) as retry_backoff,\n      COALESCE(\"retryDelayMax\", q.retry_delay_max) as retry_delay_max,\n      q.policy,\n      COALESCE(\"deadLetter\", q.dead_letter) as dead_letter,\n      COALESCE(\"heartbeatSeconds\", q.heartbeat_seconds) as heartbeat_seconds,\n      COALESCE(blocked, false) as blocked,\n      COALESCE(blocking, false) as blocking,\n      COALESCE(\"pendingDependencies\", 0) as pending_dependencies,\n      \"__traceContext\" as trace_context\n    FROM (\n      SELECT *, CASE\n          WHEN (right(\"startAfter\", 1) = 'Z' OR \"startAfter\" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}') THEN CAST(\"startAfter\" as timestamp with time zone)\n          ELSE {{schema}}.job_now() + CAST(COALESCE(\"startAfter\",'0') as interval)\n          END as start_after\n      FROM json_to_recordset($1::text::json) as x (\n        id uuid,\n        priority integer,\n        data jsonb,\n        \"startAfter\" text,\n        \"retryLimit\" integer,\n        \"retryDelay\" integer,\n        \"retryDelayMax\" integer,\n        \"retryBackoff\" boolean,\n        \"singletonKey\" text,\n        \"singletonSeconds\" integer,\n        \"singletonOffset\" integer,\n        \n        \"groupId\" text,\n        \"groupTier\" text,\n        \"expireInSeconds\" integer,\n        \"deleteAfterSeconds\" integer,\n        \"retentionSeconds\" integer,\n        \"deadLetter\" text,\n        \"heartbeatSeconds\" integer,\n        blocked boolean,\n        blocking boolean,\n        \"pendingDependencies\" integer,\n        \"__traceContext\" jsonb\n      )\n    ) j\n    LEFT JOIN {{schema}}.queue q ON q.name = $2::text\n    ORDER BY \"singletonKey\"\n    ON CONFLICT DO NOTHING\n    RETURNING id, start_after\n  \n    ),\n    notified AS (\n      SELECT pg_notify(('abay_' || left(encode(sha224('{{schema}}'::bytea), 'hex'), 24)), $2::text)\n      FROM ins WHERE start_after <= {{schema}}.job_now() LIMIT 1\n    )\n    SELECT id FROM ins WHERE (SELECT count(*) FROM notified) >= 0\n  $abay_insert$, E'{{schema}}', v_table);\n      ELSE\n        v_sql := format($abay_insert$\n    INSERT INTO %I.%I (\n      \n      id,\n      name,\n      data,\n      priority,\n      start_after,\n      created_on,\n      singleton_key,\n      singleton_on,\n      group_id,\n      group_tier,\n      expire_seconds,\n      deletion_seconds,\n      keep_until,\n      retry_limit,\n      retry_delay,\n      retry_backoff,\n      retry_delay_max,\n      policy,\n      dead_letter,\n      heartbeat_seconds,\n      blocked,\n      blocking,\n      pending_dependencies,\n      trace_context\n    )\n    SELECT\n      COALESCE(id, gen_random_uuid()) as id,\n      $2::text as name,\n      data,\n      COALESCE(priority, 0) as priority,\n      j.start_after,\n      {{schema}}.job_now() as created_on,\n      \"singletonKey\",\n      CASE\n        \n        WHEN \"singletonSeconds\" IS NOT NULL THEN 'epoch'::timestamp + '1s'::interval * (\"singletonSeconds\"::float8 * floor(( date_part('epoch', {{schema}}.job_now()) + COALESCE(\"singletonOffset\",0)::float8) / \"singletonSeconds\"::float8 ))\n        ELSE NULL\n        END as singleton_on,\n      \"groupId\" as group_id,\n      \"groupTier\" as group_tier,\n      COALESCE(\"expireInSeconds\", q.expire_seconds, 900) as expire_seconds,\n      COALESCE(\"deleteAfterSeconds\", q.deletion_seconds, 604800) as deletion_seconds,\n      j.start_after + (COALESCE(\"retentionSeconds\", q.retention_seconds, 1209600) * interval '1s') as keep_until,\n      COALESCE(\"retryLimit\", q.retry_limit, 2) as retry_limit,\n      COALESCE(\"retryDelay\", q.retry_delay, 0) as retry_delay,\n      COALESCE(\"retryBackoff\", q.retry_backoff, false) as retry_backoff,\n      COALESCE(\"retryDelayMax\", q.retry_delay_max) as retry_delay_max,\n      q.policy,\n      COALESCE(\"deadLetter\", q.dead_letter) as dead_letter,\n      COALESCE(\"heartbeatSeconds\", q.heartbeat_seconds) as heartbeat_seconds,\n      COALESCE(blocked, false) as blocked,\n      COALESCE(blocking, false) as blocking,\n      COALESCE(\"pendingDependencies\", 0) as pending_dependencies,\n      \"__traceContext\" as trace_context\n    FROM (\n      SELECT *, CASE\n          WHEN (right(\"startAfter\", 1) = 'Z' OR \"startAfter\" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}') THEN CAST(\"startAfter\" as timestamp with time zone)\n          ELSE {{schema}}.job_now() + CAST(COALESCE(\"startAfter\",'0') as interval)\n          END as start_after\n      FROM json_to_recordset($1::text::json) as x (\n        id uuid,\n        priority integer,\n        data jsonb,\n        \"startAfter\" text,\n        \"retryLimit\" integer,\n        \"retryDelay\" integer,\n        \"retryDelayMax\" integer,\n        \"retryBackoff\" boolean,\n        \"singletonKey\" text,\n        \"singletonSeconds\" integer,\n        \"singletonOffset\" integer,\n        \n        \"groupId\" text,\n        \"groupTier\" text,\n        \"expireInSeconds\" integer,\n        \"deleteAfterSeconds\" integer,\n        \"retentionSeconds\" integer,\n        \"deadLetter\" text,\n        \"heartbeatSeconds\" integer,\n        blocked boolean,\n        blocking boolean,\n        \"pendingDependencies\" integer,\n        \"__traceContext\" jsonb\n      )\n    ) j\n    LEFT JOIN {{schema}}.queue q ON q.name = $2::text\n    ORDER BY \"singletonKey\"\n    ON CONFLICT DO NOTHING\n    RETURNING id\n  $abay_insert$, E'{{schema}}', v_table);\n      END IF;\n\n      EXECUTE v_sql INTO v_id USING jsonb_build_array(v_job)::text, send.queue;\n      IF v_id IS NOT NULL OR (v_job->'singletonNextSlot') IS DISTINCT FROM 'true'::jsonb THEN\n        RETURN v_id;\n      END IF;\n\n      v_period := (v_job->>'singletonSeconds')::int;\n      v_now_ms := round(date_part('epoch', {{schema}}.job_now()) * 1000)::bigint;\n      v_slot_ms := v_period * 1000::bigint;\n      v_start_after := v_period - ((v_now_ms - (v_now_ms / v_slot_ms) * v_slot_ms) / 1000)::int;\n      IF v_start_after = 0 THEN\n        v_start_after := 1;\n      END IF;\n      IF v_period > 1 THEN\n        v_start_after := v_start_after + 1;\n      END IF;\n      v_job := v_job || jsonb_build_object('startAfter', v_start_after::text, 'singletonOffset', v_period);\n      EXECUTE v_sql INTO v_id USING jsonb_build_array(v_job)::text, send.queue;\n      RETURN v_id;\n    END;\n    $function$\n"
+      },
+      {
+        "name": "send_batch",
+        "def": "CREATE OR REPLACE FUNCTION {{schema}}.send_batch(queue text, jobs jsonb)\n RETURNS SETOF uuid\n LANGUAGE plpgsql\nAS $function$\n    DECLARE\n      v_ctx text := 'abay send_batch';\n      v_table text;\n      v_policy text;\n      v_notify bool;\n      v_sql text;\n      v_job jsonb;\n      v_type text;\n      v_num numeric;\n      v_text text;\n      v_unknown text;\n      v_jobs jsonb := '[]'::jsonb;\n      v_ids uuid[] := '{}'::uuid[];\n      v_i int := 0;\n    BEGIN\n      SELECT q.table_name, q.policy, q.notify INTO v_table, v_policy, v_notify\n      FROM {{schema}}.queue q\n      WHERE q.name = send_batch.queue;\n      IF NOT FOUND THEN\n        RAISE EXCEPTION '%: queue % does not exist', v_ctx, send_batch.queue USING ERRCODE = 'QB001';\n      END IF;\n      IF jsonb_typeof(send_batch.jobs) IS DISTINCT FROM 'array' THEN\n        RAISE EXCEPTION '%: jobs must be a JSON array, got %', v_ctx, send_batch.jobs USING ERRCODE = '22023';\n      END IF;\n      FOR v_job IN SELECT e.value FROM jsonb_array_elements(send_batch.jobs) AS e LOOP\n        v_i := v_i + 1;\n        v_ctx := 'abay send_batch: job ' || v_i;\n        IF jsonb_typeof(v_job) <> 'object' THEN\n          RAISE EXCEPTION '%: a job must be a JSON object, got %', v_ctx, v_job USING ERRCODE = '22023';\n        END IF;\n      SELECT string_agg(k, ', ' ORDER BY k) INTO v_unknown\n      FROM jsonb_object_keys(v_job) AS k\n      WHERE k <> ALL (ARRAY['data', 'id', 'priority', 'startAfter', 'singletonKey', 'singletonSeconds', 'groupId', 'groupTier', 'deadLetter', 'retryLimit', 'retryDelay', 'retryBackoff', 'retryDelayMax', 'expireInSeconds', 'retentionSeconds', 'deleteAfterSeconds', 'heartbeatSeconds']);\n      IF v_unknown IS NOT NULL THEN\n        RAISE EXCEPTION '%: unknown option %; the options are data, id, priority, startAfter, singletonKey, singletonSeconds, groupId, groupTier, deadLetter, retryLimit, retryDelay, retryBackoff, retryDelayMax, expireInSeconds, retentionSeconds, deleteAfterSeconds, heartbeatSeconds', v_ctx, v_unknown USING ERRCODE = '22023';\n      END IF;\n      v_type := jsonb_typeof(v_job->'id');\n      IF v_type <> 'null' AND (v_type <> 'string' OR v_job->>'id' !~ '^([{][0-9a-fA-F]{4}(-?[0-9a-fA-F]{4}){7}[}]|[0-9a-fA-F]{4}(-?[0-9a-fA-F]{4}){7})$') THEN\n        RAISE EXCEPTION '%: option id must be a uuid, got %', v_ctx, v_job->'id' USING ERRCODE = '22023';\n      END IF;\n      v_type := jsonb_typeof(v_job->'priority');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'priority')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < -2147483648 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option priority must be an integer from -2147483648 to 2147483647, got %', v_ctx, v_job->'priority' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('priority', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'startAfter');\n      IF v_type = 'number' THEN\n        v_job := v_job || jsonb_build_object('startAfter', (v_job->>'startAfter')::numeric::text);\n      ELSIF v_type = 'string' THEN\n        v_text := v_job->>'startAfter';\n        BEGIN\n          IF (right(v_text, 1) = 'Z' OR v_text ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}') THEN\n            PERFORM CAST(v_text as timestamp with time zone);\n          ELSE\n            PERFORM CAST(v_text as interval);\n          END IF;\n        EXCEPTION WHEN data_exception THEN\n          RAISE EXCEPTION '%: option startAfter must be a number of seconds, an interval or a timestamp, got %', v_ctx, v_job->'startAfter' USING ERRCODE = '22023';\n        END;\n      ELSIF v_type <> 'null' THEN\n        RAISE EXCEPTION '%: option startAfter must be a number of seconds, an interval or a timestamp, got %', v_ctx, v_job->'startAfter' USING ERRCODE = '22023';\n      END IF;\n      v_type := jsonb_typeof(v_job->'singletonKey');\n      IF v_type <> 'null' AND (v_type <> 'string' OR v_job->>'singletonKey' = '') THEN\n        RAISE EXCEPTION '%: option singletonKey must be a non-empty string, got %', v_ctx, v_job->'singletonKey' USING ERRCODE = '22023';\n      END IF;\n      v_type := jsonb_typeof(v_job->'singletonSeconds');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'singletonSeconds')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 1 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option singletonSeconds must be an integer from 1 to 2147483647, got %', v_ctx, v_job->'singletonSeconds' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('singletonSeconds', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'groupId');\n      IF v_type <> 'null' AND (v_type <> 'string' OR v_job->>'groupId' = '') THEN\n        RAISE EXCEPTION '%: option groupId must be a non-empty string, got %', v_ctx, v_job->'groupId' USING ERRCODE = '22023';\n      END IF;\n      v_type := jsonb_typeof(v_job->'groupTier');\n      IF v_type <> 'null' AND (v_type <> 'string' OR v_job->>'groupTier' = '') THEN\n        RAISE EXCEPTION '%: option groupTier must be a non-empty string, got %', v_ctx, v_job->'groupTier' USING ERRCODE = '22023';\n      END IF;\n      v_type := jsonb_typeof(v_job->'deadLetter');\n      IF v_type <> 'null' THEN\n        IF v_type <> 'string' THEN\n          RAISE EXCEPTION '%: option deadLetter must be a queue name, got %', v_ctx, v_job->'deadLetter' USING ERRCODE = '22023';\n        END IF;\n        IF NOT EXISTS (SELECT 1 FROM {{schema}}.queue dq WHERE dq.name = v_job->>'deadLetter') THEN\n          RAISE EXCEPTION '%: dead letter queue % does not exist', v_ctx, v_job->>'deadLetter' USING ERRCODE = 'QB001';\n        END IF;\n      END IF;\n      v_type := jsonb_typeof(v_job->'retryLimit');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'retryLimit')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 0 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option retryLimit must be an integer from 0 to 2147483647, got %', v_ctx, v_job->'retryLimit' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('retryLimit', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'retryDelay');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'retryDelay')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 0 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option retryDelay must be an integer from 0 to 2147483647, got %', v_ctx, v_job->'retryDelay' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('retryDelay', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'retryBackoff');\n      IF v_type NOT IN ('null', 'boolean') THEN\n        RAISE EXCEPTION '%: option retryBackoff must be true or false, got %', v_ctx, v_job->'retryBackoff' USING ERRCODE = '22023';\n      END IF;\n      v_type := jsonb_typeof(v_job->'retryDelayMax');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'retryDelayMax')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 0 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option retryDelayMax must be an integer from 0 to 2147483647, got %', v_ctx, v_job->'retryDelayMax' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('retryDelayMax', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'expireInSeconds');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'expireInSeconds')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 1 OR v_num > 1209600 THEN\n          RAISE EXCEPTION '%: option expireInSeconds must be an integer from 1 to 1209600, got %', v_ctx, v_job->'expireInSeconds' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('expireInSeconds', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'retentionSeconds');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'retentionSeconds')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 1 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option retentionSeconds must be an integer from 1 to 2147483647, got %', v_ctx, v_job->'retentionSeconds' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('retentionSeconds', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'deleteAfterSeconds');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'deleteAfterSeconds')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 0 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option deleteAfterSeconds must be an integer from 0 to 2147483647, got %', v_ctx, v_job->'deleteAfterSeconds' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('deleteAfterSeconds', v_num::int);\n      END IF;\n      v_type := jsonb_typeof(v_job->'heartbeatSeconds');\n      IF v_type <> 'null' THEN\n        IF v_type = 'number' THEN\n          v_num := (v_job->>'heartbeatSeconds')::numeric;\n        END IF;\n        IF v_type <> 'number' OR v_num <> trunc(v_num) OR v_num < 10 OR v_num > 2147483647 THEN\n          RAISE EXCEPTION '%: option heartbeatSeconds must be an integer from 10 to 2147483647, got %', v_ctx, v_job->'heartbeatSeconds' USING ERRCODE = '22023';\n        END IF;\n        v_job := v_job || jsonb_build_object('heartbeatSeconds', v_num::int);\n      END IF;\n      IF jsonb_typeof(v_job->'retryDelayMax') <> 'null' AND (v_job->'retryBackoff') IS DISTINCT FROM 'true'::jsonb THEN\n        RAISE EXCEPTION '%: option retryDelayMax can only be set when retryBackoff is true', v_ctx USING ERRCODE = '22023';\n      END IF;\n      IF jsonb_typeof(v_job->'groupTier') <> 'null' AND jsonb_typeof(v_job->'groupId') IS DISTINCT FROM 'string' THEN\n        RAISE EXCEPTION '%: option groupTier can only be set with groupId', v_ctx USING ERRCODE = '22023';\n      END IF;\n      IF v_policy = 'key_strict_fifo' AND jsonb_typeof(v_job->'singletonKey') IS DISTINCT FROM 'string' THEN\n        RAISE EXCEPTION '%: option singletonKey is required on a key_strict_fifo queue', v_ctx USING ERRCODE = '22023';\n      END IF;\n        IF jsonb_typeof(v_job->'id') = 'string' THEN\n          IF (v_job->>'id')::uuid = ANY (v_ids) THEN\n            RAISE EXCEPTION '%: duplicate job id %', v_ctx, v_job->>'id' USING ERRCODE = '22023';\n          END IF;\n          v_ids := v_ids || (v_job->>'id')::uuid;\n        END IF;\n        v_jobs := v_jobs || jsonb_build_array(v_job);\n      END LOOP;\n      IF v_i = 0 THEN\n        RETURN;\n      END IF;\n      IF v_notify THEN\n        v_sql := format($abay_insert$\n    WITH ins AS (\n      \n    INSERT INTO %I.%I (\n      \n      id,\n      name,\n      data,\n      priority,\n      start_after,\n      created_on,\n      singleton_key,\n      singleton_on,\n      group_id,\n      group_tier,\n      expire_seconds,\n      deletion_seconds,\n      keep_until,\n      retry_limit,\n      retry_delay,\n      retry_backoff,\n      retry_delay_max,\n      policy,\n      dead_letter,\n      heartbeat_seconds,\n      blocked,\n      blocking,\n      pending_dependencies,\n      trace_context\n    )\n    SELECT\n      COALESCE(id, gen_random_uuid()) as id,\n      $2::text as name,\n      data,\n      COALESCE(priority, 0) as priority,\n      j.start_after,\n      {{schema}}.job_now() as created_on,\n      \"singletonKey\",\n      CASE\n        \n        WHEN \"singletonSeconds\" IS NOT NULL THEN 'epoch'::timestamp + '1s'::interval * (\"singletonSeconds\"::float8 * floor(( date_part('epoch', {{schema}}.job_now()) + COALESCE(\"singletonOffset\",0)::float8) / \"singletonSeconds\"::float8 ))\n        ELSE NULL\n        END as singleton_on,\n      \"groupId\" as group_id,\n      \"groupTier\" as group_tier,\n      COALESCE(\"expireInSeconds\", q.expire_seconds, 900) as expire_seconds,\n      COALESCE(\"deleteAfterSeconds\", q.deletion_seconds, 604800) as deletion_seconds,\n      j.start_after + (COALESCE(\"retentionSeconds\", q.retention_seconds, 1209600) * interval '1s') as keep_until,\n      COALESCE(\"retryLimit\", q.retry_limit, 2) as retry_limit,\n      COALESCE(\"retryDelay\", q.retry_delay, 0) as retry_delay,\n      COALESCE(\"retryBackoff\", q.retry_backoff, false) as retry_backoff,\n      COALESCE(\"retryDelayMax\", q.retry_delay_max) as retry_delay_max,\n      q.policy,\n      COALESCE(\"deadLetter\", q.dead_letter) as dead_letter,\n      COALESCE(\"heartbeatSeconds\", q.heartbeat_seconds) as heartbeat_seconds,\n      COALESCE(blocked, false) as blocked,\n      COALESCE(blocking, false) as blocking,\n      COALESCE(\"pendingDependencies\", 0) as pending_dependencies,\n      \"__traceContext\" as trace_context\n    FROM (\n      SELECT *, CASE\n          WHEN (right(\"startAfter\", 1) = 'Z' OR \"startAfter\" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}') THEN CAST(\"startAfter\" as timestamp with time zone)\n          ELSE {{schema}}.job_now() + CAST(COALESCE(\"startAfter\",'0') as interval)\n          END as start_after\n      FROM json_to_recordset($1::text::json) as x (\n        id uuid,\n        priority integer,\n        data jsonb,\n        \"startAfter\" text,\n        \"retryLimit\" integer,\n        \"retryDelay\" integer,\n        \"retryDelayMax\" integer,\n        \"retryBackoff\" boolean,\n        \"singletonKey\" text,\n        \"singletonSeconds\" integer,\n        \"singletonOffset\" integer,\n        \n        \"groupId\" text,\n        \"groupTier\" text,\n        \"expireInSeconds\" integer,\n        \"deleteAfterSeconds\" integer,\n        \"retentionSeconds\" integer,\n        \"deadLetter\" text,\n        \"heartbeatSeconds\" integer,\n        blocked boolean,\n        blocking boolean,\n        \"pendingDependencies\" integer,\n        \"__traceContext\" jsonb\n      )\n    ) j\n    LEFT JOIN {{schema}}.queue q ON q.name = $2::text\n    ORDER BY \"singletonKey\"\n    ON CONFLICT DO NOTHING\n    RETURNING id, start_after\n  \n    ),\n    notified AS (\n      SELECT pg_notify(('abay_' || left(encode(sha224('{{schema}}'::bytea), 'hex'), 24)), $2::text)\n      FROM ins WHERE start_after <= {{schema}}.job_now() LIMIT 1\n    )\n    SELECT id FROM ins WHERE (SELECT count(*) FROM notified) >= 0\n  $abay_insert$, E'{{schema}}', v_table);\n      ELSE\n        v_sql := format($abay_insert$\n    INSERT INTO %I.%I (\n      \n      id,\n      name,\n      data,\n      priority,\n      start_after,\n      created_on,\n      singleton_key,\n      singleton_on,\n      group_id,\n      group_tier,\n      expire_seconds,\n      deletion_seconds,\n      keep_until,\n      retry_limit,\n      retry_delay,\n      retry_backoff,\n      retry_delay_max,\n      policy,\n      dead_letter,\n      heartbeat_seconds,\n      blocked,\n      blocking,\n      pending_dependencies,\n      trace_context\n    )\n    SELECT\n      COALESCE(id, gen_random_uuid()) as id,\n      $2::text as name,\n      data,\n      COALESCE(priority, 0) as priority,\n      j.start_after,\n      {{schema}}.job_now() as created_on,\n      \"singletonKey\",\n      CASE\n        \n        WHEN \"singletonSeconds\" IS NOT NULL THEN 'epoch'::timestamp + '1s'::interval * (\"singletonSeconds\"::float8 * floor(( date_part('epoch', {{schema}}.job_now()) + COALESCE(\"singletonOffset\",0)::float8) / \"singletonSeconds\"::float8 ))\n        ELSE NULL\n        END as singleton_on,\n      \"groupId\" as group_id,\n      \"groupTier\" as group_tier,\n      COALESCE(\"expireInSeconds\", q.expire_seconds, 900) as expire_seconds,\n      COALESCE(\"deleteAfterSeconds\", q.deletion_seconds, 604800) as deletion_seconds,\n      j.start_after + (COALESCE(\"retentionSeconds\", q.retention_seconds, 1209600) * interval '1s') as keep_until,\n      COALESCE(\"retryLimit\", q.retry_limit, 2) as retry_limit,\n      COALESCE(\"retryDelay\", q.retry_delay, 0) as retry_delay,\n      COALESCE(\"retryBackoff\", q.retry_backoff, false) as retry_backoff,\n      COALESCE(\"retryDelayMax\", q.retry_delay_max) as retry_delay_max,\n      q.policy,\n      COALESCE(\"deadLetter\", q.dead_letter) as dead_letter,\n      COALESCE(\"heartbeatSeconds\", q.heartbeat_seconds) as heartbeat_seconds,\n      COALESCE(blocked, false) as blocked,\n      COALESCE(blocking, false) as blocking,\n      COALESCE(\"pendingDependencies\", 0) as pending_dependencies,\n      \"__traceContext\" as trace_context\n    FROM (\n      SELECT *, CASE\n          WHEN (right(\"startAfter\", 1) = 'Z' OR \"startAfter\" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}') THEN CAST(\"startAfter\" as timestamp with time zone)\n          ELSE {{schema}}.job_now() + CAST(COALESCE(\"startAfter\",'0') as interval)\n          END as start_after\n      FROM json_to_recordset($1::text::json) as x (\n        id uuid,\n        priority integer,\n        data jsonb,\n        \"startAfter\" text,\n        \"retryLimit\" integer,\n        \"retryDelay\" integer,\n        \"retryDelayMax\" integer,\n        \"retryBackoff\" boolean,\n        \"singletonKey\" text,\n        \"singletonSeconds\" integer,\n        \"singletonOffset\" integer,\n        \n        \"groupId\" text,\n        \"groupTier\" text,\n        \"expireInSeconds\" integer,\n        \"deleteAfterSeconds\" integer,\n        \"retentionSeconds\" integer,\n        \"deadLetter\" text,\n        \"heartbeatSeconds\" integer,\n        blocked boolean,\n        blocking boolean,\n        \"pendingDependencies\" integer,\n        \"__traceContext\" jsonb\n      )\n    ) j\n    LEFT JOIN {{schema}}.queue q ON q.name = $2::text\n    ORDER BY \"singletonKey\"\n    ON CONFLICT DO NOTHING\n    RETURNING id\n  $abay_insert$, E'{{schema}}', v_table);\n      END IF;\n\n      RETURN QUERY EXECUTE v_sql USING v_jobs::text, send_batch.queue;\n    END;\n    $function$\n"
+      }
+    ],
+    "enum": [
+      "created",
+      "retry",
+      "active",
+      "completed",
+      "cancelled",
+      "failed"
+    ]
+  }
+}
