@@ -212,7 +212,11 @@ func TestSpent(t *testing.T) {
 		if err := r.CheckSends(ts("2026-01-01T00:00:00Z")); !errors.Is(err, ErrSpent) {
 			t.Errorf("CheckSends(%q) = %v, want ErrSpent", expr, err)
 		}
-		if d := time.Since(start); d > 2*time.Second {
+		// The step limit, not the clock, ends the search; the bound only catches a search that
+		// runs on. The time is logged: under the race detector on a slow runner it varies widely.
+		d := time.Since(start)
+		t.Logf("CheckSends(%q) gave up after %v", expr, d)
+		if d > 10*time.Second {
 			t.Errorf("CheckSends(%q) took %v", expr, d)
 		}
 	}

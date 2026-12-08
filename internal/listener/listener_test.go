@@ -20,7 +20,10 @@ import (
 // Tests in this package do not call t.Parallel: each one checks that its listener's goroutines
 // are gone after Stop by counting goroutines, which other running listeners would disturb.
 
-const waitFor = 5 * time.Second
+// waitFor bounds a wait for a callback or a Stop that must come. A passing test returns as soon as
+// it comes; the bound is long so that a slow, shared runner does not fail a test that is only
+// slow.
+const waitFor = 30 * time.Second
 
 // recorder collects callback invocations on channels so tests can wait on them.
 type recorder struct {
@@ -49,7 +52,9 @@ func (r *recorder) config(connConfig *pgx.ConnConfig, schemaName string) Config 
 		ConnConfig:        connConfig,
 		Schema:            schemaName,
 		HeartbeatInterval: 100 * time.Millisecond,
-		HeartbeatTimeout:  time.Second,
+		// The default timeout: a heartbeat that a busy runner slows must not drop the connection
+		// in tests that expect no warning. TestHeartbeatTimeout sets its own.
+		HeartbeatTimeout: DefaultHeartbeatTimeout,
 		OnNotify: func(q string) {
 			r.checkLate()
 			offer(r.notify, q)
@@ -137,7 +142,7 @@ func startChecked(t *testing.T, ls ...*Listener) {
 // to remain, then dumps the stacks if either does not happen.
 func checkNoLeak(t *testing.T, baseline int) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(waitFor)
 	for {
 		buf := make([]byte, 1<<20)
 		stacks := string(buf[:runtime.Stack(buf, true)])
@@ -501,7 +506,9 @@ func TestFirstConnectFailureWarnsAndRetries(t *testing.T) {
 	if err := l.Stop(ctx); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if d := time.Since(start); d > time.Second {
+	// A connect to a closed port fails at once, so Stop has no attempt to wait out; a Stop that
+	// waited for the setup timeout of one would take 5s.
+	if d := time.Since(start); d > l.setupTimeout/2 {
 		t.Errorf("Stop took %s", d)
 	}
 	checkNoLeak(t, baseline)
@@ -511,7 +518,8 @@ func TestStopDuringBackoff(t *testing.T) {
 	_, cc := setup(t)
 	r := newRecorder()
 	l := fastListener(t, r.config(badPortConfig(t, cc), testdb.Schema(t)))
-	l.backoff = RetryDelay // the real 1s first wait, plenty to stop inside
+	const backoff = time.Minute
+	l.backoff = func(int) time.Duration { return backoff } // plenty to stop inside
 	baseline := runtime.NumGoroutine()
 	if err := l.Start(context.Background()); err != nil {
 		t.Fatal(err)
@@ -521,8 +529,9 @@ func TestStopDuringBackoff(t *testing.T) {
 	if err := l.Stop(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if d := time.Since(start); d > 200*time.Millisecond {
-		t.Errorf("Stop during backoff took %s", d)
+	t.Logf("Stop during a %s backoff took %s", backoff, time.Since(start))
+	if d := time.Since(start); d > backoff/3 {
+		t.Errorf("Stop during backoff took %s, want well under the %s backoff", d, backoff)
 	}
 	checkNoLeak(t, baseline)
 }

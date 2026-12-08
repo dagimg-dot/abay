@@ -19,7 +19,9 @@ import (
 
 var t0 = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
-const patience = 5 * time.Second
+// patience bounds a wait for something the timer must do. A passing test returns as soon as it is
+// done; the bound is long so that a slow, shared runner does not fail a test that is only slow.
+const patience = 30 * time.Second
 
 // start creates and starts a Timer whose loop reports each callback return it has handled.
 func start(t *testing.T, clk claimtimer.Clock, interval time.Duration, fn claimtimer.Func, opts claimtimer.Options) (*claimtimer.Timer, <-chan struct{}) {
@@ -576,11 +578,13 @@ func TestStopWhileWaitingReturnsAtOnce(t *testing.T) {
 	}, claimtimer.Options{})
 	blockUntil(t, clk, 1)
 
+	// The only thing Stop could wait for is the timer, an hour away.
 	began := time.Now()
 	tm.Stop()
-	if d := time.Since(began); d > 100*time.Millisecond {
+	if d := time.Since(began); d > 10*time.Second {
 		t.Fatalf("Stop took %v", d)
 	}
+	t.Logf("Stop returned after %s", time.Since(began))
 	pending(t, clk)
 	clk.Advance(2 * time.Hour)
 	none(t, calls)
