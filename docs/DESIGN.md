@@ -361,6 +361,7 @@ abay additions:
 - A worker counts only the jobs it handed to its handler when it decides whether its batch was full, so a batch given back to a local limit does not make it fetch again at once.
 - On a caller's transaction each restore of the give-back runs in a savepoint (`pgdb.InTx` on its `Begin`), so a refused restore rolls back only that restore, the ids are retried one at a time as on abay's own pool, and the caller's transaction stays usable. pg-boss restores on the caller's transaction itself, where the first refusal aborts it. A caller's DB that cannot begin a savepoint gets the refusal back as an error.
 - When a local give-back fails, the jobs it was giving back are left out of the batch and the rest of the batch runs. pg-boss runs none of the batch. Jobs the policy refuses to take back run, as with the global give-back.
+- A give-back takes back only jobs that are still active. A job cancelled, completed or failed by id between the claim and the give-back stays as it is and is left out of the batch. pg-boss's `restoreJobs` has no state guard and turns such a job back into created, so it runs again.
 - The slot-freeing wake-ups below. pg-boss wakes nobody when a slot frees: a job held back by a group limit or a policy waits for the next poll.
 
 ### Dead letter redrive (M5b)

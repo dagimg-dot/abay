@@ -276,6 +276,40 @@ func TestGroupConcurrencyGiveBack(t *testing.T) {
 	wantState(t, s, "q", back, JobCreated)
 }
 
+// A job settled by id between the claim and the give-back stays settled: the give-back only takes
+// back jobs that are still active, and the fetch does not return them.
+func TestGroupConcurrencyGiveBackSkipsSettledJobs(t *testing.T) {
+	t.Parallel()
+	c := jobsClient(t, QueueOptions{})
+	others := groupOf(t, c, "q", "g", "", 4)
+	mine := groupOf(t, c, "q", "g", "", 2)
+	execSQL(t, c, `UPDATE `+c.Schema()+`.job SET priority = 1 WHERE id = ANY($1::uuid[])`, mine)
+	c.workers.hooks.afterClaim = func(_ string, attempt int, jobs []*Job) {
+		if attempt != 1 {
+			return
+		}
+		if len(jobs) != 2 {
+			t.Errorf("claimed %d jobs, want both of mine", len(jobs))
+		}
+		// Other fetches claim the four other jobs of the group, and both claimed jobs are settled
+		// by id, all after this claim read the counts. The group then has four active jobs against
+		// a limit of two, so both claimed jobs are past it.
+		execSQL(t, c, `UPDATE `+c.Schema()+`.job SET state = 'active', started_on = now() WHERE id = ANY($1::uuid[])`, others)
+		if _, err := c.CancelByID(bg, "q", mine[:1], SettleOptions{}); err != nil {
+			t.Error(err)
+		}
+		if _, err := c.CompleteByID(bg, "q", mine[1:], nil, CompleteOptions{}); err != nil {
+			t.Error(err)
+		}
+	}
+	got := mustFetch(t, c, "q", FetchOptions{BatchSize: 2, GroupConcurrency: &GroupLimit{Default: 2}})
+	if len(got) != 0 {
+		t.Fatalf("fetch returned %v, want none", jobIDs(got))
+	}
+	wantState(t, c, "q", mine[0], JobCancelled)
+	wantState(t, c, "q", mine[1], JobCompleted)
+}
+
 // Fetches racing from two clients never hand out more jobs of a group than its limit at once, and
 // every job is worked off. The count of jobs held is raised after a fetch returns and lowered
 // before the job is completed, so it never exceeds the jobs active in the database.
