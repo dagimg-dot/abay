@@ -43,6 +43,10 @@ type Client struct {
 	// supervisor runs the supervise pass, on its timer and for Supervise.
 	supervisor *superviseComponent
 
+	// flows runs the flow resolver, on its timer and hints with Config.ResolveFlows, and for
+	// ResolveFlow.
+	flows *flowComponent
+
 	// scheduler runs the timekeeper (cron and interval schedules) with Config.Schedule.
 	scheduler *scheduleComponent
 
@@ -112,10 +116,11 @@ func New(cfg Config) (*Client, error) {
 	c := &Client{cfg: s}
 	c.workers = newWorkerManager(c)
 	c.supervisor = &superviseComponent{}
+	c.flows = &flowComponent{}
 	c.scheduler = &scheduleComponent{}
 	c.leaders = &leaderManager{c: c}
-	// Components stop in reverse order: leaders, scheduler, workers, supervisor, listener, queue
-	// cache. Every one of them stops before shutdown closes the pool.
+	// Components stop in reverse order: leaders, scheduler, workers, flow resolver, supervisor,
+	// listener, queue cache. Every one of them stops before shutdown closes the pool.
 	//
 	// Leaders and the scheduler stop first because they produce work: a Leader's function may send
 	// jobs, and the scheduler creates jobs and wakes workers. Stopping them before the workers drain
@@ -133,6 +138,11 @@ func New(cfg Config) (*Client, error) {
 	// attempt (id, retry_count), so whichever lands second affects nothing and the job is retried
 	// either way.
 	//
+	// The flow resolver stops after the workers, so a parent a draining worker completes is still
+	// passed on by this instance, and its released children can run on the other instances at
+	// once. Its Stop cancels a pass in flight; each of its statements commits on its own, so a
+	// cancelled pass leaves nothing half done, and the next pass on any instance carries on.
+	//
 	// The supervisor stops next, and in any case before shutdown closes the pool, which happens
 	// only after every component has stopped: its Stop cancels a pass in flight, whose last
 	// statements (the hand-back of unfinished maintenance claims) still need the pool. The listener
@@ -141,6 +151,7 @@ func New(cfg Config) (*Client, error) {
 		&loop{name: "queue cache", interval: s.queueCacheInterval, run: (*Client).refreshQueueCache},
 		&notifier{},
 		c.supervisor,
+		c.flows,
 		c.workers,
 		c.scheduler,
 		c.leaders,

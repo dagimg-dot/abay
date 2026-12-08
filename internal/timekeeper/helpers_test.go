@@ -101,7 +101,7 @@ func newEnv(t *testing.T, start time.Time) *env {
 	ctx := context.Background()
 	pool := testdb.Pool(t, 5)
 	s := testdb.Schema(t)
-	client, err := abay.New(abay.Config{Pool: pool, Schema: s, Supervise: abay.Ptr(false), Schedule: abay.Ptr(false)})
+	client, err := abay.New(abay.Config{Pool: pool, Schema: s, Supervise: abay.Ptr(false), Schedule: abay.Ptr(false), ResolveFlows: abay.Ptr(false)})
 	if err != nil {
 		t.Fatalf("abay.New: %v", err)
 	}

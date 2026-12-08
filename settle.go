@@ -76,6 +76,10 @@ type settleCall struct {
 // frees a slot another job may be waiting for. On a queue with Notify set the call then sends a
 // NOTIFY, committed with it, and on abay's own pool it also wakes this process's workers of the
 // queue. Cancel and DeleteJob do the same.
+//
+// Completing a flow parent (see Flow) sends a NOTIFY that makes the flow resolver of every
+// listening process pass it on to its children at once, and on abay's own pool it starts a pass in
+// this process too.
 func (c *Client) Complete(ctx context.Context, name string, jobs []*Job, output any, opts CompleteOptions) (SettleResult, error) {
 	return c.settleJobs(ctx, settleComplete, name, jobs, output, opts.DB, opts.IncludeQueued)
 }
@@ -208,7 +212,9 @@ func notSettled(op, name string, ids []string, res SettleResult) error {
 // runSettle runs one settle statement and, for a delete on abay's own pool, takes the deleted jobs
 // off the queue's cached counts. On abay's own pool it wakes this process's workers of the queue
 // after a fail, and after a complete, cancel or delete that may have freed a slot: of a job in a
-// concurrency group, or of a singleton, stately or key_strict_fifo queue (abay addition).
+// concurrency group, or of a singleton, stately or key_strict_fifo queue (abay addition). A
+// complete there that completed a flow parent asks the flow resolver for a pass over the queue
+// (abay addition).
 func (c *Client) runSettle(ctx context.Context, call settleCall) (SettleResult, error) {
 	res := SettleResult{Requested: len(call.ids)}
 	rt, err := c.runtime()
@@ -241,7 +247,7 @@ func (c *Client) runSettle(ctx context.Context, call settleCall) (SettleResult, 
 	}
 	db := rt.db(call.db)
 	var count int64
-	var freed bool
+	var freed, blocking bool
 	switch call.kind {
 	case settleDelete:
 		var retained int
@@ -250,7 +256,12 @@ func (c *Client) runSettle(ctx context.Context, call settleCall) (SettleResult, 
 		}
 		res.Affected = int(count)
 		c.reduceRetained(ctx, rt, call.db, call.name, retained, retained)
-	case settleComplete, settleCancel:
+	case settleComplete:
+		if err := db.QueryRow(ctx, sql, args...).Scan(&count, &res.Settled, &freed, &blocking); err != nil {
+			return res, err
+		}
+		res.Affected = int(count)
+	case settleCancel:
 		if err := db.QueryRow(ctx, sql, args...).Scan(&count, &res.Settled, &freed); err != nil {
 			return res, err
 		}
@@ -269,6 +280,10 @@ func (c *Client) runSettle(ctx context.Context, call settleCall) (SettleResult, 
 			c.workers.failed(q, call.jobs)
 		case freed:
 			c.workers.wakeQueue(q.Name)
+		}
+		if blocking {
+			// A completed flow parent: pass it on to its children now (abay addition).
+			c.flows.hint(q.Name)
 		}
 	}
 	return res, nil

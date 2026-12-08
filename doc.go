@@ -110,6 +110,28 @@
 // insert loses a race to a concurrent Upsert of the same key it edits that job instead, so
 // concurrent Upserts of one key agree on one job.
 //
+// # Flows
+//
+//	ids, err := abayClient.Flow(ctx, []abay.FlowJob{
+//		{Key: "extract", Queue: "extract"},
+//		{Key: "load", Queue: "load", DependsOn: []string{"extract"}},
+//	}, abay.FlowOptions{})
+//
+// Flow creates jobs and the dependencies between them in one transaction, each job in its own
+// queue with its own options, and returns their ids by Key. A job names its parents by key in
+// DependsOn, or as existing jobs in DependsOnJobs. A job with parents is created blocked, and no
+// fetch takes it until every parent has completed. Flow rejects an unknown key, a duplicate key, a
+// cycle or a missing parent with ErrInvalidArgument, and creates nothing when a queue refuses a
+// job (ErrFlowRefused).
+//
+// The flow resolver releases the children of completed parents. A completion on abay's own pool
+// starts a pass in this process at once, and the complete statement sends a NOTIFY that starts one
+// in every other listening process, so a child usually starts within milliseconds. Every
+// Config.FlowInterval one instance wins a claim and runs a pass over every queue, the backstop for
+// a lost notification; a reconnect of the LISTEN connection also runs a pass over every queue. Config.ResolveFlows turns the resolver off in a process, and ResolveFlow
+// runs a pass on demand. A parent that fails for good or is cancelled never releases its children,
+// as in pg-boss. GetDependencies and GetDependents read the graph.
+//
 // # Sending jobs from SQL
 //
 // Every schema has functions that create jobs with the same statements Send, Insert, Publish and

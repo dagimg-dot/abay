@@ -705,10 +705,10 @@ func (w *worker) settleOnce(kind settleKind, jobs []*Job, output any) (SettleRes
 	}
 	args = append(args, plans.AttemptPairs(ids, tries))
 	var count int64
-	var freed bool
+	var freed, blocking bool
 	dest := []any{&count, &res.Settled}
 	if kind == settleComplete {
-		dest = append(dest, &freed)
+		dest = append(dest, &freed, &blocking)
 	}
 	if err := rt.pool.QueryRow(ctx, sql, args...).Scan(dest...); err != nil {
 		return res, err
@@ -721,6 +721,10 @@ func (w *worker) settleOnce(kind settleKind, jobs []*Job, output any) (SettleRes
 		// A completed job of a group, or of a singleton, stately or key_strict_fifo queue, may let
 		// a job held back behind it run (abay addition).
 		w.m.wakeQueue(w.queue)
+	}
+	if blocking {
+		// A completed flow parent: pass it on to its children now (abay addition).
+		w.c.flows.hint(w.queue)
 	}
 	return res, notSettled(op, w.queue, ids, res)
 }

@@ -248,7 +248,7 @@ abay/
   doc.go  client.go  config.go  errors.go      the public package: exported types and Client methods,
   queue.go  cache.go  job.go  find.go          with each file's tests beside it (*_test.go)
   send.go  update.go  fetch.go  settle.go
-  redrive.go  pubsub.go
+  redrive.go  pubsub.go  flow.go
   worker.go  worker_manager.go  worker_loop.go
   schedule.go  leader.go  supervise.go
   internal/
@@ -260,6 +260,7 @@ abay/
     timekeeper/           schedule pass: claim, due evaluation, sent_on compare-and-set send
     leader/               lease engine behind Client.Leader
     listener/             LISTEN/NOTIFY connection with heartbeat and reconnect
+    resolver/             flow resolver: interval claim, hinted passes, batches per table
     claimtimer/           pacing of the interval claims, with a fake clock for tests
     testdb/               test helper: connect, create a throwaway schema, clean up
   docs/
@@ -272,6 +273,8 @@ Rules:
 - Internal packages do not import the root package. The root wires them together. This keeps each area compilable and testable on its own.
 - Anything that is not public API goes under `internal/`, so users cannot depend on it and it can change freely.
 - Tests sit beside the code they test.
+
+A started client runs its components in this order: queue cache, listener, supervisor, flow resolver, workers, scheduler, leaders. `Stop` stops them in reverse. The flow resolver stops after the workers, so a parent a draining worker completes is still passed on by this instance. `client.go` explains each step.
 
 ## 4. Milestones
 
@@ -287,7 +290,7 @@ Rules:
 | M5b | Dead letter redrive: `Redrive` and `PreviewRedrive` with every pg-boss filter, policy conflicts failed in place, dependency rows moved to the redriven job, wake-ups of the destination queues (see "Dead letter redrive" below) | done |
 | M5c | Pub/sub: `Subscribe`, `Unsubscribe`, `GetSubscriptions`, and `Publish` as one statement that sends to every subscribed queue, with the SQL function `publish` and wake-ups of the subscribed queues (see "Pub/sub" below) | done |
 | M5d | Update and upsert: `Update` and `Upsert` by id or by singleton key with `match`, the #942 update, insert, update-again loop, the SQL function `upsert`, wake-ups when an edit makes a job due (see "Update and upsert" below) | done |
-| M5e | Flows and the flow resolver | planned |
+| M5e | Flows: `Flow` with parents in the call or existing, the flow resolver with its interval claim, `ResolveFlow`, `GetDependencies` and `GetDependents`, release within milliseconds through hints and NOTIFY (see "Flows" below) | done |
 | M6 | Operations: monitoring statistics, `queue_stats`, instance registry, warnings table, RRULE, second precision | planned |
 
 ### Runtime fixes that the SQL does not carry
@@ -313,6 +316,8 @@ About half of pg-boss's 2026 concurrency fixes live in its JavaScript, not its S
 | Wake local workers of each subscribed queue that received a job after a `Publish` on the client's own pool; the publish statement also sends NOTIFY (see "What wakes a worker") | abay | M5c |
 | Upsert as update, insert with `upsert_by_key`, update again | #942 | M5d |
 | Wake local workers after an `Upsert` that inserted, or an `Update` or `Upsert` that left a job due now, on the client's own pool, and set their next-due timer when an edit defers a job (see "What wakes a worker") | abay | M5d |
+| Pass a completed flow parent on at once: a local hint from the complete on the client's own pool, and a NOTIFY `flows:resolve:<queue>` from the complete statement that hints every listening resolver, and a pass over every queue after each listener subscribe, a reconnect included. The interval claim stays as the backstop (see "Flows") | abay | M5e |
+| Wake local workers of each queue in which a resolver pass released a child, or set their next-due timer; the resolver's statement also sends NOTIFY (see "What wakes a worker") | abay | M5e |
 | Periodic rebuild of bloated job indexes. Until this lands, Go-only deployments should schedule `REINDEX INDEX CONCURRENTLY` on the job indexes themselves | #876 | M6 |
 
 ### Group concurrency (M5a)
@@ -336,7 +341,7 @@ Ported from pg-boss 12.41.0:
 - One statement (`plans.ts` `redriveJobs`, abay's `plans.RedriveJobs`). It locks up to `limit` candidates oldest first with `FOR UPDATE SKIP LOCKED`, gives each a new id up front, re-creates them in the queue each came from (`source_name`, or the `destination` override) with that queue's current settings through the parent job table with `ON CONFLICT DO NOTHING`, deletes the dead letter rows it re-created, and fails in place the ones a policy refused, with the `redrive_conflict` output (`redriveConflictSet`). In a `key_strict_fifo` dead letter queue only the oldest refused job per key is failed (`redriveConflictFailable`).
 - The candidate predicate (`redriveWhere`), shared by the redrive and the preview, so a preview never counts a job the redrive would skip or skips one it would move. Only jobs not yet active are candidates, and a `key_strict_fifo` job whose key is held by an active, retrying or failed job is not one. The filters are `destination`, `sourceName`, `data` (containment), `createdBefore` and `ids`, each NULL when unset.
 - The columns of a redriven job (`REDRIVE_INSERT_COLUMNS`, `redriveInsertValues`): data, priority, singleton key, group and trace context carried over, `source_root_id` carried on, every queue setting from the destination as configured now, `blocking` when the failed job still has dependents.
-- The dependency move (`repointed`): `job_dependency` rows whose parent is the failed job point at the redriven job. Schema version 1 has `job_dependency` and the `blocking`, `blocked` and `pending_dependencies` columns. The port needed no schema change. abay has no flow API yet. The test writes the rows directly.
+- The dependency move (`repointed`): `job_dependency` rows whose parent is the failed job point at the redriven job. Schema version 1 has `job_dependency` and the `blocking`, `blocked` and `pending_dependencies` columns. The port needed no schema change. M5b had no flow API, so its test wrote the rows directly. M5e added a test through `Flow`.
 - `previewRedrive`: at most `limit` jobs a redrive would move and at most `limit` it would leave in place, unordered, grouped by destination in Go, most first.
 - Validation (`manager.ts` `#redriveFilterValues`, `redrive`, `previewRedrive`): queue names checked, `data` a JSON object, `ids` non-empty, redrive limit at least 1 (default 1000), preview limit 1 to 100000 (default 1000).
 - Skipped: the CockroachDB multi-statement path (`selectRedriveCandidates` and the statements after it).
@@ -385,6 +390,37 @@ abay changes and additions:
 - The wake-ups in "What wakes a worker".
 - The SQL function `upsert` (D7).
 
+### Flows (M5e)
+
+Ported from pg-boss 12.41.0:
+- `Flow` (`manager.ts` `flow`): every job of the call inserted in one transaction, each through its queue's insert with its own options, then one `job_dependency` row per edge (`plans.ts` `insertDependencies`). A child is inserted with `blocked` set and `pending_dependencies` counting its distinct parents. A parent is inserted with `blocking` set. A queue that refuses a job (policy, throttle slot or existing id) aborts the flow (`ErrFlowRefused`). The return value maps each key to its id.
+- Validation (`attorney.ts` `validateFlowJobs`, `findDependencyCycle`): at least one job and at least one dependency, every key non-empty and unique, every `DependsOn` key a job of the call, no cycle. Kahn's algorithm finds whether there is a cycle and a depth-first walk names one, as pg-boss does. Each job's options are checked as `Insert` checks them.
+- The resolver (`navigator.ts` `Navigator`, abay's `internal/resolver`): an interval claim on `version.flow_on` (`plans.ts` `trySetFlowTime`), tried at `Start` and every `FlowInterval` (5 s, pg-boss `flowIntervalSeconds`; 1 s to 24 h) through `claimtimer`. The instance that wins runs a pass over every queue for the deployment. A pass reads the queues, groups them by physical table, walks each group in chunks of 100 names, and repeats the batch statement while it comes back full (`FLOW_BATCH_SIZE` 1000), at most 100 times per chunk (`MAX_BATCHES_PER_PASS`). A timed attempt that finds a pass running is skipped (pg-boss's busy flag).
+- The batch statement (`plans.ts` `resolveFlowJobs`, `lockedChildrenCte`, `unblockChildrenUpdate`; abay's `plans.ResolveFlowJobs`): lock up to the batch size of completed parents with `blocking` set, `FOR UPDATE SKIP LOCKED` in `(name, id)` order; count, per child, how many of them it waits for; lock the children through the parent job table in `(name, id)` order; decrement `pending_dependencies` with `GREATEST(..., 0)`, unblock the children that reach zero and move their `start_after` up to now when it is earlier; clear `blocking` on the parents. Each parent is passed on once. Concurrent passes take disjoint parents.
+- Failed and cancelled parents are never resolved. Their children stay blocked until they are settled by hand, or the parent is retried, resumed or redriven and completes. A cancelled child is still decremented, as in pg-boss: `lockedChildrenCte` has no state filter.
+- `ResolveFlow` (`resolveFlow`, `navigator.ts` `resolveNow`): a pass over every queue now, without the claim. It returns the number of parents passed on.
+- `GetDependencies` and `GetDependents` (`manager.ts` and `plans.ts` `getDependencies`, `getDependents`): one queue's job's parents or children in `(queue, id)` order, keyset-paged with `After`, the limit 1 to 100000, default 1000 (`assertListLimit`).
+- What the rest of abay already did for flows: fetch and the next-due read skip blocked jobs (`job_i11`), redrive moves dependency rows to the redriven job and sets `blocking` (M5b), the supervisor's dependency cleanup removes rows of deleted jobs (`cleanupDependencies`), and `Complete` with `IncludeQueued` clears `blocked` and `pending_dependencies`. M5e added tests for each.
+- Schema version 1 already had `job_dependency`, `version.flow_on` and the `blocked`, `blocking` and `pending_dependencies` columns. M5e changed no DDL and no manifest.
+- Skipped: the CockroachDB path (`resolveFlowJobsDistributed`).
+
+abay changes and additions:
+- `ResolveFlows` is its own switch, default true. pg-boss runs its resolver when `supervise` is set.
+- Fast release. A complete statement that completes a parent (a row with `blocking` set) sends one NOTIFY with the payload `flows:resolve:<queue>` (`schema.FlowNotifyPrefix`), whatever the queue's `notify` setting. A queue name cannot hold a colon, so the payload never collides with a queue's wake. A listener that receives it hints its resolver. On abay's own pool `Complete`, `CompleteByID` and a worker's completion also hint the local resolver directly. A hint is non-blocking: the hinted queues go into a set, and one goroutine runs a pass over them, without the claim and without stamping `flow_on`. Hints that arrive during a pass are coalesced into one pass after it. Every subscribe of the listener, a reconnect included, calls `HintAll`: the next hinted pass reads every queue, so parents whose notifications were lost while the listener was down are passed on at once, as `OnReconnect` already wakes every worker and reloads the schedules. A test cuts the listener's connection after a parent completed without a NOTIFY, and the child started 1.04 to 1.09 s later, the listener's reconnect backoff, with `FlowInterval` at an hour. The interval claim stays as the backstop for a notification lost while the listener was up, or a client without `ListenNotify`.
+- Release wake-ups. The batch statement returns each queue in which it unblocked a child and how long until the earliest is due. It sends one NOTIFY per such queue with `notify` set that holds a released child due now, joined to the live `queue.notify`. The pass then wakes this process's workers of those queues, or sets their next-due timer. pg-boss emits a `flow` event and wakes nobody.
+- Existing parents (`DependsOnJobs`). `Flow` locks them `FOR NO KEY UPDATE` in `(name, id)` order, which conflicts with the resolver's `FOR UPDATE`. A parent the resolver is passing on is read once that pass commits; a parent locked by the flow is skipped by the resolver until the flow commits. A parent already completed and passed on (`completed`, not `blocking`) counts as done. Any other parent counts as pending and gets `blocking` set. One that does not exist is `ErrInvalidArgument`. pg-boss takes parents from the same call only.
+- Transactions. On abay's own pool `Flow` runs in one transaction and runs again on a deadlock (40P01) or serialization failure (40001), three attempts in all. Only those two: after a lost connection the flow may have committed, and a retry with the same ids would report a false refusal. On a caller's DB that can begin, the flow runs in a savepoint, so a refused flow leaves the caller's transaction usable.
+- Queues are inserted in name order, so two flows over the same queues take their index entries in one order. pg-boss inserts in the order the queues first appear.
+- A NOTIFY on insert goes only to queues that got a job created unblocked, and on abay's own pool `Flow` wakes this process's workers for them, as `Insert` does.
+- Stop cancels a pass's context. A statement in flight is cancelled and its batch rolls back for the next pass. pg-boss checks a flag between statements.
+- The batch size is a bind parameter. pg-boss interpolates it.
+- No SQL function for flows. The SQL API (D7) is for creating single jobs from other clients, and a flow function would join the schema version and its manifest without a known need.
+
+Known limits:
+- A `Flow` that locks existing parents can deadlock with a resolver pass that holds their children. PostgreSQL detects it: `Flow` on abay's own pool runs again, and the resolver reports the error through `OnError` and passes the parent on at its next pass.
+- A hinted pass skips a parent another transaction holds, for example an in-flight `Flow` that names it. That parent waits for the next pass, at worst one `FlowInterval`.
+- The listener starts before the resolver. When its first subscribe lands before the resolver runs, that subscribe's `HintAll` is ignored, and a parent completed in that window waits for a hint, the claim at `Start` or the interval pass.
+
 ### What wakes a worker (M2)
 
 Users of pg-boss name polling latency as its main cost: a job waits up to one polling interval before a worker sees it, and a chain of jobs pays that at every step (see `docs/research/go-background-jobs.md` section 9.1). pg-boss 12.41.0 does not wake a local worker on `send`, and its LISTEN/NOTIFY support is off by default. abay keeps polling as the only thing correctness depends on, and adds the wake-ups below on top. None of them changes the schema.
@@ -392,7 +428,7 @@ Users of pg-boss name polling latency as its main cost: a job waits up to one po
 | Wake-up | When | Limits |
 |---|---|---|
 | Local send | `Send`, `Insert`, `Publish` or `Upsert` in this process created a job that is due now, on the client's own pool (`Publish` wakes each queue that received a job, or sets its workers' next-due timer for a deferred one) | Not used when the caller passes its own transaction, because abay cannot know when it commits. Those sends rely on the next two rows |
-| NOTIFY | Another process, or a caller transaction at commit, inserted into a queue that has `notify` set | A hint only. The payload is ignored beyond the queue name (the payload `schedules:changed` goes to the scheduler instead, see D8), a missed notification costs one polling interval, and the listener reconnects as in the table above |
+| NOTIFY | Another process, or a caller transaction at commit, inserted into a queue that has `notify` set | A hint only. The payload is ignored beyond the queue name (the payload `schedules:changed` goes to the scheduler instead, see D8, and a payload starting `flows:resolve:` to the flow resolver, see "Flows"), a missed notification costs one polling interval, and the listener reconnects as in the table above |
 | Next-due timer | The last fetch saw a job whose `start_after` is in the future | One timer per worker, re-armed after each fetch (#969) |
 | Local fail, retry, resume | `Fail`, `FailByID`, a worker's fail or a supervisor expiry sweep on the client's own pool failed jobs; or `Retry` or `Resume` there moved jobs back to queued | The statements do not report which jobs were retried at once, retried later or dead lettered, so a fail wakes the queue's workers and those of the queue's dead letter queue (and of a job's own dead letter queue when the job was read with metadata). A worker that then finds nothing due reads the next due time and sets its timer. Not used on a caller's transaction |
 | NOTIFY on fail, retry, resume | The fail statements (`FailJobsByID`, `FailJobsByTimeout`, `FailJobsByHeartbeat`) send one transactional NOTIFY per queue with `notify` set that now holds a job due at once: the job's queue for a retry without delay, the dead letter queue for a copy. `RetryJobs` and `ResumeJobs` do the same for their queue. Gated as `InsertJobs` is (`start_after <= job_now()`) | abay addition: pg-boss 12.41.0 sends no NOTIFY from these statements. A retry with a delay sends nothing; the next-due timer or the next poll finds it |
@@ -402,11 +438,14 @@ Users of pg-boss name polling latency as its main cost: a job waits up to one po
 | NOTIFY on redrive (M5b) | The redrive statement sends one NOTIFY per destination queue with `notify` set that received a job due now (`start_after <= job_now()`), joined to the live `queue.notify` as `failNotified` is | abay addition: pg-boss 12.41.0 sends no NOTIFY from `redriveJobs` |
 | Local update and upsert (M5d) | `Upsert` on the client's own pool inserted a job, as `Send` does; or `Update` or `Upsert` there edited jobs, of which one is due now. An edit that leaves every edited job deferred sets the workers' next-due timer for the earliest | abay addition. Not used on a caller's transaction |
 | NOTIFY on update and upsert (M5d) | The update statement sends one NOTIFY for its queue when an edited job can run now (`start_after <= job_now()`), built with the notify CTE only when the client's cached queue has `notify` set, as `InsertJobs` is; an upsert that inserts sends `InsertJobs`'s NOTIFY. The SQL `upsert` reads `notify` from the live queue row | Ported: pg-boss's `updateJob` sends this NOTIFY. As in pg-boss, editing a job that was already due also sends it |
+| Local flow release (M5e) | A flow resolver pass in this process unblocked children: the workers of each of their queues wake, or set their next-due timer when every released child of the queue is deferred. A `Flow` on the client's own pool wakes the queues of the jobs it created unblocked, as `Insert` does | abay addition. Works on any pass: interval, hinted or `ResolveFlow` |
+| NOTIFY on flow release (M5e) | The resolver's batch statement sends one NOTIFY per queue with `notify` set that holds a child it released due now, joined to the live `queue.notify` | abay addition: pg-boss's resolver emits a `flow` event and wakes nobody |
+| Flow parent completed (M5e) | Not a worker wake: the complete statement sends `flows:resolve:<queue>` when it completed a flow parent, and on the client's own pool the completion hints the local resolver. Either starts a pass that releases the children at once, which then wakes their workers as above. A reconnect of the listener starts a pass over every queue | abay addition. The interval pass (`FlowInterval`, 5 s) is the backstop. The listener routes this payload to the resolver, never to the queue's workers |
 | NOTIFY on publish (M5c) | The publish statement sends one NOTIFY per subscribed queue with `notify` set that received a job due now, reading `notify` from the queue rows it joined, not from the client's cache as `InsertJobs` does | pg-boss's `publish` calls `send`, which notifies each queue with `notify` set. abay's statement does the same for all queues at once |
 
 A wake-up only makes the worker fetch sooner. It never carries the job, so a duplicate or late wake-up is harmless.
 
-Flows have a second source of delay: the resolver that releases the next step runs on an interval claim (5 seconds by default in pg-boss). Whether abay can shorten that without breaking the shared claim is decided in M5e.
+Flows had a second source of delay: the resolver that releases the next step runs on an interval claim (5 seconds by default in pg-boss). Decided in M5e: the claim stays as pg-boss has it, and a completed parent starts a pass at once through a hint that never touches the claim (see "Flows"). A child released that way started 1 to 14 ms after its parent's completion in this project's tests, and a five-step chain ran in 28 to 78 ms.
 
 ### Positioning and documentation duties
 

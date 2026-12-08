@@ -407,9 +407,10 @@ func recordDueIn(r jobRecord) time.Duration {
 }
 
 // notifier is the component holding the LISTEN connection (Config.ListenNotify). A notification
-// wakes the workers of its queue, or makes the scheduler read its schedules again when a schedule
-// changed; every (re)subscribe wakes all workers and the scheduler, covering notifications sent
-// while it was not listening.
+// wakes the workers of its queue, makes the scheduler read its schedules again when a schedule
+// changed, or asks the flow resolver for a pass over a queue whose flow parent completed; every
+// (re)subscribe wakes all workers, the scheduler and the flow resolver (a pass over every queue),
+// covering notifications sent while it was not listening.
 type notifier struct {
 	l *listener.Listener
 	m *workerManager
@@ -428,11 +429,14 @@ func (n *notifier) start(c *Client, rt *runtime) error {
 		Schema:     c.cfg.schema,
 		OnNotify:   m.wakeQueue,
 		OnSchedule: c.scheduler.reload,
+		OnFlow:     c.flows.hint,
 		OnReconnect: func() {
 			m.listening.Store(true)
 			m.wakeAll()
-			// Schedule changes notified while not listening were missed too.
+			// Schedule changes and completed flow parents notified while not listening were
+			// missed too.
 			c.scheduler.reload()
+			c.flows.hintAll()
 		},
 		OnWarning: func(err error, msg string) {
 			m.listening.Store(false)

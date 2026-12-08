@@ -31,7 +31,7 @@ func newEnv(t *testing.T) *env {
 	t.Helper()
 	pool := testdb.Pool(t, 6)
 	s := testdb.Schema(t)
-	c, err := abay.New(abay.Config{Pool: pool, Schema: s, Supervise: abay.Ptr(false), Schedule: abay.Ptr(false)})
+	c, err := abay.New(abay.Config{Pool: pool, Schema: s, Supervise: abay.Ptr(false), Schedule: abay.Ptr(false), ResolveFlows: abay.Ptr(false)})
 	if err != nil {
 		t.Fatal(err)
 	}

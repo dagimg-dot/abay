@@ -43,6 +43,11 @@ var (
 	// variants never return it; they report a short count in the result only.
 	ErrNotSettled = errors.New("abay: jobs were not settled")
 
+	// ErrFlowRefused is wrapped by the error Flow returns when a queue refused one of its jobs: an
+	// ID used twice or already taken, the queue's policy or a throttle slot. Flow then created
+	// nothing. pg-boss raises "one or more jobs could not be created".
+	ErrFlowRefused = errors.New("abay: a queue refused a job of the flow")
+
 	// ErrNotSupported is returned for a feature abay does not implement, such as an RRULE
 	// schedule.
 	ErrNotSupported = errors.New("abay: not supported")

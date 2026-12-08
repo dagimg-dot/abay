@@ -142,6 +142,13 @@ func SQLLiteral(s string) string {
 // name every other payload on the channel is.
 const ScheduleNotifyPayload = "schedules:changed"
 
+// FlowNotifyPrefix starts the payload of the NOTIFY a complete statement sends on the schema's
+// channel when it completed a flow parent (a job with blocking set). The parent's queue name
+// follows the prefix, for example "flows:resolve:extract", so the flow resolver of every listening
+// instance runs a pass over that queue at once instead of at its next interval. The prefix holds a
+// colon, which no queue name may hold, so the payload never reads as a queue name. abay addition.
+const FlowNotifyPrefix = "flows:resolve:"
+
 // NotifyChannelSQL returns the SQL expression for the LISTEN/NOTIFY channel of a schema: 'abay_'
 // followed by the first 24 hex digits of sha224 of the normalized schema name. Channels share one
 // namespace per database and are limited to 63 bytes, hence the hash. Producers and listeners must

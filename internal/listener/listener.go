@@ -1,6 +1,6 @@
 // Package listener keeps one dedicated PostgreSQL connection LISTENing on a schema's abay
-// notification channel and reports the queue name carried by each NOTIFY, or that schedules
-// changed.
+// notification channel and reports the queue name carried by each NOTIFY, that schedules changed,
+// or that a flow parent of a queue completed.
 //
 // A notification is only a latency hint: it lets a worker fetch before its polling interval ends.
 // Polling stays the source of correctness, so the listener never fails its caller. When it cannot
@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,12 +97,16 @@ type Config struct {
 	// skipped.
 
 	// OnNotify receives the queue name of each notification whose payload is a valid queue name.
-	// Other payloads are ignored, apart from schema.ScheduleNotifyPayload.
+	// Other payloads are ignored, apart from schema.ScheduleNotifyPayload and the flow payloads.
 	OnNotify func(queue string)
 	// OnSchedule runs for each notification whose payload is schema.ScheduleNotifyPayload: a
 	// schedule was stored, changed or removed. That payload is not a valid queue name, so it never
 	// reaches OnNotify.
 	OnSchedule func()
+	// OnFlow receives the queue name of each notification whose payload is
+	// schema.FlowNotifyPrefix followed by a valid queue name: a flow parent of that queue was
+	// completed. Those payloads hold a colon, so they never reach OnNotify.
+	OnFlow func(queue string)
 	// OnReconnect runs after every successful subscribe, the first included. Notifications sent
 	// while the listener was not subscribed are lost, so the caller should wake every worker that
 	// relies on notifications.
@@ -120,6 +125,7 @@ type Listener struct {
 	timeout     time.Duration
 	onNotify    func(string)
 	onSchedule  func()
+	onFlow      func(string)
 	onReconnect func()
 	onWarning   func(error, string)
 
@@ -156,6 +162,7 @@ func New(cfg Config) (*Listener, error) {
 		timeout:      orDefault(cfg.HeartbeatTimeout, DefaultHeartbeatTimeout),
 		onNotify:     cfg.OnNotify,
 		onSchedule:   cfg.OnSchedule,
+		onFlow:       cfg.OnFlow,
 		onReconnect:  cfg.OnReconnect,
 		onWarning:    cfg.OnWarning,
 		backoff:      RetryDelay,
@@ -366,6 +373,12 @@ func (l *Listener) dispatch(ctx context.Context, channel string, n *pgconn.Notif
 	if n.Payload == schema.ScheduleNotifyPayload {
 		if l.onSchedule != nil {
 			l.onSchedule()
+		}
+		return
+	}
+	if queue, ok := strings.CutPrefix(n.Payload, schema.FlowNotifyPrefix); ok {
+		if l.onFlow != nil && schema.ValidateQueueName(queue) == nil {
+			l.onFlow(queue)
 		}
 		return
 	}

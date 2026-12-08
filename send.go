@@ -185,6 +185,10 @@ type jobRecord struct {
 	RetentionSeconds   *int            `json:"retentionSeconds,omitempty"`
 	DeadLetter         *string         `json:"deadLetter,omitempty"`
 	HeartbeatSeconds   *int            `json:"heartbeatSeconds,omitempty"`
+	// Blocked, Blocking and PendingDependencies are set by Flow only.
+	Blocked             bool `json:"blocked,omitempty"`
+	Blocking            bool `json:"blocking,omitempty"`
+	PendingDependencies int  `json:"pendingDependencies,omitempty"`
 }
 
 // payload marshals a job's data. nil is no payload.

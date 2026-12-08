@@ -30,6 +30,9 @@ func TestNewValidatesConfig(t *testing.T) {
 		"cron monitor too long":     func() Config { c := base(); c.CronMonitorInterval = 46 * time.Second; return c }(),
 		"clock monitor too long":    func() Config { c := base(); c.ClockMonitorInterval = 11 * time.Minute; return c }(),
 		"negative attempts":         func() Config { c := base(); c.StartAttempts = -1; return c }(),
+		"flow interval too short":   func() Config { c := base(); c.FlowInterval = 999 * time.Millisecond; return c }(),
+		"flow interval too long":    func() Config { c := base(); c.FlowInterval = 25 * time.Hour; return c }(),
+		"flow interval negative":    func() Config { c := base(); c.FlowInterval = -time.Second; return c }(),
 	}
 	for name, cfg := range cases {
 		if _, err := New(cfg); !errors.Is(err, ErrInvalidConfig) {
@@ -42,7 +45,8 @@ func TestNewValidatesConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := c.cfg
-	if !s.migrate || !s.createSchema || !s.supervise || !s.schedule || s.startAttempts != 1 ||
+	if !s.migrate || !s.createSchema || !s.supervise || !s.schedule || !s.resolveFlows || s.startAttempts != 1 ||
+		s.flowInterval != DefaultFlowInterval || DefaultFlowInterval != 5*time.Second ||
 		s.superviseInterval != DefaultSuperviseInterval || s.monitorInterval != DefaultMonitorInterval ||
 		s.maintenanceInterval != DefaultMaintenanceInterval || s.queueCacheInterval != DefaultQueueCacheInterval ||
 		s.cronMonitorInterval != DefaultCronMonitorInterval || s.clockMonitorInterval != DefaultClockMonitorInterval {

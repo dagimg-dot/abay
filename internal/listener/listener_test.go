@@ -318,6 +318,32 @@ func TestSchedulePayload(t *testing.T) {
 	expectNone(t, schedules, 0, "second schedule notification")
 }
 
+// A flow payload reaches OnFlow with its queue name and never OnNotify; one whose queue part is not
+// a valid queue name is dropped.
+func TestFlowPayload(t *testing.T) {
+	pool, cc := setup(t)
+	r := newRecorder()
+	flows := make(chan string, 16)
+	name := testdb.Schema(t)
+	cfg := r.config(cc, name)
+	cfg.OnFlow = func(queue string) { offer(flows, queue) }
+	l := fastListener(t, cfg)
+	startChecked(t, l)
+	recv(t, r.reconnect, "first subscribe")
+
+	notify(t, pool, name, schema.FlowNotifyPrefix+"bad queue")
+	notify(t, pool, name, schema.FlowNotifyPrefix+"extract.v2")
+	notify(t, pool, name, "good")
+	if q := recv(t, flows, "flow notification"); q != "extract.v2" {
+		t.Errorf("flow queue %q, want extract.v2", q)
+	}
+	if q := recv(t, r.notify, "valid notification"); q != "good" {
+		t.Errorf("queue %q, want good", q)
+	}
+	expectNone(t, r.notify, 100*time.Millisecond, "notification")
+	expectNone(t, flows, 0, "second flow notification")
+}
+
 func TestSchemasAreIsolated(t *testing.T) {
 	pool, cc := setup(t)
 	ra, rb := newRecorder(), newRecorder()

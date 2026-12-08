@@ -635,7 +635,8 @@ func CanonicalUUID(id string) (string, bool) {
 // Settle
 
 // settledCountAndIds is the tail of the fail and touch statements: how many rows the mutation
-// touched ("count") and which ("ids"). Complete, cancel and delete end with settledFreed.
+// touched ("count") and which ("ids"). Cancel and delete end with settledFreed, and complete with
+// its own tail that adds "blocking".
 const settledCountAndIds = "SELECT COUNT(*), COALESCE(array_agg(id), '{}'::uuid[]) AS ids FROM results"
 
 // retentionWindow is a job's retention window, keepUntil - startAfter, as a number of seconds.
@@ -682,13 +683,28 @@ func slotNotified(s string, notify bool) (cte, ref string) {
 // the caller wakes this process's workers.
 const settledFreed = "SELECT COUNT(*), COALESCE(array_agg(id), '{}'::uuid[]) AS ids, COALESCE(bool_or(frees), false) AS freed FROM results"
 
+// flowNotified is the "flow_notified" CTE of CompleteJobs: one pg_notify with the payload
+// schema.FlowNotifyPrefix followed by queue $1 when a completed row ("results", with its
+// "blocking" column) is a flow parent, so the flow resolver of every listening instance passes it
+// on at once. It is sent whatever the queue's notify setting, because it is meant for the
+// resolvers, not the queue's workers. abay addition: pg-boss leaves a completed parent to the
+// resolver's next interval.
+func flowNotified(s string) string {
+	return `,
+    flow_notified AS (
+      SELECT pg_notify(` + schema.NotifyChannelSQL(s) + `, '` + schema.FlowNotifyPrefix + `' || $1::text)
+      FROM results WHERE blocking LIMIT 1
+    )`
+}
+
 // CompleteJobs completes jobs: active ones, or with includeQueued created, retry and active ones,
 // which also clears blocked and pending_dependencies (a flow child completed by hand). $1 is the
 // queue name, $2 the ids (uuid[]), $3 the output as JSON text or NULL, and with fenced $4 the
-// attempt pairs. It returns "count", "ids" and "freed", true when a completed job had a group or a
-// policy in slotPolicies. With notify, such a job also sends one NOTIFY (slotNotified). Dependents
-// are released by the background flow resolver, not here, so completion does not scale with
-// partition count.
+// attempt pairs. It returns "count", "ids", "freed", true when a completed job had a group or a
+// policy in slotPolicies, and "blocking", true when a completed job is a flow parent. With notify,
+// a freeing job also sends one NOTIFY (slotNotified). A completed flow parent always sends one
+// NOTIFY for the flow resolvers (flowNotified). Dependents are released by the flow resolver, not
+// here, so completion does not scale with partition count.
 func CompleteJobs(s, table string, includeQueued, fenced, notify bool) string {
 	blocked, pending, state := "blocked", "pending_dependencies", "state = '"+StateActive+"'"
 	if includeQueued {
@@ -711,9 +727,12 @@ func CompleteJobs(s, table string, includeQueued, fenced, notify bool) string {
         AND id = ANY($2::uuid[])
         AND ` + state + `
         ` + fence + `
-      RETURNING id, ` + freesSlot + ` AS frees
-    )` + notified + `
-    ` + settledFreed + ref + `
+      RETURNING id, ` + freesSlot + ` AS frees, blocking
+    )` + notified + flowNotified(s) + `
+    SELECT COUNT(*), COALESCE(array_agg(id), '{}'::uuid[]) AS ids, COALESCE(bool_or(frees), false) AS freed,
+      COALESCE(bool_or(blocking), false) AS blocking
+    FROM results
+    WHERE (SELECT count(*) FROM flow_notified) >= 0` + strings.Replace(ref, " WHERE ", " AND ", 1) + `
   `
 }
 

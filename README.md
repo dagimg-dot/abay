@@ -17,6 +17,7 @@ abay is pre-release. See [Status](#status).
 - [Scheduling](#scheduling)
 - [Pub/sub](#pubsub)
 - [Updating and upserting jobs](#updating-and-upserting-jobs)
+- [Flows](#flows)
 - [Creating jobs from SQL](#creating-jobs-from-sql)
 - [Delivery guarantees](#delivery-guarantees)
 - [Latency](#latency)
@@ -462,6 +463,33 @@ _, err = abayClient.Update(ctx, "article.publish", nil, abay.UpdateOptions{ID: i
 - **Wake-ups.** An `Upsert` that inserts wakes workers as `Send` does. An edit that leaves a job due now wakes them too, and an edit that defers a job sets their next-due timer (see [Latency](#latency)).
 - **From SQL.** `abay.upsert` does the same from a trigger or any client (see [Creating jobs from SQL](#creating-jobs-from-sql)).
 
+## Flows
+
+`Flow` creates jobs and the dependencies between them in one transaction. A job with parents is created blocked. It runs once every parent has completed.
+
+```go
+ids, err := abayClient.Flow(ctx, []abay.FlowJob{
+	{Key: "extract-a", Queue: "extract", Data: file{Name: "1.csv"}},
+	{Key: "extract-b", Queue: "extract", Data: file{Name: "2.csv"}},
+	{Key: "load", Queue: "load", Data: report{Output: "report.csv"}, DependsOn: []string{"extract-a", "extract-b"}},
+}, abay.FlowOptions{})
+if err != nil {
+	return err
+}
+// ids["load"] is the id of the load job. It waits for both extract jobs.
+```
+
+- **Each job as `Insert` would.** Each job names its own queue, payload and options. `Key` names it within the call; `DependsOn` lists the keys of its parents in the call, in any order. The result maps each key to the job's id.
+- **Parents that already exist.** `DependsOnJobs` names jobs created earlier, by queue and id. Each must exist. One that has completed, and whose completion was passed on, counts as done. pg-boss takes parents from the same call only; this is an abay addition.
+- **Checked before anything is written.** An empty key, a duplicate key, a `DependsOn` key that names no job of the call, a cycle (the error names it), a flow without any dependency, or a parent in `DependsOnJobs` that does not exist: each is `ErrInvalidArgument`. A queue that does not exist is `ErrQueueNotFound`.
+- **All or nothing.** A queue that refuses a job (its policy, a throttle slot, or an existing job with the same `ID`) makes `Flow` create nothing. The error wraps `ErrFlowRefused`. With `FlowOptions.DB` the flow commits with your transaction. It runs in a savepoint, so a refused flow leaves your transaction usable.
+- **Release.** The flow resolver passes a completed parent on to its children. A child whose last parent completed is unblocked. It can run from then on, or at its own start time if that is later. Completing a parent on abay's own pool starts a pass in this process at once. The complete statement also sends a NOTIFY that starts one in every listening client, so a released child usually starts within milliseconds (see [Latency](#latency)). Every `FlowInterval` (5 seconds by default) one instance wins a claim and runs a pass over every queue. That pass is the backstop for a lost notification. When a client's LISTEN connection reconnects, the client runs a pass over every queue, for the notifications it missed. `ResolveFlow` runs a pass now.
+- **Parents that do not complete.** A parent that fails for good, is cancelled or is deleted never releases its children, as in pg-boss. They stay blocked until you cancel, delete or complete them (`CompleteOptions.IncludeQueued`). A parent that is retried, resumed or redriven from a dead letter queue releases them once it completes.
+- **Blocked jobs.** No fetch or worker takes a blocked job. `Update` and `Upsert` can edit it; it stays blocked. Its retention deadline is set when it is created and does not move at release. A child still blocked at that deadline is deleted by the supervisor, as any queued job would be.
+- **Reading the graph.** `GetDependencies` lists a job's parents and `GetDependents` its children, in queue and id order, paged with `Limit` and `After`. The supervisor removes the rows of deleted jobs.
+- **Several instances.** Resolver passes are safe on several instances at once: each locks the parents it passes on and skips those another pass holds. Turn the resolver off on some instances with `ResolveFlows: abay.Ptr(false)`.
+- **No SQL function.** Flows are created from Go only. `abay.send` and the other functions create single jobs.
+
 ## Creating jobs from SQL
 
 Every abay schema has functions that create jobs with the same statements `Send`, `Insert`, `Publish` and `Upsert` run. A trigger, a `pg_cron` entry, `psql`, or a service in another language can use them to enqueue in its own transaction. Use them rather than inserting into the job table: they copy the queue's policy onto the job, inherit the queue's settings, compute throttle slots, skip a job a policy refuses instead of failing the transaction, and send NOTIFY on a notify queue.
@@ -601,6 +629,7 @@ Polling is what correctness depends on: an idle worker fetches every `WorkOption
 | Fail, `Retry`, `Resume` | On abay's own pool: `Fail`, `FailByID`, a worker's fail or the supervisor's expiry sweep failed jobs of the queue (the workers of the queue and of its dead letter queue wake), or `Retry` or `Resume` made jobs runnable again. From any process, or your transaction at commit: the same statements send a NOTIFY for a queue with `Notify` set that now holds a job due at once, a retry without delay or a dead letter copy. |
 | `Update`, `Upsert` | An `Upsert` inserted a job, or an `Update` or `Upsert` edited a job, that is due now. On abay's own pool the queue's workers wake, and an edit that defers a job sets their next-due timer. From any process, or your transaction at commit: the statement sends a NOTIFY for a queue with `Notify` set. |
 | `Redrive` | `Redrive` moved jobs back to their queues. On abay's own pool the workers of each of those queues wake. From any process, or your transaction at commit: the statement sends a NOTIFY for each of those queues with `Notify` set. |
+| Flow release | A flow resolver pass in this process unblocked children. The workers of their queues wake, or set their next-due timer for a child deferred past its release. The pass's statement also sends a NOTIFY for each queue with `Notify` set that got a child due now, whichever process ran it. The pass itself starts when a parent completes (see [Flows](#flows)). `Flow` wakes workers for the jobs it creates unblocked as `Insert` does. |
 | A slot freed | A job that held a slot another job waits for was completed, cancelled, deleted, failed or expired: a job of a [group](#group-concurrency), or one of a `PolicySingleton`, `PolicyStately` or `PolicyKeyStrictFIFO` queue (a failed `PolicyKeyStrictFIFO` job still holds its key). On abay's own pool the queue's workers wake. From any process, or your transaction at commit: the statement sends a NOTIFY for a queue with `Notify` set. With `LocalGroupConcurrency`, a handler that returns also wakes the other workers of its `Work` call. |
 
 Measured by this project's tests on one development machine against a local database, with the notify polling interval at 30 seconds so that polling did not help. These are observations, not guarantees:
@@ -618,6 +647,7 @@ Measured by this project's tests on one development machine against a local data
 | A job `Publish` sent to two subscribed queues, one with its own table | 4 to 29 ms after the call for each queue, in the same process or by NOTIFY from another client |
 | A job `Upsert` inserted, or a deferred job an `Update` or `Upsert` made due now, on the shared table or a queue's own table | 2 to 21 ms after the call, in the same process or by NOTIFY from another client |
 | A job `Upsert` inserted with a 1 second delay, or an `Update` deferred to 1 second from now | picked up 1.00 to 1.02 s after the call |
+| A flow child, once its last parent is completed, with the resolver's interval at 5 seconds | 1 to 14 ms after the complete, in the same process or through a resolver in another client. A chain of five steps over two queues ran in 28 to 78 ms. With the hints off, the interval pass released it 5.0 s after the complete |
 | A new 250 ms interval schedule, stored on the lease holder, by another client, or in a transaction | first job 10 to 185 ms after `ScheduleEvery` returned or the transaction committed (at the schedule's next grid instant), with the default 30 second claim interval |
 
 A retry with a delay sends no NOTIFY, because nothing can run yet: a worker woken by the fail in the same process reads the next due time and sets its timer, and other processes' workers find it at their next poll or through their own next-due timer. A dead letter queue named only on the job (`SendOptions.DeadLetter`), and not read back with the job, is not woken in the same process; its NOTIFY (with `Notify` set) or its next poll covers it.
@@ -661,6 +691,7 @@ Exactly one of `ConnString` and `Pool` must be set. Every other field is optiona
 | `AllowSchemaCaseVariant` | `bool` | false | Installs even when a schema whose name differs only by case already holds abay. Otherwise `Start` fails with `ErrSchemaCaseVariant`. |
 | `Supervise` | `*bool` | true | Runs the supervisor (expiry, heartbeat failure, retention) in this process. |
 | `Schedule` | `*bool` | true | Runs the scheduler (cron and interval schedules) in this process. |
+| `ResolveFlows` | `*bool` | true | Runs the flow resolver in this process: its interval pass, and a pass at once when a parent completes. `ResolveFlow` works either way. |
 | `SuperviseInterval` | `time.Duration` | 60s | How often the supervisor runs a pass. 1s to 24h. |
 | `MonitorInterval` | `time.Duration` | 60s | How often each queue is checked for expired and heartbeat-lost jobs. 1s to 24h. |
 | `MaintenanceInterval` | `time.Duration` | 24h | How often each queue's retention is enforced. 1s to 24h. |
@@ -668,6 +699,7 @@ Exactly one of `ConnString` and `Pool` must be set. Every other field is optiona
 | `QueueCacheInterval` | `time.Duration` | 60s | How often the in-memory queue cache is reloaded. 1s to 24h. |
 | `CronMonitorInterval` | `time.Duration` | 30s | How often each instance tries the scheduler's claim, and how long a won claim lasts. Whole seconds, 1s to 45s. |
 | `ClockMonitorInterval` | `time.Duration` | 10m | How often the scheduler compares this machine's clock with the database's. 1s to 10m. |
+| `FlowInterval` | `time.Duration` | 5s | How often each instance tries the flow resolver's claim. The winner runs a pass over every queue. 1s to 24h. |
 | `StartAttempts` | `int` | 1 | How many times `Start` tries before returning the last error, waiting 1s, doubling to at most 30s, between attempts. |
 | `ListenNotify` | `*bool` | true | Keeps a dedicated LISTEN connection so a NOTIFY on a queue with `Notify` wakes this process's workers. |
 | `StopTimeout` | `time.Duration` | 30s | How long `Stop` lets running handlers finish before failing their jobs. 1s to 24h. |
@@ -689,6 +721,7 @@ Errors returned by abay wrap these sentinels. Test them with `errors.Is`.
 | `ErrQueueInUse` | `DeleteQueue` refused a queue that another queue or job names as its dead letter queue. Change or delete those first. |
 | `ErrQueueBusy` | `DeleteQueue` could not lock a partitioned queue's table within about three seconds. The queue is left in place; try again. |
 | `ErrNotSettled` | A fenced `Complete`, `Fail`, `Cancel`, `Touch` or `DeleteJob` settled fewer jobs than given: they expired or were claimed again. The result lists the jobs settled; `errors.As` with `*abay.NotSettledError` gives the missing ids. Roll back your transaction if it depends on them. |
+| `ErrFlowRefused` | A queue refused a job of a `Flow` (its policy, a throttle slot or an existing id), so `Flow` created nothing. Change the jobs, or wait for the job holding the slot. |
 | `ErrNotSupported` | The feature is not implemented, such as an RRULE schedule. |
 | `ErrLeaseLost` | Cause of a `Leader` function's context when this instance lost the lease. Stop the current run. |
 | `ErrHandlersRunning` | `Stop` cancelled handlers that had not returned `StopHandlerWait` later. Their jobs were failed and everything else was stopped; `errors.As` with `*abay.HandlersRunningError` gives the count and the queues. Make the handlers return when their context is done. |
@@ -731,10 +764,11 @@ What abay has that differs:
 - Queue policies (`short`, `singleton`, `stately`, `exclusive`, `key_strict_fifo`) and dead letter queues, with no paid tier. River keeps its dead letter queue, strict per-key ordering (sequences) and durable periodic jobs in River Pro.
 - SQL functions (`abay.send`, `abay.send_batch`, `abay.publish`, `abay.upsert`) that create jobs correctly from triggers, `pg_cron` or any language.
 - `Publish` sends to every subscribed queue in one statement, so the jobs commit together.
+- `Flow` creates jobs that wait for each other, across queues and on existing jobs, and releases a child within milliseconds of its last parent's completion.
 - Schedules stored in the database, including interval schedules down to 100 ms, and `Leader` for in-process loops on one instance.
 - Wake-ups on local sends, NOTIFY and the next due time, so most jobs do not wait for a polling interval.
 
-What abay lacks: a web UI, workflows (flows), RRULE schedules, queue statistics, any production track record, and more than one maintainer.
+What abay lacks: a web UI, RRULE schedules, queue statistics, any production track record, and more than one maintainer.
 
 Other free options with features River keeps in Pro include [Workhorse](https://github.com/stablemates/workhorse) (Apache-2.0, PostgreSQL, workers in several languages, young), [DBOS Transact](https://github.com/dbos-inc/dbos-transact-golang) (MIT, durable workflows and queues on your PostgreSQL) and, if you already run Redis, [asynq](https://github.com/hibiken/asynq) (which cannot enqueue in a transaction with your SQL data).
 

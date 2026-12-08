@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/dagimg-dot/abay/internal/resolver"
 	"github.com/dagimg-dot/abay/internal/schema"
 	"github.com/dagimg-dot/abay/internal/supervisor"
 	"github.com/dagimg-dot/abay/internal/timekeeper"
@@ -58,6 +59,13 @@ type Config struct {
 	// Instances coordinate through a claim in the database, so each occurrence is sent once.
 	Schedule *bool
 
+	// ResolveFlows runs the flow resolver in this process: the pass that releases the children of a
+	// flow (see Client.Flow) once their parents have completed. Default true. Instances coordinate
+	// through a claim in the database, and a pass is safe on several instances at once. When false,
+	// this process runs no interval pass and does not react to completed parents; Client.ResolveFlow
+	// still works. pg-boss runs its resolver when supervise is set; abay gives it its own switch.
+	ResolveFlows *bool
+
 	// SuperviseInterval is how often the supervisor runs a pass. Default 60s; 1s to 24h.
 	SuperviseInterval time.Duration
 
@@ -88,6 +96,12 @@ type Config struct {
 	// ClockMonitorInterval is how often the scheduler measures clock skew against the database.
 	// Default 10m; 1s to 10m. A skew of a minute or more emits a WarningClockSkew warning.
 	ClockMonitorInterval time.Duration
+
+	// FlowInterval is how often each instance tries the flow resolver's claim. The instance that
+	// wins runs a pass over every queue for the deployment. Default 5s; 1s to 24h. pg-boss calls it
+	// flowIntervalSeconds. A completed parent is normally passed on at once, through a hint in this
+	// process and a NOTIFY to the others, so this pass is the backstop for a lost notification.
+	FlowInterval time.Duration
 
 	// StartAttempts is how many times Start tries before it returns the last error. Default 1.
 	// Between attempts it waits 1s, doubling to at most 30s. Configuration errors are never
@@ -121,6 +135,7 @@ const (
 	DefaultCronMonitorInterval  = timekeeper.DefaultCronInterval
 	DefaultClockMonitorInterval = timekeeper.DefaultClockMonitorInterval
 	DefaultSlowQueryWarning     = supervisor.DefaultSlowQuery
+	DefaultFlowInterval         = resolver.DefaultInterval
 
 	minSlowQueryWarning = supervisor.MinInterval
 
@@ -130,6 +145,8 @@ const (
 	minClockMonitorInterval = timekeeper.MinClockMonitorInterval
 	maxClockMonitorInterval = timekeeper.MaxClockMonitorInterval
 	maxStartRetryDelay      = 30 * time.Second
+	minFlowInterval         = resolver.MinInterval
+	maxFlowInterval         = resolver.MaxInterval
 )
 
 // settings is a Config with its defaults applied.
@@ -143,6 +160,7 @@ type settings struct {
 	allowSchemaCaseVariant bool
 	supervise              bool
 	schedule               bool
+	resolveFlows           bool
 	superviseInterval      time.Duration
 	monitorInterval        time.Duration
 	maintenanceInterval    time.Duration
@@ -150,6 +168,7 @@ type settings struct {
 	queueCacheInterval     time.Duration
 	cronMonitorInterval    time.Duration
 	clockMonitorInterval   time.Duration
+	flowInterval           time.Duration
 	startAttempts          int
 	listenNotify           bool
 	stopTimeout            time.Duration
@@ -186,6 +205,7 @@ func (cfg Config) resolve() (settings, error) {
 		allowSchemaCaseVariant: cfg.AllowSchemaCaseVariant,
 		supervise:              boolOr(cfg.Supervise, true),
 		schedule:               boolOr(cfg.Schedule, true),
+		resolveFlows:           boolOr(cfg.ResolveFlows, true),
 		startAttempts:          cfg.StartAttempts,
 		listenNotify:           boolOr(cfg.ListenNotify, true),
 		onError:                cfg.OnError,
@@ -241,6 +261,9 @@ func (cfg Config) resolve() (settings, error) {
 		errs = append(errs, fmt.Errorf("%w: CronMonitorInterval must be a whole number of seconds, got %s", ErrInvalidConfig, s.cronMonitorInterval))
 	}
 	if s.clockMonitorInterval, err = interval("ClockMonitorInterval", cfg.ClockMonitorInterval, DefaultClockMonitorInterval, minClockMonitorInterval, maxClockMonitorInterval); err != nil {
+		errs = append(errs, err)
+	}
+	if s.flowInterval, err = interval("FlowInterval", cfg.FlowInterval, DefaultFlowInterval, minFlowInterval, maxFlowInterval); err != nil {
 		errs = append(errs, err)
 	}
 	if s.stopTimeout, err = interval("StopTimeout", cfg.StopTimeout, DefaultStopTimeout, MinStopTimeout, maxInterval); err != nil {

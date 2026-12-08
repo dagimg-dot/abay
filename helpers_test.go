@@ -51,15 +51,16 @@ func smallPoolURL() string {
 	return u + "?pool_max_conns=4"
 }
 
-// testConfig returns a Config on a fresh throwaway schema with the background supervisor and
-// scheduler off.
+// testConfig returns a Config on a fresh throwaway schema with the background supervisor,
+// scheduler and flow resolver off.
 func testConfig(t *testing.T) Config {
 	t.Helper()
 	return Config{
-		ConnString: smallPoolURL(),
-		Schema:     testdb.Schema(t),
-		Supervise:  Ptr(false),
-		Schedule:   Ptr(false),
+		ConnString:   smallPoolURL(),
+		Schema:       testdb.Schema(t),
+		Supervise:    Ptr(false),
+		Schedule:     Ptr(false),
+		ResolveFlows: Ptr(false),
 	}
 }
 
