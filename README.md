@@ -980,6 +980,15 @@ docker rm -f abay_pgbouncer
 
 Host networking needs Linux. Outside session mode, skip `TestReindexNonOwnerReports`: its `SET ROLE` would stay on PgBouncer's server connections and reach other tests. A few tests fail behind PgBouncer because they assume a direct connection; [`docs/DESIGN.md`](docs/DESIGN.md) lists them under "PgBouncer".
 
+The side-by-side tests in `compat/` run random sequences of operations on abay and on pg-boss 12.41.0 against the test database and compare every result and the job and queue tables after every step. They need Node.js and are skipped unless `ABAY_PGBOSS_DIR` names a directory with pg-boss in `node_modules`. `compat/package-lock.json` pins it:
+
+```sh
+(cd compat && npm ci --ignore-scripts)
+ABAY_PGBOSS_DIR=$PWD/compat go test -count=1 ./compat
+```
+
+By default the test runs 200 sequences of 60 steps, four at a time, in about a minute. `ABAY_COMPAT_RUNS`, `ABAY_COMPAT_STEPS` and `ABAY_COMPAT_PARALLEL` change that. A divergence is reported with its seed, shrunk to a short list of operations, with the first field that differs; `ABAY_COMPAT_SEED` replays one sequence. [`docs/DESIGN.md`](docs/DESIGN.md) lists what is compared and what is left out under "Side-by-side tests against pg-boss".
+
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `go test -race ./...` against PostgreSQL 13, 14, 15, 16, 17 and 18, one job per version. It also checks `gofmt`, `go vet` and `go mod tidy`. On macOS and Windows, where GitHub runs no database, it builds, vets and runs the tests that need none. The database tests skip there, and the root package runs only its `Test` functions, since its examples need a database.
 
 The public package is in the repository root with its tests beside it, and everything else is under `internal/` (SQL builders, schema install, supervisor, scheduler, leader, listener). Design decisions are in [`docs/DESIGN.md`](docs/DESIGN.md).
