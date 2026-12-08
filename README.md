@@ -989,6 +989,12 @@ ABAY_PGBOSS_DIR=$PWD/compat go test -count=1 ./compat
 
 By default the test runs 200 sequences of 60 steps, four at a time, in about a minute. `ABAY_COMPAT_RUNS`, `ABAY_COMPAT_STEPS` and `ABAY_COMPAT_PARALLEL` change that. A divergence is reported with its seed, shrunk to a short list of operations, with the first field that differs; `ABAY_COMPAT_SEED` replays one sequence. [`docs/DESIGN.md`](docs/DESIGN.md) lists what is compared and what is left out under "Side-by-side tests against pg-boss".
 
+`TestStress` runs several clients on one schema under random load and checks every handler run and every row change afterwards. By default it runs one round of about two seconds of load as part of the suite. `ABAY_STRESS_DURATION` (such as `20m`) runs rounds back to back for that long, each with `ABAY_STRESS_ROUND` of load (default 30s). `ABAY_STRESS_SEED` sets the first round's seed, `ABAY_STRESS_CLIENTS` the number of clients (up to 8) and `ABAY_STRESS_AUDIT=off` leaves out the audit trigger that most checks read. A failed round prints its seed and configuration. The seed fixes the queues and option mixes, not the interleaving, so a rerun may need a few rounds. [`docs/DESIGN.md`](docs/DESIGN.md) lists what it checks under "Concurrency tests".
+
+```sh
+ABAY_STRESS_DURATION=20m go test -race -count=1 -timeout 30m -run '^TestStress$' -v .
+```
+
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `go test -race ./...` against PostgreSQL 13, 14, 15, 16, 17 and 18, one job per version. It also checks `gofmt`, `go vet` and `go mod tidy`. On macOS and Windows, where GitHub runs no database, it builds, vets and runs the tests that need none. The database tests skip there, and the root package runs only its `Test` functions, since its examples need a database.
 
 The public package is in the repository root with its tests beside it, and everything else is under `internal/` (SQL builders, schema install, supervisor, scheduler, leader, listener). Design decisions are in [`docs/DESIGN.md`](docs/DESIGN.md).
