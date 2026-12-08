@@ -14,6 +14,13 @@ import (
 // place because its destination queue refused the re-created job.
 const RedriveConflictReason = plans.RedriveConflictReason
 
+// RedriveKeyRequiredReason is the "reason" in the Output of a dead letter job that Redrive failed in
+// place because it has no singleton key and its destination queue has the PolicyKeyStrictFIFO
+// policy, which requires one. It differs from RedriveConflictReason because the remedy differs: a
+// Retry alone does not help, since the job will never get a key. Retry it and redrive it with a
+// Destination of another policy. abay addition: pg-boss 12.41.0 aborts the whole redrive instead.
+const RedriveKeyRequiredReason = plans.RedriveKeyRequiredReason
+
 // RedriveOptions selects the dead letter jobs Redrive moves and PreviewRedrive reports, and where
 // they go. Redrive and PreviewRedrive given the same options match the same jobs (pg-boss
 // RedriveFilter). Every filter that is set must match. The zero value matches every job still
@@ -26,7 +33,8 @@ type RedriveOptions struct {
 	// Destination is the queue every matched job moves into. Default each job's source queue
 	// (Job.SourceName). A job with no source queue moves only when Destination is set. A
 	// Destination that does not exist leaves every job in place, and PreviewRedrive counts them as
-	// unroutable.
+	// unroutable. A PolicyKeyStrictFIFO destination takes only jobs with a singleton key; see
+	// RedriveKeyRequiredReason.
 	Destination string
 
 	// SourceName matches only jobs that came from this queue, for a dead letter queue that collects
@@ -70,7 +78,9 @@ type RedriveResult struct {
 	// name). Their counts add up to Moved. abay addition: pg-boss reports only the total.
 	Destinations []RedriveDestination
 	// Conflicted is how many jobs the destination's policy refused. Each stays in the dead letter
-	// queue, failed, with an Output whose "reason" is RedriveConflictReason. abay addition.
+	// queue, failed, with an Output whose "reason" is RedriveConflictReason, or
+	// RedriveKeyRequiredReason for a job with no singleton key bound for a PolicyKeyStrictFIFO
+	// queue. abay addition.
 	Conflicted int
 }
 
@@ -82,8 +92,9 @@ type RedrivePreview struct {
 	// Destinations lists the queues the routable jobs read would land in, with how many each, most
 	// first (then by name).
 	Destinations []RedriveDestination
-	// Unroutable is how many matching jobs read a redrive would leave in place: no source queue and
-	// no Destination, or a destination queue that does not exist.
+	// Unroutable is how many matching jobs read a redrive would not move: no source queue and no
+	// Destination, or a destination queue that does not exist, which it leaves in place; or no
+	// singleton key and a PolicyKeyStrictFIFO destination, which it fails in place (abay addition).
 	Unroutable int
 }
 
@@ -104,6 +115,11 @@ type RedrivePreview struct {
 // RedriveConflictReason; Retry it once the job it collided with has finished and it becomes a
 // candidate again. In a key_strict_fifo dead letter queue only the oldest refused job per key is
 // failed, and jobs whose key is held by an active, retrying or failed job are not candidates.
+//
+// A PolicyKeyStrictFIFO destination requires a singleton key. A job without one stays in the dead
+// letter queue as failed, with an Output whose "reason" is RedriveKeyRequiredReason, and counts in
+// Conflicted; the other jobs of the batch move. PreviewRedrive reports it as unroutable. abay
+// addition: in pg-boss 12.41.0 the CHECK constraint aborts the whole redrive.
 //
 // Concurrent redrives of one dead letter queue take disjoint jobs (FOR UPDATE SKIP LOCKED). A
 // moved flow parent's dependents follow it to the new job. A destination queue with Notify set
@@ -155,7 +171,8 @@ func (c *Client) Redrive(ctx context.Context, name string, opts RedriveOptions) 
 // name, without moving anything. It uses the same matching, so its counts agree with what a
 // redrive would take at that moment. It reads at most opts.Limit jobs of each kind rather than
 // counting them all. It cannot see policy conflicts ahead of time: a job it counts for a
-// destination may still be refused there. Ported from pg-boss 12.41.0 (manager.ts previewRedrive).
+// destination may still be refused there. It does see a job with no singleton key bound for a
+// PolicyKeyStrictFIFO queue, and counts it as unroutable. Ported from pg-boss 12.41.0 (manager.ts previewRedrive).
 func (c *Client) PreviewRedrive(ctx context.Context, name string, opts RedriveOptions) (RedrivePreview, error) {
 	var res RedrivePreview
 	limit := opts.Limit

@@ -409,6 +409,101 @@ func TestRedriveConflictKeyStrictFIFO(t *testing.T) {
 	}
 }
 
+// A key_strict_fifo destination requires a singleton key. In a mixed batch the keyed jobs move and
+// each job without a key is failed in place with the RedriveKeyRequiredReason output, counted in
+// Conflicted, instead of aborting the batch. PreviewRedrive counts those jobs as unroutable. It
+// holds for a Destination override and for a source queue recreated as key_strict_fifo, on the
+// shared table and on a partition of its own. A Retry and a redrive to a queue without the policy
+// moves them.
+func TestRedriveKeyStrictFIFODestinationNeedsKey(t *testing.T) {
+	t.Parallel()
+	for _, partition := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partition=%v", partition), func(t *testing.T) {
+			t.Parallel()
+			c, _ := startNew(t)
+			mustCreate(t, c, "dlq", QueueOptions{})
+			mustCreate(t, c, "fifo", QueueOptions{Policy: PolicyKeyStrictFIFO, Partition: partition})
+			var keyed, unkeyed []string
+			for i := range 6 {
+				if i%2 == 0 {
+					keyed = append(keyed, mustSend(t, c, "dlq", map[string]int{"n": i}, SendOptions{SingletonKey: fmt.Sprint("k", i)}))
+				} else {
+					unkeyed = append(unkeyed, mustSend(t, c, "dlq", map[string]int{"n": i}, SendOptions{}))
+				}
+			}
+			opts := RedriveOptions{Destination: "fifo"}
+
+			p := mustPreview(t, c, "dlq", opts)
+			want := []RedriveDestination{{Name: "fifo", Count: 3}}
+			if p.Total != 6 || p.Unroutable != 3 || !slices.Equal(p.Destinations, want) {
+				t.Fatalf("preview: %+v", p)
+			}
+			res := mustRedrive(t, c, "dlq", opts)
+			if res.Moved != 3 || res.Conflicted != 3 || !slices.Equal(res.Destinations, want) {
+				t.Fatalf("Redrive: %+v", res)
+			}
+			for _, id := range keyed {
+				if n := queryInt(t, c, `SELECT count(*) FROM `+c.Schema()+`.job WHERE name = 'dlq' AND id = $1::uuid`, id); n != 0 {
+					t.Fatalf("keyed job %s is still in the dead letter queue", id)
+				}
+			}
+			if n := queryInt(t, c, `SELECT count(*) FROM `+c.Schema()+`.job WHERE name = 'fifo' AND state = 'created' AND singleton_key IN ('k0', 'k2', 'k4')`); n != 3 {
+				t.Fatalf("%d keyed jobs in the destination, want 3", n)
+			}
+			for _, id := range unkeyed {
+				j := wantState(t, c, "dlq", id, JobFailed)
+				out := outputMap(t, j)
+				if out["reason"] != RedriveKeyRequiredReason || out["destination"] != "fifo" || out["policy"] != "key_strict_fifo" ||
+					out["singletonKey"] != nil || out["message"] != "Not redriven: queue fifo requires a singletonKey under its key_strict_fifo policy" {
+					t.Fatalf("job %s output %v", id, out)
+				}
+				if j.CompletedOn == nil {
+					t.Fatalf("job %s has no completed time", id)
+				}
+			}
+
+			// Failed jobs are not candidates, so the drain ends.
+			if p := mustPreview(t, c, "dlq", opts); p.Total != 0 {
+				t.Fatalf("preview after the redrive: %+v", p)
+			}
+			if res := mustRedrive(t, c, "dlq", opts); res.Moved != 0 || res.Conflicted != 0 {
+				t.Fatalf("second Redrive: %+v", res)
+			}
+
+			// Retried, they move to a queue without the policy.
+			mustCreate(t, c, "plain", QueueOptions{})
+			if res, err := c.Retry(bg, "dlq", unkeyed, SettleOptions{}); err != nil || res.Affected != 3 {
+				t.Fatalf("Retry: %+v, %v", res, err)
+			}
+			if _, res := previewThenRedrive(t, c, "dlq", RedriveOptions{Destination: "plain"}); res.Moved != 3 {
+				t.Fatalf("redrive to plain: %+v", res)
+			}
+
+			// Routed by source: the source queue was recreated as key_strict_fifo after its jobs
+			// were dead-lettered.
+			mustCreate(t, c, "src", QueueOptions{RetryLimit: Ptr(0), DeadLetter: "dlq"})
+			_, withKey := deadLettered(t, c, "src", nil, SendOptions{SingletonKey: "s"})
+			_, noKey := deadLettered(t, c, "src", nil, SendOptions{})
+			if err := c.DeleteQueue(bg, "src"); err != nil {
+				t.Fatal(err)
+			}
+			mustCreate(t, c, "src", QueueOptions{Policy: PolicyKeyStrictFIFO, Partition: partition})
+			if p := mustPreview(t, c, "dlq", RedriveOptions{}); p.Total != 2 || p.Unroutable != 1 {
+				t.Fatalf("preview by source: %+v", p)
+			}
+			if res := mustRedrive(t, c, "dlq", RedriveOptions{}); res.Moved != 1 || res.Conflicted != 1 {
+				t.Fatalf("Redrive by source: %+v", res)
+			}
+			if n := queryInt(t, c, `SELECT count(*) FROM `+c.Schema()+`.job WHERE name = 'dlq' AND id = $1::uuid`, withKey); n != 0 {
+				t.Fatal("the keyed job did not move back to its source")
+			}
+			if out := outputMap(t, wantState(t, c, "dlq", noKey, JobFailed)); out["reason"] != RedriveKeyRequiredReason || out["destination"] != "src" {
+				t.Fatalf("job without a key routed by source: %v", out)
+			}
+		})
+	}
+}
+
 // A moved flow parent takes its dependency rows along: the redriven job is blocking and its
 // dependents now wait for it. A job without dependents is not blocking.
 func TestRedriveRepointsDependencies(t *testing.T) {

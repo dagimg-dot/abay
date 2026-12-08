@@ -354,6 +354,7 @@ Ported from pg-boss 12.41.0:
 
 abay additions:
 - `Redrive` returns the jobs created per destination queue and the number failed in place, not only the count moved. The statement reports them from `ins` and `conflicted`.
+- A job with no singleton key bound for a `key_strict_fifo` queue. That queue's CHECK constraint (`job_key_strict_fifo_singleton_key_check`) refuses it, and `ON CONFLICT DO NOTHING` skips only unique violations, so in pg-boss 12.41.0 one such job aborts the whole redrive. abay's insert leaves it out (`redriveKeyAllowed`), and `conflicted` fails it in place with the reason `redrive_key_required` (`RedriveKeyRequiredReason`) and the message "requires a singletonKey". It counts in `Conflicted`. A separate reason, because a Retry alone never resolves it. The preview counts it as unroutable (`redriveKeyRequired`), so it agrees with the redrive.
 - The redrive statement sends one NOTIFY per destination queue that has `notify` set and received a job due now, joined to the live `queue.notify`, in the same statement. On the client's own pool `Redrive` also wakes this process's workers of every destination queue.
 - One `RedriveOptions` type serves both calls. The same value gives the same match. Its `Limit` has each call's bounds.
 - `ids` must be uuids, checked in Go. A malformed one is `ErrInvalidArgument`, not a database error.

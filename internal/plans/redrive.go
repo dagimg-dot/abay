@@ -76,9 +76,27 @@ func redriveConflictFailable(s, table, conflicts string) string {
       ))`
 }
 
+// redriveKeyAllowed is true when the destination queue q can take dead letter row job as far as a
+// singleton key goes: a key_strict_fifo queue requires one (job_key_strict_fifo_singleton_key_check).
+// redriveKeyRequired is its negation for a destination that exists. A CHECK violation is not a
+// conflict ON CONFLICT DO NOTHING skips, so without this test one job with no key aborts the whole
+// batch, as it does in pg-boss 12.41.0. abay addition.
+func redriveKeyAllowed(job string) string {
+	return `(q.policy IS DISTINCT FROM '` + PolicyKeyStrictFIFO + `' OR ` + job + `.singleton_key IS NOT NULL)`
+}
+
+func redriveKeyRequired(job string) string {
+	return `(q.policy = '` + PolicyKeyStrictFIFO + `' AND ` + job + `.singleton_key IS NULL)`
+}
+
 // RedriveConflictReason is the "reason" in the output of a dead letter job that a redrive failed in
 // place because its destination refused it.
 const RedriveConflictReason = "redrive_conflict"
+
+// RedriveKeyRequiredReason is the "reason" in the output of a dead letter job that a redrive
+// failed in place because it has no singleton key and its destination's key_strict_fifo policy
+// requires one. abay addition.
+const RedriveKeyRequiredReason = "redrive_key_required"
 
 // redriveConflictSet is what a job that could not be re-created becomes (pg-boss
 // redriveConflictSet): failed, in place, in the dead letter queue, with the reason as its output.
@@ -89,16 +107,21 @@ const RedriveConflictReason = "redrive_conflict"
 // Retrying it makes it a candidate again once whatever it collided with has finished. The output
 // it had is kept as source_output when that is empty. j is the dead letter row and q the
 // destination queue.
+//
+// abay addition: a job with no singleton key that a key_strict_fifo destination refuses gets the
+// message "requires a singletonKey" and the reason RedriveKeyRequiredReason, so a caller can tell
+// it from a collision that a Retry would resolve.
 func redriveConflictSet(s string) string {
 	return `state = '` + StateFailed + `',
       completed_on = ` + q(s, "job_now()") + `,
       source_output = COALESCE(j.source_output, j.output),
       output = jsonb_build_object(
         'message', 'Not redriven: queue ' || q.name || CASE
+          WHEN ` + redriveKeyRequired("j") + ` THEN ' requires a singletonKey'
           WHEN j.singleton_key IS NULL THEN ' already has a job this one conflicts with'
           ELSE ' already has a job with singletonKey ' || j.singleton_key
         END || ' under its ' || COALESCE(q.policy, '` + PolicyStandard + `') || ' policy',
-        'reason', '` + RedriveConflictReason + `',
+        'reason', CASE WHEN ` + redriveKeyRequired("j") + ` THEN '` + RedriveKeyRequiredReason + `' ELSE '` + RedriveConflictReason + `' END,
         'destination', q.name,
         'policy', q.policy,
         'singletonKey', j.singleton_key
@@ -114,7 +137,9 @@ func redriveConflictSet(s string) string {
 // The insert's ON CONFLICT DO NOTHING is load-bearing: a destination's short, stately or exclusive
 // policy can refuse a job, because of a job already there or one earlier in the same batch, and
 // skipping that row is better than aborting the batch. The dead letter row of a job that was not
-// re-created is failed in place (redriveConflictSet).
+// re-created is failed in place (redriveConflictSet). abay addition: the insert also leaves out a
+// job with no singleton key bound for a key_strict_fifo queue (redriveKeyAllowed), whose CHECK
+// constraint would otherwise abort the statement, so that job is failed in place too.
 //
 // Every candidate gets its new id up front, so ins RETURNING says which ones were re-created: a
 // data-modifying CTE cannot see the others' writes, so there is no other way to tell within one
@@ -127,10 +152,10 @@ func redriveConflictSet(s string) string {
 // They move only while the failed job's dependents still point at it.
 //
 // It returns one row: "destinations" (text[]) and "counts" (int[]), the jobs created in each
-// queue, most first, and "conflicted", how many dead letter rows were failed in place. abay
-// addition: pg-boss returns only the count moved. The "notified" CTE sends one NOTIFY per
-// destination queue that has notify set and received a job due now, committed with the redrive
-// (abay addition, as failNotified).
+// queue, most first, and "conflicted", how many dead letter rows were failed in place, for a
+// conflict or a missing key. abay addition: pg-boss returns only the count moved. The "notified"
+// CTE sends one NOTIFY per destination queue that has notify set and received a job due now,
+// committed with the redrive (abay addition, as failNotified).
 func RedriveJobs(s, table string) string {
 	jobs := q(s, table)
 	queue := q(s, "queue")
@@ -150,6 +175,7 @@ func RedriveJobs(s, table string) string {
       FROM candidates c
         JOIN ` + jobs + ` m ON m.name = $1 AND m.id = c.id
         JOIN ` + queue + ` q ON q.name = COALESCE($2::text, m.source_name)
+      WHERE ` + redriveKeyAllowed("m") + `
       ORDER BY m.created_on
       ON CONFLICT DO NOTHING
       RETURNING id, name, start_after
@@ -204,9 +230,9 @@ func RedriveJobs(s, table string) string {
 
 // PreviewRedrive reads what RedriveJobs with the same parameters would do, without doing it: one
 // row per matching job, with "destination" the queue it would land in, or NULL for a job the
-// redrive would leave in place (no source and no override, or a source queue since deleted). It
-// reads at most $7 jobs of each kind, so a preview costs the same however large the dead letter
-// queue has grown. Unordered: any $7 of them say the same thing, and an ORDER BY would sort every
+// redrive would leave in place (no source and no override, or a source queue since deleted) or
+// fail in place for a missing key (redriveKeyRequired, abay addition). It reads at most $7 jobs of
+// each kind, so a preview costs the same however large the dead letter queue has grown. Unordered: any $7 of them say the same thing, and an ORDER BY would sort every
 // candidate to pick them (pg-boss previewRedrive).
 func PreviewRedrive(s, table string) string {
 	from := `
@@ -214,8 +240,8 @@ func PreviewRedrive(s, table string) string {
     LEFT JOIN ` + q(s, "queue") + ` q ON q.name = COALESCE($2::text, j.source_name)
     WHERE ` + redriveWhere(s, table)
 	return `
-    (SELECT q.name AS destination ` + from + ` AND q.name IS NOT NULL LIMIT $7)
+    (SELECT q.name AS destination ` + from + ` AND q.name IS NOT NULL AND ` + redriveKeyAllowed("j") + ` LIMIT $7)
     UNION ALL
-    (SELECT NULL AS destination ` + from + ` AND q.name IS NULL LIMIT $7)
+    (SELECT NULL AS destination ` + from + ` AND (q.name IS NULL OR ` + redriveKeyRequired("j") + `) LIMIT $7)
   `
 }
