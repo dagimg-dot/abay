@@ -849,6 +849,74 @@ func TestFlowReleaseOnReconnect(t *testing.T) {
 	}
 }
 
+// abay addition: a parent completed after the resolving client's listener subscribed, and before
+// its resolver started, is passed on as the resolver starts, not at the next interval pass an hour
+// away. The start is held until the first subscribe's hintAll and the hint of the parent's NOTIFY
+// have both been dropped for want of a resolver, and the claim at Start is refused, so only the
+// pass that start asks for can release the child.
+func TestFlowReleaseAtStart(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t) // producer: resolver off, so its complete releases nothing itself
+	producer := startClient(t, cfg)
+	latencyQueues(t, producer)
+	ids := mustFlow(t, producer, []FlowJob{{Key: "p", Queue: "parent"}, {Key: "c", Queue: "child", DependsOn: []string{"p"}}})
+	fetchOne(t, producer, "parent", ids["p"])
+	// A claim stamped just now, with an interval of an hour: the resolver's attempt at Start is
+	// refused and its next one is an hour away.
+	execSQL(t, producer, `UPDATE `+producer.Schema()+`.version SET flow_on = `+producer.Schema()+`.job_now()`)
+
+	cfgR := cfg
+	cfgR.ResolveFlows = nil
+	cfgR.FlowInterval = time.Hour
+	r := newClient(t, cfgR)
+	dropped := make(chan string, 16)
+	r.flows.onHint = func(queue string, taken bool) {
+		if !taken {
+			select {
+			case dropped <- queue:
+			default:
+			}
+		}
+	}
+	awaitDropped := func(want string) {
+		t.Helper()
+		timeout := time.After(10 * time.Second)
+		for {
+			select {
+			case q := <-dropped:
+				if q == want {
+					return
+				}
+			case <-timeout:
+				t.Fatalf("no dropped hint for %q", want)
+			}
+		}
+	}
+	var began time.Time
+	r.flows.beforeStart = func() {
+		awaitDropped("") // the first subscribe's hintAll
+		began = time.Now()
+		mustComplete(t, producer, "parent", ids["p"])
+		awaitDropped("parent") // its NOTIFY
+	}
+	if err := r.Start(bg); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := began.Add(5 * time.Second)
+	for queryInt(t, producer, `SELECT blocked::int FROM `+producer.Schema()+`.job WHERE name = 'child' AND id = $1`, ids["c"]) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the child was not released when the resolver started")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	d := time.Since(began)
+	t.Logf("release at start: %s after the complete", d)
+	if d > 2*time.Second {
+		t.Fatalf("released %s after the complete", d)
+	}
+}
+
 // Workers along a chain of five steps across two queues, with 30s polling and the 5s interval:
 // each worker's completion hints the resolver, so the chain finishes in well under one interval.
 func TestFlowChainWithWorkers(t *testing.T) {

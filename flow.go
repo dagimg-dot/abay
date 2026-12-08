@@ -582,12 +582,19 @@ type flowComponent struct {
 	r  *resolver.Resolver
 	rt *runtime
 
-	// noHints turns the hints off, so only the interval pass releases children. A test hook, set
-	// before Start.
-	noHints bool
+	// Test hooks, set before Start. noHints turns the hints off, so only the interval pass
+	// releases children. beforeStart runs at the top of start, before the resolver exists.
+	// onHint runs after every hint, with the queue ("" for hintAll) and whether it was handed to
+	// a resolver.
+	noHints     bool
+	beforeStart func()
+	onHint      func(queue string, taken bool)
 }
 
 func (f *flowComponent) start(c *Client, rt *runtime) error {
+	if f.beforeStart != nil {
+		f.beforeStart()
+	}
 	r, err := resolver.New(resolver.Config{
 		Pool:     rt.pool,
 		Schema:   c.cfg.schema,
@@ -612,30 +619,46 @@ func (f *flowComponent) start(c *Client, rt *runtime) error {
 	}
 	f.mu.Lock()
 	f.r, f.rt = r, rt
+	off := f.noHints
 	f.mu.Unlock()
+	// The listener starts first, so its first subscribe's hintAll, and the hint of each flow
+	// NOTIFY it received since, can have come before the resolver above and been dropped. One pass
+	// over every queue, asked for once the resolver takes hints, covers them: a parent whose hint
+	// was dropped completed before this point, and every hint from here on reaches the resolver.
+	// abay addition.
+	if c.cfg.resolveFlows && c.cfg.listenNotify && !off {
+		r.HintAll()
+	}
 	return nil
 }
 
 // hint asks the resolver for a pass over queue now, because a flow parent of it completed. It
-// does nothing while the resolver is not running (abay addition).
+// does nothing while the resolver is not running; start covers a hint dropped before the resolver
+// ran (abay addition).
 func (f *flowComponent) hint(queue string) {
 	f.mu.Lock()
-	r, off := f.r, f.noHints
+	r, off, hook := f.r, f.noHints, f.onHint
 	f.mu.Unlock()
 	if r != nil && !off {
 		r.Hint(queue)
+	}
+	if hook != nil {
+		hook(queue, r != nil && !off)
 	}
 }
 
 // hintAll asks the resolver for a pass over every queue now, because flow notifications may have
 // been missed while the listener was not listening. It does nothing while the resolver is not
-// running (abay addition).
+// running; start covers a call dropped before the resolver ran (abay addition).
 func (f *flowComponent) hintAll() {
 	f.mu.Lock()
-	r, off := f.r, f.noHints
+	r, off, hook := f.r, f.noHints, f.onHint
 	f.mu.Unlock()
 	if r != nil && !off {
 		r.HintAll()
+	}
+	if hook != nil {
+		hook("", r != nil && !off)
 	}
 }
 

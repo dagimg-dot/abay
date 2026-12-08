@@ -31,7 +31,9 @@
 //     after it. A hint never stamps flow_on, so it does not move any instance's interval pass,
 //     which stays the backstop for a lost notification.
 //   - On HintAll, abay addition: the same, over every queue. The root package calls it when its
-//     listener reconnects, since flow notifications sent while it was down are lost.
+//     listener reconnects, since flow notifications sent while it was down are lost, and once
+//     after Start, since its listener starts first and the hints it passed on before then were
+//     dropped.
 //
 // Passes of one Resolver never overlap. A timed attempt that finds a pass running is skipped and
 // re-armed one interval later, as pg-boss's busy flag does (navigator.ts:85). Resolve and hinted
