@@ -2,6 +2,7 @@ package abay
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,15 +28,36 @@ func handledAt(t *testing.T, c *Client, queue string, opts WorkOptions) <-chan t
 	return ch
 }
 
-// countFetchesOn counts the worker fetches of one queue.
+// fetchCounters holds the counters countFetchesOn gave out on one client.
+type fetchCounters struct {
+	mu      sync.Mutex
+	byQueue map[string][]*atomic.Int64
+}
+
+// fetchCountersOf maps each client to its fetchCounters.
+var fetchCountersOf sync.Map
+
+// countFetchesOn counts the worker fetches of one queue. The first call on a client installs its
+// afterFetch hook, so it must come before the client's first worker starts. Later calls only add a
+// counter: rewriting the hook would race with the workers already reading it.
 func countFetchesOn(c *Client, queue string) *atomic.Int64 {
 	n := &atomic.Int64{}
+	v, loaded := fetchCountersOf.LoadOrStore(c, &fetchCounters{byQueue: map[string][]*atomic.Int64{}})
+	fc := v.(*fetchCounters)
+	fc.mu.Lock()
+	fc.byQueue[queue] = append(fc.byQueue[queue], n)
+	fc.mu.Unlock()
+	if loaded {
+		return n
+	}
 	prev := c.workers.hooks.afterFetch
 	c.workers.hooks.afterFetch = func(q string, jobs []*Job) {
 		if prev != nil {
 			prev(q, jobs)
 		}
-		if q == queue {
+		fc.mu.Lock()
+		defer fc.mu.Unlock()
+		for _, n := range fc.byQueue[q] {
 			n.Add(1)
 		}
 	}
