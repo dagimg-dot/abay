@@ -409,10 +409,10 @@ func TestUpdateNotify(t *testing.T) {
 	wait := listenSchema(t, c)
 	for _, q := range []string{"loud", "loud.own", "quiet"} {
 		id := mustSend(t, c, q, nil, SendOptions{StartAfter: time.Hour})
-		listenAll(wait, 200*time.Millisecond)
+		listenAll(wait)
 
 		mustUpdate(t, c, q, nil, UpdateOptions{ID: id, StartAfter: Ptr(2 * time.Hour)})
-		if got := listenAll(wait, 200*time.Millisecond); len(got) != 0 {
+		if got := listenAll(wait); len(got) != 0 {
 			t.Errorf("%s: deferring notified %v", q, got)
 		}
 		mustUpdate(t, c, q, nil, UpdateOptions{ID: id, StartAfter: Ptr(time.Duration(0))})
@@ -420,18 +420,18 @@ func TestUpdateNotify(t *testing.T) {
 		if q == "quiet" {
 			want = nil
 		}
-		if got := listenAll(wait, 300*time.Millisecond); !slices.Equal(got, want) {
+		if got := listenAll(wait); !slices.Equal(got, want) {
 			t.Errorf("%s: pulling forward notified %v, want %v", q, got, want)
 		}
 		mustUpdate(t, c, q, map[string]int{"v": 1}, UpdateOptions{ID: id})
-		if got := listenAll(wait, 300*time.Millisecond); !slices.Equal(got, want) {
+		if got := listenAll(wait); !slices.Equal(got, want) {
 			t.Errorf("%s: editing a due job notified %v, want %v", q, got, want)
 		}
 	}
 
 	// In a caller's transaction the NOTIFY goes out at commit, and never after a rollback.
 	id := mustSend(t, c, "loud", nil, SendOptions{StartAfter: time.Hour})
-	listenAll(wait, 200*time.Millisecond)
+	listenAll(wait)
 	rt, _ := c.runtime()
 	for _, commit := range []bool{false, true} {
 		tx, err := rt.pool.Begin(bg)
@@ -441,7 +441,7 @@ func TestUpdateNotify(t *testing.T) {
 		if res, err := c.Update(bg, "loud", nil, UpdateOptions{DB: tx, ID: id, StartAfter: Ptr(time.Duration(0))}); err != nil || res.Updated != 1 {
 			t.Fatalf("Update in a transaction: %+v %v", res, err)
 		}
-		if got := listenAll(wait, 200*time.Millisecond); len(got) != 0 {
+		if got := listenAll(wait); len(got) != 0 {
 			t.Errorf("an uncommitted update notified %v", got)
 		}
 		end := tx.Rollback
@@ -455,7 +455,7 @@ func TestUpdateNotify(t *testing.T) {
 		if commit {
 			want = []string{"loud"}
 		}
-		if got := listenAll(wait, 300*time.Millisecond); !slices.Equal(got, want) {
+		if got := listenAll(wait); !slices.Equal(got, want) {
 			t.Errorf("commit %v: notified %v, want %v", commit, got, want)
 		}
 	}

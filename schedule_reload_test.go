@@ -207,8 +207,16 @@ func TestScheduleRemoteChangeWithoutListenAtNextClaim(t *testing.T) {
 	t.Logf("first job %s after another client's ScheduleEvery, LISTEN off, 2s claim interval", d)
 }
 
+// sendFence, passed to a listenSchema function, makes it send fencePayload on the channel instead
+// of waiting. PostgreSQL delivers the notifications of different transactions in the order they
+// committed, so once the fence arrives every notification committed before it has too.
+const (
+	sendFence    time.Duration = -1
+	fencePayload               = "test-fence"
+)
+
 // listenSchema LISTENs on c's schema channel on a connection of its own and returns a function that
-// waits up to d for the next notification's payload.
+// waits up to d for the next notification's payload, or sends a fence (sendFence).
 func listenSchema(t *testing.T, c *Client) func(d time.Duration) (string, bool) {
 	t.Helper()
 	conn, err := pgx.Connect(bg, testdb.ListenOrURL())
@@ -224,6 +232,13 @@ func listenSchema(t *testing.T, c *Client) func(d time.Duration) (string, bool) 
 		t.Fatal(err)
 	}
 	return func(d time.Duration) (string, bool) {
+		if d == sendFence {
+			if _, err := conn.Exec(bg, `SELECT pg_notify($1, $2)`, channel, fencePayload); err != nil {
+				t.Errorf("send fence: %v", err)
+				return "", false
+			}
+			return "", true
+		}
 		ctx, cancel := contextWithTimeout(d)
 		defer cancel()
 		n, err := conn.WaitForNotification(ctx)

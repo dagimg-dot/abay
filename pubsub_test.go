@@ -453,12 +453,21 @@ func TestPublishDeadLetterPerQueue(t *testing.T) {
 	}
 }
 
-// listenAll drains every notification that arrives within d of the previous one, sorted.
-func listenAll(wait func(time.Duration) (string, bool), d time.Duration) []string {
+// listenAll returns, sorted, every notification committed before it was called and not yet read.
+// It sends a fence and reads up to it, rather than waiting for a quiet spell that a slow runner can
+// outlast.
+func listenAll(wait func(time.Duration) (string, bool)) []string {
 	var got []string
+	if _, ok := wait(sendFence); !ok {
+		return nil
+	}
 	for {
-		p, ok := wait(d)
+		p, ok := wait(eventually)
 		if !ok {
+			got = append(got, "(no fence within "+eventually.String()+")")
+			break
+		}
+		if p == fencePayload {
 			break
 		}
 		got = append(got, p)
@@ -481,11 +490,11 @@ func TestPublishNotify(t *testing.T) {
 	wait := listenSchema(t, c)
 
 	mustPublish(t, c, "ev", nil, SendOptions{SingletonKey: "k"})
-	if got, want := listenAll(wait, 300*time.Millisecond), []string{"loud", "loud.own"}; !slices.Equal(got, want) {
+	if got, want := listenAll(wait), []string{"loud", "loud.own"}; !slices.Equal(got, want) {
 		t.Fatalf("notifications %v, want %v", got, want)
 	}
 	mustPublish(t, c, "ev", nil, SendOptions{StartAfter: time.Hour})
-	if got := listenAll(wait, 300*time.Millisecond); len(got) != 0 {
+	if got := listenAll(wait); len(got) != 0 {
 		t.Fatalf("a deferred publish notified %v", got)
 	}
 }
@@ -518,7 +527,7 @@ func TestPublishCallerTransaction(t *testing.T) {
 	if err := tx.Rollback(bg); err != nil {
 		t.Fatal(err)
 	}
-	if got := listenAll(wait, 500*time.Millisecond); len(got) != 0 {
+	if got := listenAll(wait); len(got) != 0 {
 		t.Fatalf("a rolled-back publish notified %v", got)
 	}
 	if n := queryInt(t, c, `SELECT count(*) FROM `+c.Schema()+`.job`); n != 0 {
@@ -532,13 +541,13 @@ func TestPublishCallerTransaction(t *testing.T) {
 	if res, err := c.Publish(bg, "ev", nil, SendOptions{DB: tx}); err != nil || len(res.Jobs) != 2 {
 		t.Fatalf("Publish in a transaction: %+v %v", res, err)
 	}
-	if got := listenAll(wait, 200*time.Millisecond); len(got) != 0 {
+	if got := listenAll(wait); len(got) != 0 {
 		t.Fatalf("an uncommitted publish notified %v", got)
 	}
 	if err := tx.Commit(bg); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := listenAll(wait, 500*time.Millisecond), []string{"a", "b.own"}; !slices.Equal(got, want) {
+	if got, want := listenAll(wait), []string{"a", "b.own"}; !slices.Equal(got, want) {
 		t.Fatalf("committed publish notified %v, want %v", got, want)
 	}
 	for _, q := range []string{"a", "b.own"} {
@@ -752,12 +761,12 @@ func TestSQLPublishBehaviour(t *testing.T) {
 	wait := listenSchema(t, c)
 
 	mustSend(t, c, "short", nil, SendOptions{SingletonKey: "k"})
-	listenAll(wait, 200*time.Millisecond)
+	listenAll(wait)
 	ids, order, err := sqlPublish(t, pool, c, "ev", map[string]int{"n": 1}, map[string]any{"singletonKey": "k"})
 	if err != nil || !slices.Equal(order, []string{"open.own", "short"}) || ids["short"] != "" || ids["open.own"] == "" {
 		t.Fatalf("SQL publish: %v %v %v", ids, order, err)
 	}
-	if got := listenAll(wait, 300*time.Millisecond); !slices.Equal(got, []string{"open.own"}) {
+	if got := listenAll(wait); !slices.Equal(got, []string{"open.own"}) {
 		t.Fatalf("notifications %v", got)
 	}
 

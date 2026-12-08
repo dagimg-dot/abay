@@ -168,7 +168,7 @@ func TestSQLUpsertBehaviour(t *testing.T) {
 		t.Fatalf("first upsert: %+v", rows)
 	}
 	id := rows[0].id
-	if got := listenAll(wait, 300*time.Millisecond); !slices.Equal(got, []string{"q"}) {
+	if got := listenAll(wait); !slices.Equal(got, []string{"q"}) {
 		t.Errorf("insert notified %v", got)
 	}
 	if n := queryInt(t, c, `SELECT count(*) FROM `+c.Schema()+`.job WHERE id = $1 AND upsert_by_key`, id); n != 1 {
@@ -177,14 +177,14 @@ func TestSQLUpsertBehaviour(t *testing.T) {
 	if rows := mustSQLUpsert(t, c, "q", nil, map[string]any{"singletonKey": "k", "priority": 4, "retryLimit": nil}); len(rows) != 1 || rows[0].inserted || rows[0].id != id {
 		t.Fatalf("second upsert: %+v", rows)
 	}
-	if got := listenAll(wait, 300*time.Millisecond); !slices.Equal(got, []string{"q"}) {
+	if got := listenAll(wait); !slices.Equal(got, []string{"q"}) {
 		t.Errorf("editing a due job notified %v", got)
 	}
 	if j := mustGetJob(t, c, "q", id); dataOf(t, j) != `{"v":1}` || j.Priority != 4 {
 		t.Errorf("data NULL changed the payload or priority not set: %+v", j)
 	}
 	mustSQLUpsert(t, c, "q", nil, map[string]any{"singletonKey": "k", "startAfter": 3600})
-	if got := listenAll(wait, 300*time.Millisecond); len(got) != 0 {
+	if got := listenAll(wait); len(got) != 0 {
 		t.Errorf("deferring notified %v", got)
 	}
 	mustSQLUpsert(t, c, "q", json.RawMessage("null"), key)

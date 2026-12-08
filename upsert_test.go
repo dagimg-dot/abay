@@ -347,7 +347,7 @@ func TestUpsertCallerTransaction(t *testing.T) {
 		if n := countJobs(t, c, "q"); n != 0 {
 			t.Fatalf("%d jobs visible before the commit", n)
 		}
-		if got := listenAll(wait, 200*time.Millisecond); len(got) != 0 {
+		if got := listenAll(wait); len(got) != 0 {
 			t.Errorf("an uncommitted upsert notified %v", got)
 		}
 		end := tx.Rollback
@@ -361,7 +361,7 @@ func TestUpsertCallerTransaction(t *testing.T) {
 		if commit {
 			want, n = []string{"q"}, 1
 		}
-		if got := listenAll(wait, 300*time.Millisecond); !slices.Equal(got, want) {
+		if got := listenAll(wait); !slices.Equal(got, want) {
 			t.Errorf("commit %v: notified %v, want %v", commit, got, want)
 		}
 		if got := countJobs(t, c, "q"); got != n {
