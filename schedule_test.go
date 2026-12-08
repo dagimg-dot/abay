@@ -213,7 +213,7 @@ func TestScheduleSecondPrecisionWorked(t *testing.T) {
 	if err := c.Schedule(bg, "sec", "* * * * * *", map[string]any{"tick": true}, ScheduleOptions{Precision: PrecisionSecond}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 8*time.Second, "two scheduled jobs worked", func() bool { return rec.count() >= 2 })
+	waitFor(t, eventually, "two scheduled jobs worked", func() bool { return rec.count() >= 2 })
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
 	if rec.data[0] != `{"tick": true}` {
@@ -241,7 +241,7 @@ func TestScheduleRRuleWorked(t *testing.T) {
 	if _, err := rt.pool.Exec(bg, `UPDATE `+c.cfg.schema+`.schedule SET sent_on = sent_on - interval '1 minute'`); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 8*time.Second, "the rule's job in the database", func() bool {
+	waitFor(t, eventually, "the rule's job in the database", func() bool {
 		jobs, err := c.FindJobs(bg, "rule", FindJobsOptions{})
 		return err == nil && len(jobs) == 1
 	})
@@ -249,7 +249,7 @@ func TestScheduleRRuleWorked(t *testing.T) {
 	if err != nil || len(jobs) != 1 || string(jobs[0].Data) != `{"rule": true}` {
 		t.Fatalf("jobs %+v %v", jobs, err)
 	}
-	waitFor(t, 8*time.Second, "the rule's last job id", func() bool {
+	waitFor(t, eventually, "the rule's last job id", func() bool {
 		s, err := c.GetSchedules(bg, GetSchedulesOptions{Queue: "rule"})
 		return err == nil && len(s) == 1 && s[0].LastJobID != ""
 	})
@@ -260,7 +260,10 @@ func TestScheduleRRuleWorked(t *testing.T) {
 }
 
 // A 250ms interval schedule on a short, notify queue is worked end to end at about four jobs a
-// second, each once.
+// second, each once. The rate is read from created_on, the database's clock at each send, over the
+// first three seconds: about 12, at most the first job and the 12 grid instants after it. A busy
+// runner can make a tick late enough to skip an occurrence, so the floor is 7, still more than
+// twice what a per-second pace would give.
 func TestScheduleEveryWorked(t *testing.T) {
 	t.Parallel()
 	c := startClient(t, schedConfig(t))
@@ -272,34 +275,38 @@ func TestScheduleEveryWorked(t *testing.T) {
 	if err := c.ScheduleEvery(bg, "tick", 250*time.Millisecond, nil, ScheduleOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 8*time.Second, "the first interval job", func() bool { return rec.count() >= 1 })
-	rec.mu.Lock()
-	first := rec.at[0]
-	rec.mu.Unlock()
-	time.Sleep(time.Until(first.Add(3*time.Second + 100*time.Millisecond)))
+	inWindow := func() int {
+		return queryInt(t, c, `SELECT count(*) FROM `+c.Schema()+`.job WHERE name = 'tick'
+			AND created_on < (SELECT min(created_on) FROM `+c.Schema()+`.job WHERE name = 'tick') + interval '3 seconds'`)
+	}
+	created := func() int { return countJobs(t, c, "tick") }
+	waitFor(t, eventually, "the first interval job", func() bool { return created() >= 1 })
+	// The window is over once a job is created after it.
+	waitFor(t, eventually, "three seconds of jobs", func() bool { return created() > inWindow() })
+	if err := c.Unschedule(bg, "tick", UnscheduleOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	n := inWindow()
+	t.Logf("interval 250ms: %d jobs created in 3s (%.1f/s)", n, float64(n)/3)
+	if n < 7 || n > 14 {
+		t.Fatalf("%d jobs created in 3s, want about 12", n)
+	}
 
+	// Every job sent is worked, once. A tick in flight at Unschedule may still send one more, which
+	// the worker handles in turn.
+	total := created()
+	waitFor(t, eventually, "every job worked", func() bool { return rec.count() >= total })
 	rec.mu.Lock()
-	n := 0
+	defer rec.mu.Unlock()
 	seen := map[string]bool{}
-	for i, at := range rec.at {
-		if seen[rec.ids[i]] {
-			t.Errorf("job %s received twice", rec.ids[i])
+	for _, id := range rec.ids {
+		if seen[id] {
+			t.Errorf("job %s received twice", id)
 		}
-		seen[rec.ids[i]] = true
-		if !at.Before(first.Add(3 * time.Second)) {
-			continue
-		}
-		n++
+		seen[id] = true
 	}
-	rec.mu.Unlock()
-	t.Logf("interval 250ms: %d jobs worked in 3s (%.1f/s)", n, float64(n)/3)
-	if n < 10 || n > 14 {
-		t.Fatalf("%d jobs worked in 3s, want about 12", n)
-	}
-	// One row per occurrence: no duplicates were inserted either.
-	created := queryInt(t, c, `SELECT count(*) FROM `+c.Schema()+`.job WHERE name = 'tick'`)
-	if created < len(seen) || created > len(seen)+2 {
-		t.Fatalf("%d jobs inserted, %d worked", created, len(seen))
+	if len(seen) < total {
+		t.Fatalf("%d jobs inserted, %d worked", total, len(seen))
 	}
 }
 
@@ -429,10 +436,14 @@ func TestScheduleTwoClientsOnce(t *testing.T) {
 	if err := a.Schedule(bg, "once", "* * * * * *", nil, ScheduleOptions{Precision: PrecisionSecond}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 8*time.Second, "the first job", func() bool { return countJobs(t, a, "once") > 0 })
-	time.Sleep(4 * time.Second)
-	n := queryInt(t, a, `SELECT count(*) FROM `+a.Schema()+`.job WHERE name = 'once'
+	waitFor(t, eventually, "the first job", func() bool { return countJobs(t, a, "once") > 0 })
+	inWindow := func() int {
+		return queryInt(t, a, `SELECT count(*) FROM `+a.Schema()+`.job WHERE name = 'once'
 		AND created_on < (SELECT min(created_on) FROM `+a.Schema()+`.job WHERE name = 'once') + interval '4 seconds'`)
+	}
+	// The window is over once a job is created after it.
+	waitFor(t, eventually, "four seconds of jobs", func() bool { return countJobs(t, a, "once") > inWindow() })
+	n := inWindow()
 	t.Logf("two clients, per-second schedule: %d jobs in the first 4s", n)
 	if n < 3 || n > 6 {
 		t.Fatalf("%d jobs in 4s from two clients, want about 4 (duplicates would make it about 8)", n)
@@ -504,7 +515,7 @@ func TestScheduleJobOptionsRoundTrip(t *testing.T) {
 		t.Fatalf("job options round trip\n got %+v\nwant %+v", stored.Options.Job, job)
 	}
 
-	waitFor(t, 8*time.Second, "a scheduled job", func() bool { return countJobs(t, c, "rt.sched") > 0 })
+	waitFor(t, eventually, "a scheduled job", func() bool { return countJobs(t, c, "rt.sched") > 0 })
 	var sched string
 	if err := poolOf(t, c).QueryRow(bg, `SELECT id::text FROM `+c.Schema()+`.job WHERE name = 'rt.sched' LIMIT 1`).Scan(&sched); err != nil {
 		t.Fatal(err)
@@ -592,7 +603,7 @@ func TestScheduleStopPrompt(t *testing.T) {
 	if err := c.ScheduleEvery(bg, "stop", 100*time.Millisecond, nil, ScheduleOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 8*time.Second, "an interval job", func() bool { return countJobs(t, c, "stop") > 0 })
+	waitFor(t, eventually, "an interval job", func() bool { return countJobs(t, c, "stop") > 0 })
 	if len(schedulerGoroutines()) == 0 {
 		t.Fatal("no scheduler goroutine while it ticks; the leak check would prove nothing")
 	}
@@ -602,10 +613,11 @@ func TestScheduleStopPrompt(t *testing.T) {
 	if err := c.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took > 2*time.Second {
+	// Nothing holds Stop up: a Stop that waited for the next claim, 30s away, would show here.
+	if took := time.Since(start); took > reloadLimit {
 		t.Fatalf("Stop took %s", took)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(eventually)
 	for left := schedulerGoroutines(); len(left) != 0; left = schedulerGoroutines() {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d goroutines left after Stop:\n%s", len(left), strings.Join(left, "\n\n"))

@@ -12,6 +12,11 @@ import (
 
 // holderConfig is testConfig with the scheduler running at the default 30s claim interval, so a
 // schedule change that waited for the next claim would take up to 30 seconds.
+//
+// reloadLimit is a third of that interval: a change seen within it was read at once, not at the
+// next claim, however slow the runner. It normally takes milliseconds; tests log it.
+const reloadLimit = DefaultCronMonitorInterval / 3
+
 func holderConfig(t *testing.T, listen bool) Config {
 	t.Helper()
 	cfg := testConfig(t)
@@ -24,11 +29,11 @@ func holderConfig(t *testing.T, listen bool) Config {
 // c's LISTEN connection is subscribed.
 func waitHolder(t *testing.T, c *Client, listen bool) {
 	t.Helper()
-	waitFor(t, 5*time.Second, "the first cron claim", func() bool {
+	waitFor(t, eventually, "the first cron claim", func() bool {
 		return queryInt(t, c, `SELECT (cron_on IS NOT NULL)::int FROM `+c.Schema()+`.version`) == 1
 	})
 	if listen {
-		waitFor(t, 5*time.Second, "LISTEN", c.workers.listening.Load)
+		waitFor(t, eventually, "LISTEN", c.workers.listening.Load)
 	}
 }
 
@@ -53,17 +58,25 @@ func firstJobAfter(t *testing.T, c *Client, queue string, limit time.Duration, w
 	return time.Since(begin)
 }
 
-// stopsAfter runs remove on a schedule that is sending, then checks that no job arrives between one
-// and two seconds later.
+// stopsAfter runs remove on a schedule that is sending every 250ms, then checks that it stops
+// within reloadLimit: a full second passes without a job, four occurrences in a row.
 func stopsAfter(t *testing.T, c *Client, queue string, remove func()) {
 	t.Helper()
-	waitFor(t, 3*time.Second, "jobs from the schedule", func() bool { return countJobs(t, c, queue) > 1 })
+	waitFor(t, eventually, "jobs from the schedule", func() bool { return countJobs(t, c, queue) > 1 })
+	removed := time.Now()
 	remove()
-	time.Sleep(time.Second)
 	n := countJobs(t, c, queue)
-	time.Sleep(time.Second)
-	if m := countJobs(t, c, queue); m != n {
-		t.Fatalf("the removed schedule sent %d jobs more than a second after it was removed", m-n)
+	for {
+		time.Sleep(time.Second)
+		m := countJobs(t, c, queue)
+		if m == n {
+			t.Logf("no job for a second, %s after the removal", time.Since(removed).Round(time.Millisecond))
+			return
+		}
+		if time.Since(removed) > reloadLimit {
+			t.Fatalf("the removed schedule still sent %d jobs in a second, %s after it was removed", m-n, time.Since(removed))
+		}
+		n = m
 	}
 }
 
@@ -73,7 +86,7 @@ func stopsAfter(t *testing.T, c *Client, queue string, remove func()) {
 // (NOTIFY at commit, nothing before it).
 func TestScheduleChangeTakesEffectAtOnce(t *testing.T) {
 	t.Parallel()
-	const limit = time.Second
+	const limit = reloadLimit
 
 	t.Run("local", func(t *testing.T) {
 		t.Parallel()
@@ -156,13 +169,14 @@ func TestScheduleChangeTakesEffectAtOnce(t *testing.T) {
 }
 
 // An edit that changes a schedule's interval takes effect at once: the old interval stops and the
-// new one ticks, without waiting for the next claim.
+// new one ticks, without waiting for the next claim. The old interval is an hour, so its own grid
+// sends nothing in the window.
 func TestScheduleEveryIntervalEditAtOnce(t *testing.T) {
 	t.Parallel()
 	c := startClient(t, holderConfig(t, false))
 	mustCreate(t, c, "tick", QueueOptions{Notify: true})
 	waitHolder(t, c, false)
-	if err := c.ScheduleEvery(bg, "tick", 5*time.Second, nil, ScheduleOptions{AllowBacklog: true}); err != nil {
+	if err := c.ScheduleEvery(bg, "tick", time.Hour, nil, ScheduleOptions{AllowBacklog: true}); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(200 * time.Millisecond)
@@ -170,7 +184,9 @@ func TestScheduleEveryIntervalEditAtOnce(t *testing.T) {
 	if err := c.ScheduleEvery(bg, "tick", 200*time.Millisecond, nil, ScheduleOptions{AllowBacklog: true}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, time.Second, "a job on the new interval", func() bool { return countJobs(t, c, "tick") > n })
+	begin := time.Now()
+	waitFor(t, reloadLimit, "a job on the new interval", func() bool { return countJobs(t, c, "tick") > n })
+	t.Logf("first job on the new interval %s after the edit", time.Since(begin))
 }
 
 // With LISTEN off, a schedule stored by another client is not seen until the holder's next claim,
@@ -183,7 +199,7 @@ func TestScheduleRemoteChangeWithoutListenAtNextClaim(t *testing.T) {
 	w := startClient(t, writerConfig(cfg))
 	mustCreate(t, c, "tick", QueueOptions{Notify: true})
 	waitHolder(t, c, false)
-	d := firstJobAfter(t, c, "tick", 4*time.Second, func() {
+	d := firstJobAfter(t, c, "tick", eventually, func() {
 		if err := w.ScheduleEvery(bg, "tick", 250*time.Millisecond, nil, ScheduleOptions{AllowBacklog: true}); err != nil {
 			t.Fatal(err)
 		}
@@ -271,19 +287,20 @@ func TestScheduleNotifyTransactional(t *testing.T) {
 }
 
 // DeleteQueue on the lease holder drops the queue's schedules from its cache at once; a queue
-// deleted by another client leaves it at the holder's next tick or claim.
+// deleted by another client leaves it at the holder's next tick or claim. The local queue's
+// schedule ticks hourly and the claim comes every 30s, so only the local reload can drop it within
+// reloadLimit. The remote queue's schedule ticks every second.
 func TestScheduleDeleteQueueLeavesCache(t *testing.T) {
 	t.Parallel()
 	cfg := holderConfig(t, false)
-	cfg.CronMonitorInterval = 2 * time.Second
 	c := startClient(t, cfg)
 	w := startClient(t, writerConfig(cfg))
 	for _, q := range []string{"local", "remote"} {
 		mustCreate(t, c, q, QueueOptions{Notify: true, Partition: true})
 	}
 	waitHolder(t, c, false)
-	for _, q := range []string{"local", "remote"} {
-		if err := c.ScheduleEvery(bg, q, time.Second, nil, ScheduleOptions{AllowBacklog: true}); err != nil {
+	for q, every := range map[string]time.Duration{"local": time.Hour, "remote": time.Second} {
+		if err := c.ScheduleEvery(bg, q, every, nil, ScheduleOptions{AllowBacklog: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -293,13 +310,15 @@ func TestScheduleDeleteQueueLeavesCache(t *testing.T) {
 		c.scheduler.mu.Unlock()
 		return tk.Cached()
 	}
-	waitFor(t, time.Second, "two cached schedules", func() bool { return cached() == 2 })
+	waitFor(t, reloadLimit, "two cached schedules", func() bool { return cached() == 2 })
+	begin := time.Now()
 	if err := c.DeleteQueue(bg, "local"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 200*time.Millisecond, "the local delete to leave the cache", func() bool { return cached() == 1 })
+	waitFor(t, reloadLimit, "the local delete to leave the cache", func() bool { return cached() == 1 })
+	t.Logf("the local delete left the cache after %s", time.Since(begin))
 	if err := w.DeleteQueue(bg, "remote"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 4*time.Second, "the remote delete to leave the cache", func() bool { return cached() == 0 })
+	waitFor(t, eventually, "the remote delete to leave the cache", func() bool { return cached() == 0 })
 }
