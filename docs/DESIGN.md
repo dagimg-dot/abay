@@ -127,6 +127,11 @@ res, err := abayClient.Complete(ctx, "email", jobs, output)   // fenced to the f
 - CI (`.github/workflows/ci.yml`) runs the suite with the race detector on the current Alpine image of each major version from 13 to 18, one job per version, with the data directory on tmpfs. A lint job checks `gofmt`, `go vet` and `go mod tidy`.
 - Behaviour tests follow pg-boss's test suite (`.reference/pg-boss/test/*Test.ts`) as the specification for edge cases.
 - No mocks of the database.
+- Timing tests must pass on slow, shared runners without proving less:
+  - A wait for an outcome that must come allows 30 seconds and returns as soon as the outcome is seen.
+  - A test of a fast path (a worker wake-up, a schedule reload, a flow release, a lease handover) asserts the outcome well before the slow path it replaces could produce it. The slow path is made long for this, such as a 30s polling or claim interval or an hour's flow interval, and the bound is usually a third of it. The measured latency is logged, not bounded.
+  - A test that something does not happen uses a test clock where the package has one (`clocktest`, the `job_now()` test clock), or a window long enough to mean something.
+  - A test that depends on the order of goroutines waits on the event itself, such as a hook, a fetch count or `pg_stat_activity`, never on a fixed sleep.
 
 ### D7. A SQL function that creates jobs (abay addition)
 

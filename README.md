@@ -962,6 +962,8 @@ go test -race ./...
 
 Tests connect to `ABAY_TEST_DATABASE_URL`, by default `postgres://abay:abay@127.0.0.1:5466/abay?sslmode=disable`. Each test creates a schema with a random name and drops it afterwards, so tests run in parallel and leave nothing behind. Tests skip when the database is unreachable; the examples cannot skip, so they fail. Benchmarks run only when asked for: `go test -run '^$' -bench . -benchtime 3s .`
 
+Timing tests are written to pass on slow, shared CI runners. They wait up to 30 seconds for an outcome that must come. A fast path, such as a wake-up, is checked against a slow alternative made long on purpose, not against a small fixed bound. `go test -v` logs the measured latencies.
+
 To run the suite through PgBouncer, start one in front of the test database and point the tests at it. `ABAY_TEST_LISTEN_URL` sends the tests' LISTEN connections, and the test clients' `ListenConnString`, to the database directly:
 
 ```sh
