@@ -995,6 +995,14 @@ By default the test runs 200 sequences of 60 steps, four at a time, in about a m
 ABAY_STRESS_DURATION=20m go test -race -count=1 -timeout 30m -run '^TestStress$' -v .
 ```
 
+The crash tests in `crash/` start their own PostgreSQL containers and kill backends, restart and pause the server, and kill a client process, then check that every job still ends as its options say and that every client recovers by itself. They need Docker with the `postgres:18.7-alpine` and `postgres:13-alpine` images and are skipped unless `ABAY_CRASH=1`:
+
+```sh
+ABAY_CRASH=1 go test -race -count=1 -v -timeout 60m ./crash
+```
+
+The containers and one small volume have names starting with `abay_crash_`, and the servers listen on `127.0.0.1:5520` to `5529`. Each is removed afterwards, also after a failure, and a run first removes any that an interrupted run left behind. [`docs/DESIGN.md`](docs/DESIGN.md) lists the scenarios and checks under "Crash tests".
+
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `go test -race ./...` against PostgreSQL 13, 14, 15, 16, 17 and 18, one job per version. It also checks `gofmt`, `go vet` and `go mod tidy`. On macOS and Windows, where GitHub runs no database, it builds, vets and runs the tests that need none. The database tests skip there, and the root package runs only its `Test` functions, since its examples need a database.
 
 The public package is in the repository root with its tests beside it, and everything else is under `internal/` (SQL builders, schema install, supervisor, scheduler, leader, listener). Design decisions are in [`docs/DESIGN.md`](docs/DESIGN.md).
