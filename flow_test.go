@@ -629,15 +629,15 @@ func TestStopWithResolverRunning(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+	// The lock is released only after Stop returns, so a Stop that waited for the pass would
+	// return only when ctx ends, with its error.
+	ctx, cancel := context.WithTimeout(bg, eventually)
 	defer cancel()
 	started := time.Now()
 	if err := c.Stop(ctx); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if d := time.Since(started); d > 5*time.Second {
-		t.Fatalf("Stop took %s", d)
-	}
+	t.Logf("Stop returned after %s", time.Since(started))
 	if err := lock.Rollback(bg); err != nil {
 		t.Fatal(err)
 	}
@@ -651,7 +651,7 @@ func TestStopWithResolverRunning(t *testing.T) {
 // mustResolveEventually runs ResolveFlow until the child is unblocked.
 func mustResolveEventually(t *testing.T, c *Client, child string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(eventually)
 	for {
 		if _, err := c.ResolveFlow(bg); err != nil {
 			t.Fatal(err)
@@ -670,7 +670,7 @@ func mustResolveEventually(t *testing.T, c *Client, child string) {
 // now on reaches it.
 func waitListening(t *testing.T, cs ...*Client) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(eventually)
 	for _, c := range cs {
 		for !c.workers.listening.Load() {
 			if time.Now().After(deadline) {
@@ -720,8 +720,9 @@ func releaseLatency(t *testing.T, producer *Client, starts <-chan time.Time, lim
 	}
 }
 
-// abay addition, the fast release: with the resolver's interval at its 5s default and the child
-// worker polling every 30s, a child starts within milliseconds of its parent's completion. Local:
+// abay addition, the fast release: with the resolver's interval at an hour and the child worker
+// polling every 30s, a child starts within milliseconds of its parent's completion, and always well
+// within a third of the poll (wakeLimit). Local:
 // the complete hints this process's resolver, and the released child wakes the local worker.
 // Remote: the complete's NOTIFY reaches another client's resolver, whose statement's NOTIFY wakes
 // the worker back on the first client.
@@ -731,12 +732,13 @@ func TestFlowReleaseLatency(t *testing.T) {
 		t.Parallel()
 		cfg := testConfig(t)
 		cfg.ResolveFlows = nil
+		cfg.FlowInterval = time.Hour
 		c := startClient(t, cfg)
 		latencyQueues(t, c)
 		waitListening(t, c)
 		starts := childStarts(t, c)
 		for i := range 3 {
-			d := releaseLatency(t, c, starts, 2*time.Second)
+			d := releaseLatency(t, c, starts, wakeLimit)
 			t.Logf("local release %d: %s", i, d)
 		}
 	})
@@ -747,11 +749,12 @@ func TestFlowReleaseLatency(t *testing.T) {
 		latencyQueues(t, producer)
 		cfgR := cfg
 		cfgR.ResolveFlows = nil
+		cfgR.FlowInterval = time.Hour
 		resolving := startClient(t, cfgR)
 		waitListening(t, producer, resolving)
 		starts := childStarts(t, producer)
 		for i := range 3 {
-			d := releaseLatency(t, producer, starts, 2*time.Second)
+			d := releaseLatency(t, producer, starts, wakeLimit)
 			t.Logf("remote release %d: %s", i, d)
 		}
 	})
@@ -788,7 +791,7 @@ func TestFlowReleaseBackstop(t *testing.T) {
 		if d < 3*time.Second {
 			t.Fatalf("released after %s, before the interval pass could run", d)
 		}
-	case <-time.After(8 * time.Second):
+	case <-time.After(eventually):
 		t.Fatal("the interval pass did not release the child")
 	}
 }
@@ -840,11 +843,11 @@ func TestFlowReleaseOnReconnect(t *testing.T) {
 	select {
 	case at := <-starts:
 		d := at.Sub(began)
-		t.Logf("release after reconnect: %s", d)
-		if d > 5*time.Second { // the listener's reconnect backoff starts at about 1s
+		t.Logf("release after reconnect: %s", d) // the listener's reconnect backoff starts at about 1s
+		if d > wakeLimit {
 			t.Fatalf("released %s after the listener was cut", d)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * wakeLimit):
 		t.Fatal("the reconnect did not release the child")
 	}
 }
@@ -903,7 +906,7 @@ func TestFlowReleaseAtStart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deadline := began.Add(5 * time.Second)
+	deadline := began.Add(wakeLimit)
 	for queryInt(t, producer, `SELECT blocked::int FROM `+producer.Schema()+`.job WHERE name = 'child' AND id = $1`, ids["c"]) != 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("the child was not released when the resolver started")
@@ -912,17 +915,18 @@ func TestFlowReleaseAtStart(t *testing.T) {
 	}
 	d := time.Since(began)
 	t.Logf("release at start: %s after the complete", d)
-	if d > 2*time.Second {
+	if d > wakeLimit {
 		t.Fatalf("released %s after the complete", d)
 	}
 }
 
-// Workers along a chain of five steps across two queues, with 30s polling and the 5s interval:
-// each worker's completion hints the resolver, so the chain finishes in well under one interval.
+// Workers along a chain of five steps across two queues, with 30s polling and an hour's interval:
+// each worker's completion hints the resolver, so the chain finishes in well under one poll.
 func TestFlowChainWithWorkers(t *testing.T) {
 	t.Parallel()
 	cfg := testConfig(t)
 	cfg.ResolveFlows = nil
+	cfg.FlowInterval = time.Hour
 	c := startClient(t, cfg)
 	mustCreate(t, c, "a", QueueOptions{Notify: true})
 	mustCreate(t, c, "b", QueueOptions{Notify: true, Partition: true})
@@ -967,10 +971,10 @@ func TestFlowChainWithWorkers(t *testing.T) {
 	ids := mustFlow(t, c, jobs)
 	select {
 	case <-done:
-	case <-time.After(4 * time.Second):
+	case <-time.After(wakeLimit):
 		mu.Lock()
 		defer mu.Unlock()
-		t.Fatalf("the chain did not finish within 4s; ran %v", order)
+		t.Fatalf("the chain did not finish within %s; ran %v", wakeLimit, order)
 	}
 	t.Logf("five steps in %s", time.Since(began))
 	// The last step's handler returned; its completion commits after.
