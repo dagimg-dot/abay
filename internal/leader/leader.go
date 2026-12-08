@@ -255,8 +255,9 @@ func (l *Leader) Start(ctx context.Context) error {
 }
 
 // Stop ends the lease loop and the current term: the running tick's context is cancelled and
-// waited for, then the row is deleted if this Leader still holds it. If ctx ends first, Stop
-// returns its error without deleting the row, which then runs out on its own within LeaseTTL;
+// waited for, then the row is deleted if this Leader still holds it. If ctx ends first, or the
+// delete gets no answer within LeaseTTL, Stop returns the error without deleting the row, which
+// then runs out on its own within LeaseTTL;
 // a function that ignores its context keeps running until it returns. Stop is safe to call more
 // than once; later calls wait for the first one.
 func (l *Leader) Stop(ctx context.Context) error {
@@ -302,7 +303,11 @@ func (l *Leader) stop(ctx context.Context, started bool, cancel context.CancelFu
 			return fmt.Errorf("leader %s: stop: the function is still running: %w", l.name, ctx.Err())
 		}
 	}
-	if err := l.statement(ctx, OpRelease); err != nil {
+	// An unreleased row runs out on its own within LeaseTTL, so the release gets no longer than that:
+	// Stop returns even when ctx never ends and the database does not answer.
+	rctx, rcancel := context.WithTimeout(ctx, l.ttl)
+	defer rcancel()
+	if err := l.statement(rctx, OpRelease); err != nil {
 		return fmt.Errorf("leader %s: release: %w", l.name, err)
 	}
 	return nil

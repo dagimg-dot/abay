@@ -435,6 +435,41 @@ func TestStopHandsOver(t *testing.T) {
 	}
 }
 
+// Stop with a context that never ends still returns when the release cannot reach the database:
+// the release is given at most LeaseTTL, after which the row runs out on its own.
+func TestStopReleaseBounded(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	const ttl = 3 * time.Second
+	var unreachable atomic.Bool
+	l := newLeader(t, Config{
+		DB: e.pool, Schema: e.schema, Name: "unreachable", Interval: time.Hour, LeaseTTL: ttl,
+		Fn: func(context.Context) error { return nil },
+		Hooks: Hooks{BeforeStatement: func(ctx context.Context, op string) error {
+			if unreachable.Load() {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}},
+	})
+	if err := l.Start(bg); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, eventually, "leading", l.IsLeader)
+	unreachable.Store(true)
+	done := make(chan error, 1)
+	go func() { done <- l.Stop(bg) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Stop = %v, want the release's deadline", err)
+		}
+	case <-time.After(eventually):
+		t.Fatalf("Stop(context.Background()) did not return within %s while the release hung", eventually)
+	}
+}
+
 // A non-holder learns the lease's expiry from its refused claim and tries again just after it, so
 // a lease whose holder vanished (here: every statement it sends fails) is taken over about one TTL
 // after its last renewal, sooner than its renewal period's polling would.

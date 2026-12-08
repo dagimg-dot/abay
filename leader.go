@@ -49,8 +49,8 @@ func (l *Leader) IsLeader() bool { return l.eng.IsLeader() }
 
 // Stop stops this Leader: the running function's context is cancelled and Stop waits for it to
 // return, then deletes the lease row so another instance takes over at its next attempt (within a
-// third of LeaseTTL). If ctx ends first, Stop returns its error and leaves the row to run out on its
-// own within LeaseTTL. Client.Stop stops every Leader of the client the same way. Stopping a
+// third of LeaseTTL). If ctx ends first, or the delete gets no answer within LeaseTTL, Stop returns
+// the error and leaves the row to run out on its own within LeaseTTL. Client.Stop stops every Leader of the client the same way. Stopping a
 // stopped Leader returns nil (or the first Stop's error); a stopped Leader cannot be started again.
 func (l *Leader) Stop(ctx context.Context) error {
 	l.m.remove(l)
