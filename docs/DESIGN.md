@@ -138,24 +138,27 @@ pg-boss has no SQL function for sending a job. Its installed functions are `crea
 | Returns no id when a policy or throttle drops the job | Raises a unique violation, which aborts the caller's transaction |
 | Sends NOTIFY when the queue has `notify` and the job is due | Sends nothing, so workers wait for the next poll |
 
-abay installs functions that run the same statements its Go `Send`, `Insert` and `Publish` run:
+abay installs functions that run the same statements its Go `Send`, `Insert`, `Publish` and `Upsert` run:
 
 ```sql
 SELECT abay.send('orders.assign', '{"orderId": 42}');                              -- returns the job id, or NULL when dropped
 SELECT abay.send('orders.assign', '{"orderId": 42}', '{"startAfter": 30, "singletonKey": "42"}');
 SELECT abay.send_batch('orders.assign', '[{"data": {...}}, {"data": {...}, "priority": 5}]');   -- returns the ids created
 SELECT queue, id FROM abay.publish('user.signed-up', '{"userId": 7}');            -- one row per subscribed queue, id NULL when dropped
+SELECT id, inserted FROM abay.upsert('article', '{"v": 2}', '{"singletonKey": "a-42"}');  -- the job edited or inserted
 ```
 
 `publish(event text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS TABLE (queue text, id uuid)` was added in M5c, as part of schema version 1, which is not released yet. It returns the queue with each id rather than `SETOF uuid`: the `id` option, when given, is the job's id in every queue (the primary key is `(name, id)`), so ids alone cannot say which queue got a job, and a NULL id names the queue that dropped it, as `send` returns NULL.
+
+`upsert(queue text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS TABLE (id uuid, inserted boolean)` was added in M5d, also as part of the unreleased schema version 1. It runs Go's `Upsert` loop inside the function: update, insert when nothing matched, update again when the insert was refused. It returns one row per job edited (`inserted` false) or the one job inserted (`inserted` true), modelled on pg-boss's `UpsertResponse` (`jobs`, `updated`, `inserted`). A row set rather than one id, because `match: "all"` edits several jobs, and no row when nothing matched and the queue refused the insert, as `send` returns NULL for a dropped job. No SQL `update` function is added: `upsert` covers editing from SQL, and an edit that must not insert is rare enough to leave to Go until someone asks.
 
 Rules:
 
 - **Inside the abay schema.** The functions are installed in the same schema as the tables (`abay` by default, or whatever `Config.Schema` names), so there is one schema to grant on, back up and drop. This is the owner's decision; an earlier draft kept them in a separate schema.
 - **Installed with the schema.** They are part of schema version 1 and are created with the tables, always. There is no switch to leave them out.
-- **One source.** The function body is generated from the same statement builder as Go's `Send` (`internal/plans`): `send` and `send_batch` embed `InsertJobs`, `publish` embeds `PublishJobs`, the statement of Go's `Publish`. Option keys are the ones those builders already read: `id`, `priority`, `startAfter`, `singletonKey`, `singletonSeconds`, `singletonNextSlot` (debounce, `send` and `publish` only), `groupId`, `groupTier`, `deadLetter`, `retryLimit`, `retryDelay`, `retryBackoff`, `retryDelayMax`, `expireInSeconds`, `retentionSeconds`, `deleteAfterSeconds`, `heartbeatSeconds`.
+- **One source.** The function body is generated from the same statement builder as Go's `Send` (`internal/plans`): `send` and `send_batch` embed `InsertJobs`, `publish` embeds `PublishJobs`, the statement of Go's `Publish`, and `upsert` embeds `InsertJobs` (with `upsert_by_key` when it targets a key) and `UpdateJob`, the latter as a `format()` template filled with the same parts Go's builder joins, which a unit test checks for every variant. Option keys are the ones those builders already read: `id`, `priority`, `startAfter`, `singletonKey`, `singletonSeconds`, `singletonNextSlot` (debounce, `send` and `publish` only), `groupId`, `groupTier`, `deadLetter`, `retryLimit`, `retryDelay`, `retryBackoff`, `retryDelayMax`, `expireInSeconds`, `retentionSeconds`, `deleteAfterSeconds`, `heartbeatSeconds`. `upsert` takes these without `singletonSeconds` and `singletonNextSlot` (an edit keeps the throttle slot, as pg-boss's `UpdateOptions` leaves them out), plus `match`. A JSON null is a missing key for every function, so `upsert` cannot clear `deadLetter` or `heartbeatSeconds` as Go's `Update` can.
 - **Transactional.** It is plain DML in the caller's transaction, so a trigger, a `pg_cron` entry, `psql`, or a service in any language can enqueue atomically with its own write. Jobs created this way are ordinary abay jobs, worked by Go workers like any other.
-- **Errors.** Unknown queue or dead-letter queue raises SQLSTATE `QB001`. An unknown option key, a wrong type or an out-of-range value raises `22023` and names the key, so a typo is not ignored. A dropped job returns NULL and never raises. `publish` raises `22023` for an empty event, and for a job without `singletonKey` when a `key_strict_fifo` queue is subscribed (no queue then gets the job). An event nobody subscribes to returns no rows.
+- **Errors.** Unknown queue or dead-letter queue raises SQLSTATE `QB001`. An unknown option key, a wrong type or an out-of-range value raises `22023` and names the key, so a typo is not ignored. A dropped job returns NULL and never raises. `publish` raises `22023` for an empty event, and for a job without `singletonKey` when a `key_strict_fifo` queue is subscribed (no queue then gets the job). An event nobody subscribes to returns no rows. `upsert` raises `22023` for both or neither of `id` and `singletonKey`, `match` without `singletonKey`, and a missing `singletonKey` on a `key_strict_fifo` queue.
 - **Permissions.** `SECURITY INVOKER`. The minimal grant set, found by adding only what each permission error demanded and tested with a restricted role (each grant is revoked in turn and a call must fail), is:
 
   ```sql
@@ -179,9 +182,20 @@ Rules:
 
   It inserts through the parent job table, and PostgreSQL checks privileges only on the table a statement names, so `publish` needs no grant per partition. Its column `SELECT` covers those three columns of every queue's jobs through the parent.
 
-  The `SELECT` on the job table is column-level (`id` for `RETURNING`, `start_after` for the NOTIFY check, and for `publish` also `name`), so the role cannot read other jobs' data. The `EXECUTE` grants only matter once `EXECUTE` has been revoked from `PUBLIC`. The test reads these statements from `doc.go`, so documentation and test cannot drift apart. A `SECURITY DEFINER` variant, which would let a role enqueue with `EXECUTE` alone, is left for later because it must come with `REVOKE ... FROM PUBLIC` and a pinned `search_path` to be safe.
+  `upsert` needs `send`'s grants on each table it upserts into, and:
+
+  ```sql
+  GRANT EXECUTE ON FUNCTION abay.upsert(text, jsonb, jsonb) TO app;
+  GRANT SELECT (name, state, singleton_key, created_on, priority, keep_until, expire_seconds, deletion_seconds, retry_limit, retry_delay, retry_backoff, retry_delay_max, dead_letter, heartbeat_seconds, group_id, group_tier) ON abay.job_common TO app;
+  GRANT UPDATE (data, priority, start_after, keep_until, expire_seconds, deletion_seconds, retry_limit, retry_delay, retry_backoff, retry_delay_max, dead_letter, heartbeat_seconds, group_id, group_tier) ON abay.job_common TO app;
+  -- and the same SELECT and UPDATE on each partitioned queue's own table
+  ```
+
+  The update names the queue's own table, as the insert does, so the grants are per table. Each column `SELECT` is one the update matches on, orders by, returns or keeps (`col = COALESCE(new, job.col)` reads `col`). Each `UPDATE` column is one it assigns. `data` is assigned only when the call passes data and is never read, which is why the statement does not name `data` otherwise (see M5d): the role still cannot read other jobs' payloads. It can change the listed columns of any job of the table directly, which `UPDATE` on those columns allows and `SECURITY INVOKER` cannot prevent.
+
+  The `SELECT` on the job table is column-level (`id` for `RETURNING`, `start_after` for the NOTIFY check, and for `publish` also `name`), so the role cannot read other jobs' data. The `EXECUTE` grants only matter once `EXECUTE` has been revoked from `PUBLIC`. The test reads these statements from `doc.go`, so documentation and test cannot drift apart, and revokes each privilege of the set, one column at a time for the column grants. A `SECURITY DEFINER` variant, which would let a role enqueue with `EXECUTE` alone, is left for later because it must come with `REVOKE ... FROM PUBLIC` and a pinned `search_path` to be safe.
 - **Schema changes.** The functions belong to the schema version. A migration that changes the job table replaces them in the same step, so they cannot go stale.
-- **Test.** For every policy and a matrix of options, a job created by `abay.send` must equal, column by column apart from id and timestamps, a job created by Go's `Send`. The same holds for each queue's job from `abay.publish` against Go's `Publish`, and for each queue's job from Go's `Publish` against Go's `Send` to that queue.
+- **Test.** For every policy and a matrix of options, a job created by `abay.send` must equal, column by column apart from id and timestamps, a job created by Go's `Send`. The same holds for each queue's job from `abay.publish` against Go's `Publish`, for each queue's job from Go's `Publish` against Go's `Send` to that queue, and for a job inserted or edited by `abay.upsert` against Go's `Upsert`.
 
 ### D8. Schedules faster than once a second (abay addition)
 
@@ -233,7 +247,8 @@ abay/
   NOTICE  go.mod
   doc.go  client.go  config.go  errors.go      the public package: exported types and Client methods,
   queue.go  cache.go  job.go  find.go          with each file's tests beside it (*_test.go)
-  send.go  fetch.go  settle.go  redrive.go
+  send.go  update.go  fetch.go  settle.go
+  redrive.go  pubsub.go
   worker.go  worker_manager.go  worker_loop.go
   schedule.go  leader.go  supervise.go
   internal/
@@ -271,7 +286,8 @@ Rules:
 | M5a | Group concurrency: `GroupConcurrency` on fetch and work (default limit and tiers) with the post-commit give-back, `LocalGroupConcurrency` on work, wake-ups when a slot frees (see "Group concurrency" below) | done |
 | M5b | Dead letter redrive: `Redrive` and `PreviewRedrive` with every pg-boss filter, policy conflicts failed in place, dependency rows moved to the redriven job, wake-ups of the destination queues (see "Dead letter redrive" below) | done |
 | M5c | Pub/sub: `Subscribe`, `Unsubscribe`, `GetSubscriptions`, and `Publish` as one statement that sends to every subscribed queue, with the SQL function `publish` and wake-ups of the subscribed queues (see "Pub/sub" below) | done |
-| M5d | Flows and the flow resolver, update/upsert | planned |
+| M5d | Update and upsert: `Update` and `Upsert` by id or by singleton key with `match`, the #942 update, insert, update-again loop, the SQL function `upsert`, wake-ups when an edit makes a job due (see "Update and upsert" below) | done |
+| M5e | Flows and the flow resolver | planned |
 | M6 | Operations: monitoring statistics, `queue_stats`, instance registry, warnings table, RRULE, second precision | planned |
 
 ### Runtime fixes that the SQL does not carry
@@ -296,6 +312,7 @@ About half of pg-boss's 2026 concurrency fixes live in its JavaScript, not its S
 | Wake local workers of each destination queue after a `Redrive` on the client's own pool; the redrive statement also sends NOTIFY (see "What wakes a worker") | abay | M5b |
 | Wake local workers of each subscribed queue that received a job after a `Publish` on the client's own pool; the publish statement also sends NOTIFY (see "What wakes a worker") | abay | M5c |
 | Upsert as update, insert with `upsert_by_key`, update again | #942 | M5d |
+| Wake local workers after an `Upsert` that inserted, or an `Update` or `Upsert` that left a job due now, on the client's own pool, and set their next-due timer when an edit defers a job (see "What wakes a worker") | abay | M5d |
 | Periodic rebuild of bloated job indexes. Until this lands, Go-only deployments should schedule `REINDEX INDEX CONCURRENTLY` on the job indexes themselves | #876 | M6 |
 
 ### Group concurrency (M5a)
@@ -349,13 +366,32 @@ abay additions:
 - The wake-ups in "What wakes a worker": one NOTIFY per subscribed queue with `notify` set that received a job due now, in the statement, and on abay's own pool a local wake of each queue that received a job.
 - The SQL function `publish` (D7).
 
+### Update and upsert (M5d)
+
+Ported from pg-boss 12.41.0:
+- The update statement (`plans.ts` `updateJob`, abay's `plans.UpdateJob`): a `target` CTE that picks queued jobs (`state < 'active'`) by id, or by singleton key ordered by `created_on` with `LIMIT 1` for `newest` and `oldest`, served by `job_i17`; an UPDATE that sets each column from the payload only when its key is present and keeps it otherwise; `startAfter` resolved as the insert resolves it; `keep_until` moved by the job's retention window when only `startAfter` moves, or set from `retentionSeconds`; `state < 'active'` checked again on the locked row, so a job a concurrent fetch claimed is not edited; one NOTIFY on a notify queue when an edited job can run now.
+- What an edit never changes: id, state, singleton key, throttle slot (`singleton_on`), policy and `upsert_by_key`. `ResumeJobs` and `RestoreJobs` already clear `upsert_by_key`, as pg-boss's do, so a resumed or restored job never collides in `job_i13` with a newer upserted job.
+- `Upsert` (`manager.ts` `upsert`, issue #942): update; if nothing matched, insert with `upsert_by_key` when the target is a key (`job_i13` makes the second of two concurrent inserts wait and conflict); if the insert was skipped, update again. On the own pool the three run in one transaction, run again on a serialization failure (40001), three attempts in all (`UPSERT_ATTEMPTS`). A caller's DB gets no retry. A `key_strict_fifo` queue requires a singleton key.
+- Validation (`attorney.ts` `checkUpdateArgs`): exactly one of id and singleton key, `match` only with a key and only `newest`, `oldest` or `all`, every `StartAfter` value kept (0 and negative pull the job forward), `retryDelayMax` only with `retryBackoff` true in the same call, the bounds of `Send` for every option.
+- Results (`types.ts` `UpdateResponse`, `UpsertResponse`): `UpdateResult{Jobs, Updated}` and `UpsertResult{Jobs, Updated, Inserted}`. Nothing matching is not an error.
+
+abay changes and additions:
+- The UPDATE also matches `name`, so it finds its rows through the `(name, id)` primary key on a table shared by many queues. pg-boss matches `id` alone. On PostgreSQL 18 with 200,000 rows over 50 queue names, an UPDATE of one row by `id` alone took 101 index searches through skip scan and read about 340 buffers; with `name` it took one search and about 13 buffers. Before PostgreSQL 18 there is no skip scan, so `id` alone means a sequential scan.
+- `data` is named in the UPDATE only when the call passes data, as `NULLIF(new, 'null'::jsonb)`, so clearing the payload stores SQL NULL, as `Send` stores no payload. pg-boss always names `data` (reading `job.data` back when the key is absent) and stores a jsonb `null`. Not naming it is also what lets the SQL `upsert` run without `SELECT` on `data`.
+- `UpdateOptions.Group` sets the tier with the group, so a group without a tier clears the tier. pg-boss keeps the old tier when the new group has none.
+- The queue name is a bind parameter (D4), and the statement returns `due_in` for the local wake.
+- Go cannot express JavaScript's `undefined` versus `null` per field, so: untyped `nil` data keeps the payload and a value that marshals to `null` clears it; `Heartbeat: Ptr(0)` and `DeadLetter: Ptr("")` clear those columns; `RetryDelayMax` cannot be cleared (pg-boss accepts `null`).
+- A caller's DB runs the loop on that DB as is, with no savepoint. None is needed under READ COMMITTED: the insert's `ON CONFLICT DO NOTHING` has no conflict target and so skips a conflict on any unique index, and the update writes no column of a unique index or of a partial index predicate, so neither statement can raise a unique violation that would abort the caller's transaction. A test holds an uncommitted upserted job in one transaction, runs a conflicting `Upsert` in a caller's transaction, commits the first, and uses the caller's transaction afterwards. Under REPEATABLE READ or SERIALIZABLE the conflicting insert raises 40001, which a savepoint could not fix, because the snapshot still cannot see the other job.
+- The wake-ups in "What wakes a worker".
+- The SQL function `upsert` (D7).
+
 ### What wakes a worker (M2)
 
 Users of pg-boss name polling latency as its main cost: a job waits up to one polling interval before a worker sees it, and a chain of jobs pays that at every step (see `docs/research/go-background-jobs.md` section 9.1). pg-boss 12.41.0 does not wake a local worker on `send`, and its LISTEN/NOTIFY support is off by default. abay keeps polling as the only thing correctness depends on, and adds the wake-ups below on top. None of them changes the schema.
 
 | Wake-up | When | Limits |
 |---|---|---|
-| Local send | `Send`, `Insert` or `Publish` in this process created a job that is due now, on the client's own pool (`Publish` wakes each queue that received a job, or sets its workers' next-due timer for a deferred one) | Not used when the caller passes its own transaction, because abay cannot know when it commits. Those sends rely on the next two rows |
+| Local send | `Send`, `Insert`, `Publish` or `Upsert` in this process created a job that is due now, on the client's own pool (`Publish` wakes each queue that received a job, or sets its workers' next-due timer for a deferred one) | Not used when the caller passes its own transaction, because abay cannot know when it commits. Those sends rely on the next two rows |
 | NOTIFY | Another process, or a caller transaction at commit, inserted into a queue that has `notify` set | A hint only. The payload is ignored beyond the queue name (the payload `schedules:changed` goes to the scheduler instead, see D8), a missed notification costs one polling interval, and the listener reconnects as in the table above |
 | Next-due timer | The last fetch saw a job whose `start_after` is in the future | One timer per worker, re-armed after each fetch (#969) |
 | Local fail, retry, resume | `Fail`, `FailByID`, a worker's fail or a supervisor expiry sweep on the client's own pool failed jobs; or `Retry` or `Resume` there moved jobs back to queued | The statements do not report which jobs were retried at once, retried later or dead lettered, so a fail wakes the queue's workers and those of the queue's dead letter queue (and of a job's own dead letter queue when the job was read with metadata). A worker that then finds nothing due reads the next due time and sets its timer. Not used on a caller's transaction |
@@ -364,11 +400,13 @@ Users of pg-boss name polling latency as its main cost: a job waits up to one po
 | NOTIFY on slot freed (M5a) | `CompleteJobs`, `CancelJobs` and `DeleteJobsByID` send one NOTIFY for their queue, in the same statement, when a settled row frees a slot as above. They are built with the notify CTE only when the client's cached queue has `notify` set, as `InsertJobs` is, so a queue without `notify` runs the statement it ran before plus the `freed` column. The fail statements add the queue of a failed job that was active and had a `group_id` or a `singleton` or `stately` policy to `failNotified`, behind its live `queue.notify` join. A `key_strict_fifo` job still holds its key once failed, so its fail adds nothing | abay addition. A NOTIFY for a slot nobody waits for costs each listening instance one fetch per worker of the queue |
 | Local redrive (M5b) | `Redrive` on the client's own pool re-created jobs in one or more queues | abay addition. Every destination queue's workers wake, since a redriven job is due at once. Not used on a caller's transaction |
 | NOTIFY on redrive (M5b) | The redrive statement sends one NOTIFY per destination queue with `notify` set that received a job due now (`start_after <= job_now()`), joined to the live `queue.notify` as `failNotified` is | abay addition: pg-boss 12.41.0 sends no NOTIFY from `redriveJobs` |
+| Local update and upsert (M5d) | `Upsert` on the client's own pool inserted a job, as `Send` does; or `Update` or `Upsert` there edited jobs, of which one is due now. An edit that leaves every edited job deferred sets the workers' next-due timer for the earliest | abay addition. Not used on a caller's transaction |
+| NOTIFY on update and upsert (M5d) | The update statement sends one NOTIFY for its queue when an edited job can run now (`start_after <= job_now()`), built with the notify CTE only when the client's cached queue has `notify` set, as `InsertJobs` is; an upsert that inserts sends `InsertJobs`'s NOTIFY. The SQL `upsert` reads `notify` from the live queue row | Ported: pg-boss's `updateJob` sends this NOTIFY. As in pg-boss, editing a job that was already due also sends it |
 | NOTIFY on publish (M5c) | The publish statement sends one NOTIFY per subscribed queue with `notify` set that received a job due now, reading `notify` from the queue rows it joined, not from the client's cache as `InsertJobs` does | pg-boss's `publish` calls `send`, which notifies each queue with `notify` set. abay's statement does the same for all queues at once |
 
 A wake-up only makes the worker fetch sooner. It never carries the job, so a duplicate or late wake-up is harmless.
 
-Flows have a second source of delay: the resolver that releases the next step runs on an interval claim (5 seconds by default in pg-boss). Whether abay can shorten that without breaking the shared claim is decided in M5d.
+Flows have a second source of delay: the resolver that releases the next step runs on an interval claim (5 seconds by default in pg-boss). Whether abay can shorten that without breaking the shared claim is decided in M5e.
 
 ### Positioning and documentation duties
 

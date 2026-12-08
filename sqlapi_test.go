@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -750,7 +751,7 @@ func TestSQLAPIDocumented(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc := string(b)
-	for _, k := range append(plans.SendOptionKeys(), plans.SendBatchJobKeys()...) {
+	for _, k := range slices.Concat(plans.SendOptionKeys(), plans.SendBatchJobKeys(), plans.UpsertOptionKeys()) {
 		if !strings.Contains(doc, k) {
 			t.Errorf("doc.go does not document option %s", k)
 		}
@@ -782,14 +783,37 @@ func sqlAPIGrants(s, role string, tables []string) []string {
 	}
 	// publish inserts through the parent job table, whose privileges are the only ones checked, and
 	// reads the subscriptions. Its RETURNING reads name, id and start_after.
-	return append(grants,
+	grants = append(grants,
 		`GRANT EXECUTE ON FUNCTION `+s+`.publish(text, jsonb, jsonb) TO `+role,
 		`GRANT SELECT ON `+s+`.subscription TO `+role,
 		`GRANT INSERT ON `+s+`.job TO `+role,
 		`GRANT SELECT (name) ON `+s+`.job TO `+role,
 		`GRANT SELECT (id) ON `+s+`.job TO `+role,
 		`GRANT SELECT (start_after) ON `+s+`.job TO `+role)
+	// upsert inserts as send does, so it needs send's grants on each table, and its update reads
+	// every column it matches on or keeps (upsertSelectColumns) and writes every column it edits
+	// (upsertUpdateColumns), on the queue's own table.
+	grants = append(grants, `GRANT EXECUTE ON FUNCTION `+s+`.upsert(text, jsonb, jsonb) TO `+role)
+	for _, table := range tables {
+		for _, col := range upsertSelectColumns {
+			grants = append(grants, `GRANT SELECT (`+col+`) ON `+s+`.`+table+` TO `+role)
+		}
+		for _, col := range upsertUpdateColumns {
+			grants = append(grants, `GRANT UPDATE (`+col+`) ON `+s+`.`+table+` TO `+role)
+		}
+	}
+	return grants
 }
+
+// The columns upsert's update reads beyond send's id and start_after, and the columns it writes,
+// as doc.go grants them.
+var (
+	upsertSelectColumns = []string{"name", "state", "singleton_key", "created_on", "priority", "keep_until", "expire_seconds",
+		"deletion_seconds", "retry_limit", "retry_delay", "retry_backoff", "retry_delay_max", "dead_letter", "heartbeat_seconds",
+		"group_id", "group_tier"}
+	upsertUpdateColumns = []string{"data", "priority", "start_after", "keep_until", "expire_seconds", "deletion_seconds",
+		"retry_limit", "retry_delay", "retry_backoff", "retry_delay_max", "dead_letter", "heartbeat_seconds", "group_id", "group_tier"}
+)
 
 // docGrants returns the GRANT statements doc.go documents for the SQL API, for schema s, role and a
 // partitioned queue's table own.
@@ -806,15 +830,16 @@ func docGrants(t *testing.T, s, role, own string) []string {
 			out = append(out, r.Replace("GRANT "+g))
 		}
 	}
-	if len(out) != 10 {
-		t.Fatalf("doc.go documents %d GRANT statements, want 10: %q", len(out), out)
+	if len(out) != 15 {
+		t.Fatalf("doc.go documents %d GRANT statements, want 15: %q", len(out), out)
 	}
 	return out
 }
 
 // The documented grants are enough, and nothing less is: a restricted role calls send and
 // send_batch on a notify queue on the shared table, a partitioned notify queue and a queue with a
-// dead letter queue, throttled and debounced, and publish to all three, with only sqlAPIGrants;
+// dead letter queue, throttled and debounced, publish to all three, and upsert on the first two,
+// inserting and editing by key and by id with every option, with only sqlAPIGrants;
 // without any one of those grants some call fails with insufficient_privilege; and a role with
 // USAGE alone gets a permission error and creates nothing. EXECUTE is revoked from PUBLIC first, so
 // every function the calls need shows up in the grant set.
@@ -879,6 +904,11 @@ func TestSQLAPIPermissions(t *testing.T) {
 	send := `SELECT ` + s + `.send($1, '{"n": 1}', $2::text::jsonb)::text`
 	batch := `SELECT id::text FROM ` + s + `.send_batch($1, '[{"data": {"n": 1}, "singletonKey": "b1"}, {"priority": 2, "singletonKey": "b2"}]') AS id`
 	publish := `SELECT id::text FROM ` + s + `.publish('ev', '{"n": 1}', $1::text::jsonb)`
+	upsert := `SELECT id::text FROM ` + s + `.upsert($1, '{"n": 1}', $2::text::jsonb)`
+	const upsertID = "6f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b"
+	everyOption := `{"singletonKey": "u", "match": "oldest", "priority": 3, "startAfter": 0, "groupId": "g", "groupTier": "t",
+		"deadLetter": "dlq", "retryLimit": 2, "retryDelay": 1, "retryBackoff": true, "retryDelayMax": 9,
+		"expireInSeconds": 60, "retentionSeconds": 600, "deleteAfterSeconds": 0, "heartbeatSeconds": 20}`
 
 	for _, tc := range []struct {
 		queue string
@@ -924,20 +954,45 @@ func TestSQLAPIPermissions(t *testing.T) {
 		t.Errorf("%d jobs, want 25", n)
 	}
 
-	for _, call := range [][]any{{send, "loud", `{}`}, {batch, "loud"}, {publish, `{"singletonKey": "x"}`}} {
+	// upsert inserts, then edits, by key and by id, on the shared table and on a queue's own table.
+	for _, tc := range []struct {
+		queue string
+		opts  string
+	}{
+		{"loud", `{"singletonKey": "u"}`},
+		{"loud", `{"singletonKey": "u"}`},
+		{"loud", everyOption},
+		{"own", `{"singletonKey": "u"}`},
+		{"own", everyOption},
+		{"loud", `{"id": "` + upsertID + `"}`},
+		{"loud", `{"id": "` + upsertID + `", "priority": 1}`},
+	} {
+		if ids, err := as(role, upsert, tc.queue, tc.opts); err != nil || len(ids) != 1 {
+			t.Errorf("upsert %s %s as %s: %v %v", tc.queue, tc.opts, role, ids, err)
+		}
+	}
+	if n := queryInt(t, c, `SELECT count(*) FROM `+s+`.job`); n != 28 {
+		t.Errorf("%d jobs after the upserts, want 28", n)
+	}
+	if n := queryInt(t, c, `SELECT count(*) FROM `+s+`.job WHERE singleton_key = 'u' AND priority = 3 AND group_tier = 't'`); n != 2 {
+		t.Errorf("%d jobs edited with every option, want 2", n)
+	}
+
+	for _, call := range [][]any{{send, "loud", `{}`}, {batch, "loud"}, {publish, `{"singletonKey": "x"}`}, {upsert, "loud", `{"singletonKey": "u"}`}} {
 		_, err := as(bare, call[0].(string), call[1:]...)
 		if sqlState(err) != "42501" {
 			t.Errorf("as %s with USAGE only: want insufficient_privilege, got %v", bare, err)
 		}
 	}
-	if n := queryInt(t, c, `SELECT count(*) FROM `+s+`.job`); n != 25 {
-		t.Errorf("%d jobs after the refused calls, want 25", n)
+	if n := queryInt(t, c, `SELECT count(*) FROM `+s+`.job`); n != 28 {
+		t.Errorf("%d jobs after the refused calls, want 28", n)
 	}
 
 	// Each grant is needed: without it some call fails with insufficient_privilege.
 	calls := [][]any{
 		{send, "loud", `{}`}, {send, "own", `{"singletonKey": "x"}`}, {send, "dead", `{"deadLetter": "dlq"}`},
 		{batch, "loud"}, {batch, "own"}, {publish, `{"singletonKey": "x"}`},
+		{upsert, "loud", everyOption}, {upsert, "own", everyOption},
 	}
 	for _, g := range grants {
 		revoke := strings.Replace(strings.Replace(g, "GRANT ", "REVOKE ", 1), " TO ", " FROM ", 1)

@@ -8,23 +8,25 @@ import (
 	"github.com/dagimg-dot/abay/internal/schema"
 )
 
-// The SQL API (DESIGN D7): <schema>.send, <schema>.send_batch and <schema>.publish, plpgsql
-// functions installed with the schema that create jobs from SQL, for triggers, pg_cron, psql or
-// services in other languages. The insert of send and send_batch is InsertJobs, the statement Go's
-// Send and Insert run, embedded as a format() template: the text is identical except that the
-// target table is spelled %I.%I, filled from the queue's table_name at run time, and every other %
-// is doubled. publish embeds PublishJobs, the statement Go's Publish runs, unchanged, since the
-// tables it names do not vary. The functions validate the options first, from the key table below,
-// then run the statement with EXECUTE ... USING, binding the recordset JSON as $1 and the queue
-// name (the event, for publish) as $2 exactly as Go binds them.
+// The SQL API (DESIGN D7): <schema>.send, <schema>.send_batch, <schema>.publish and
+// <schema>.upsert, plpgsql functions installed with the schema that create jobs from SQL, for
+// triggers, pg_cron, psql or services in other languages. The insert of send and send_batch is
+// InsertJobs, the statement Go's Send and Insert run, embedded as a format() template: the text is
+// identical except that the target table is spelled %I.%I, filled from the queue's table_name at run
+// time, and every other % is doubled. publish embeds PublishJobs, the statement Go's Publish runs,
+// unchanged, since the tables it names do not vary. upsert embeds InsertJobs as send does and
+// UpdateJob as a format() template of its parts (upsertFunction). The functions validate the
+// options first, from the key table below, then run the statement with EXECUTE ... USING, binding
+// the recordset JSON as $1 and the queue name (the event, for publish) as $2 exactly as Go binds
+// them.
 
 func init() { schema.RegisterAPIFunctions(SQLAPIFunctions) }
 
 // SQLSTATEs the SQL API raises.
 const (
-	// SQLStateQueueNotFound is raised by send and send_batch when the queue, or by any function when
-	// a deadLetter queue named in the options, does not exist. It is an abay code in an
-	// implementation-defined class.
+	// SQLStateQueueNotFound is raised by send, send_batch and upsert when the queue, or by any
+	// function when a deadLetter queue named in the options, does not exist. It is an abay code in
+	// an implementation-defined class.
 	SQLStateQueueNotFound = "QB001"
 	// SQLStateInvalidOption is raised for an option key that is unknown, a value of the wrong type
 	// or out of range, a missing required option and a malformed argument. It is PostgreSQL's
@@ -42,6 +44,7 @@ const (
 	kindText
 	kindStartAfter
 	kindDeadLetter
+	kindMatch
 )
 
 // apiKey is one option key of the SQL API and the rule its value must follow. Every key but
@@ -58,6 +61,7 @@ const (
 	apiMaxExpire      = 14 * 24 * 60 * 60
 	apiMinHeartbeat   = 10
 	apiDebounceOption = "singletonNextSlot"
+	apiMatchOption    = "match"
 )
 
 // apiJobKeys are the options every job accepts, in documentation order.
@@ -90,6 +94,19 @@ func batchKeys() []apiKey {
 	return append([]apiKey{{name: "data", kind: kindAny}}, apiJobKeys...)
 }
 
+// upsertKeys are upsert's option keys: every job key but the throttle slot width, which an update
+// does not act on (pg-boss UpdateOptions leaves out singletonSeconds and singletonNextSlot), plus
+// match.
+func upsertKeys() []apiKey {
+	var keys []apiKey
+	for _, k := range apiJobKeys {
+		if k.name != "singletonSeconds" {
+			keys = append(keys, k)
+		}
+	}
+	return append(keys, apiKey{name: apiMatchOption, kind: kindMatch})
+}
+
 func keyNames(keys []apiKey) []string {
 	out := make([]string, len(keys))
 	for i, k := range keys {
@@ -105,11 +122,14 @@ func SendOptionKeys() []string { return keyNames(sendKeys()) }
 // SendBatchJobKeys returns the keys each object of <schema>.send_batch's jobs array accepts.
 func SendBatchJobKeys() []string { return keyNames(batchKeys()) }
 
-// SQLAPIFunctions returns the CREATE OR REPLACE FUNCTION statements of send, send_batch and
-// publish for the configured schema string s, which must have passed schema.ValidateName. The
+// UpsertOptionKeys returns the keys the options object of <schema>.upsert accepts.
+func UpsertOptionKeys() []string { return keyNames(upsertKeys()) }
+
+// SQLAPIFunctions returns the CREATE OR REPLACE FUNCTION statements of send, send_batch, publish
+// and upsert for the configured schema string s, which must have passed schema.ValidateName. The
 // schema package installs them with every schema version.
 func SQLAPIFunctions(s string) []string {
-	return []string{sendFunction(s), sendBatchFunction(s), publishFunction(s)}
+	return []string{sendFunction(s), sendBatchFunction(s), publishFunction(s), upsertFunction(s)}
 }
 
 // apiTableToken stands for the target table while InsertJobs is turned into a format() template.
@@ -121,7 +141,13 @@ const apiInsertTag = "$abay_insert$"
 // apiInsert returns InsertJobs for the queue's table as a dollar-quoted format() template whose two
 // %I take the resolved schema name and the table name, in that order.
 func apiInsert(s string, notify bool) string {
-	sql := InsertJobs(s, InsertJobsOptions{Table: apiTableToken, Notify: notify})
+	return apiInsertWith(s, InsertJobsOptions{Notify: notify})
+}
+
+// apiInsertWith is apiInsert for any InsertJobsOptions; o.Table is ignored.
+func apiInsertWith(s string, o InsertJobsOptions) string {
+	o.Table = apiTableToken
+	sql := InsertJobs(s, o)
 	sql = strings.ReplaceAll(sql, "%", "%%")
 	target := q(s, apiTableToken)
 	if strings.Count(sql, target) != 1 || strings.Contains(sql, apiInsertTag) {
@@ -233,6 +259,11 @@ func apiValidate(s string, keys []apiKey) string {
         END;
       ELSIF v_type <> 'null' THEN
         ` + raiseInvalid(`option `+k.name+` must be a number of seconds, an interval or a timestamp, got %`, value) + `
+      END IF;`)
+		case kindMatch:
+			b.WriteString(`
+      IF v_type <> 'null' AND (v_type <> 'string' OR ` + text + ` NOT IN ('` + MatchNewest + `', '` + MatchOldest + `', '` + MatchAll + `')) THEN
+        ` + raiseInvalid(`option `+k.name+` must be one of `+MatchNewest+`, `+MatchOldest+`, `+MatchAll+`, got %`, value) + `
       END IF;`)
 		case kindDeadLetter:
 			b.WriteString(`

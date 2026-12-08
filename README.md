@@ -16,6 +16,7 @@ abay is pre-release. See [Status](#status).
 - [Group concurrency](#group-concurrency)
 - [Scheduling](#scheduling)
 - [Pub/sub](#pubsub)
+- [Updating and upserting jobs](#updating-and-upserting-jobs)
 - [Creating jobs from SQL](#creating-jobs-from-sql)
 - [Delivery guarantees](#delivery-guarantees)
 - [Latency](#latency)
@@ -434,14 +435,42 @@ for _, job := range res.Jobs {
 - **Wake-ups.** Workers of the queues that received a job wake at once (see [Latency](#latency)).
 - **From SQL.** `abay.publish` does the same from a trigger or any client (see [Creating jobs from SQL](#creating-jobs-from-sql)).
 
+## Updating and upserting jobs
+
+`Update` edits jobs that are still queued. `Upsert` edits them too, and inserts a job when none is queued.
+
+```go
+// Keep one queued job per article, carrying the latest body.
+res, err := abayClient.Upsert(ctx, "article.publish", article{ID: 42, Body: body}, abay.UpdateOptions{
+	SingletonKey: "article-42",
+})
+if err != nil {
+	return err
+}
+// res.Inserted is 1 for the first call; later calls edit that job and report res.Updated.
+
+// Change one option of a job and keep its payload.
+_, err = abayClient.Update(ctx, "article.publish", nil, abay.UpdateOptions{ID: id, Priority: abay.Ptr(5)})
+```
+
+- **Which jobs.** Set exactly one of `ID` and `SingletonKey`. Several queued jobs can share a key, for example on a `PolicyStandard` queue or under throttling. `Match` picks among them by creation time: `MatchNewest` (the default), `MatchOldest` or `MatchAll`.
+- **Only queued jobs.** A job in state `created` or `retry` can be edited. A job already fetched, or finished, is not, and `Update` then returns an empty result, not an error. `Update` never inserts.
+- **Partial edit.** Only the fields you set change: `Priority`, `StartAfter` or `StartAt`, `Group`, `DeadLetter`, `RetryLimit`, `RetryDelay`, `RetryBackoff`, `RetryDelayMax`, `ExpireIn`, `Retention`, `DeleteAfter` and `Heartbeat`. The job's id, state, singleton key and throttle slot never change. `StartAfter: abay.Ptr(time.Duration(0))` makes a deferred job due now. Moving the start time moves the retention deadline with it. `Heartbeat: abay.Ptr(time.Duration(0))` turns heartbeats off, and `DeadLetter: abay.Ptr("")` clears the dead letter queue.
+- **The payload.** `nil` keeps it. Any other value replaces it whole; it is never merged into the stored JSON. A value that marshals to JSON `null`, such as `json.RawMessage("null")`, clears it.
+- **Upsert and concurrency.** `Upsert` updates; if nothing matched it inserts; if the queue refused that insert it updates again (pg-boss #942). Concurrent `Upsert` calls with one `SingletonKey` agree on one job on every policy: one inserts and the others edit that job. This holds between upserts only. A `Send` with the same key still adds a job wherever the policy allows. On a `PolicyKeyStrictFIFO` queue `Upsert` needs `SingletonKey`.
+- **Transactions.** With `UpdateOptions.DB` the change commits with your transaction. An `Upsert` that meets another transaction's new job of the key waits for it and then edits that job, and your transaction stays usable. Under `REPEATABLE READ` or `SERIALIZABLE` it fails with SQLSTATE `40001` instead, for you to retry. On abay's own pool `Upsert` runs in one transaction and retries a `40001` itself, three attempts in all.
+- **Wake-ups.** An `Upsert` that inserts wakes workers as `Send` does. An edit that leaves a job due now wakes them too, and an edit that defers a job sets their next-due timer (see [Latency](#latency)).
+- **From SQL.** `abay.upsert` does the same from a trigger or any client (see [Creating jobs from SQL](#creating-jobs-from-sql)).
+
 ## Creating jobs from SQL
 
-Every abay schema has functions that create jobs with the same statements `Send`, `Insert` and `Publish` run. A trigger, a `pg_cron` entry, `psql`, or a service in another language can use them to enqueue in its own transaction. Use them rather than inserting into the job table: they copy the queue's policy onto the job, inherit the queue's settings, compute throttle slots, skip a job a policy refuses instead of failing the transaction, and send NOTIFY on a notify queue.
+Every abay schema has functions that create jobs with the same statements `Send`, `Insert`, `Publish` and `Upsert` run. A trigger, a `pg_cron` entry, `psql`, or a service in another language can use them to enqueue in its own transaction. Use them rather than inserting into the job table: they copy the queue's policy onto the job, inherit the queue's settings, compute throttle slots, skip a job a policy refuses instead of failing the transaction, and send NOTIFY on a notify queue.
 
 ```sql
 abay.send(queue text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS uuid
 abay.send_batch(queue text, jobs jsonb) RETURNS SETOF uuid
 abay.publish(event text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS TABLE (queue text, id uuid)
+abay.upsert(queue text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS TABLE (id uuid, inserted boolean)
 ```
 
 ```sql
@@ -449,9 +478,10 @@ SELECT abay.send('orders.assign', '{"orderId": 42}');
 SELECT abay.send('orders.assign', '{"orderId": 42}', '{"startAfter": 30, "singletonKey": "42"}');
 SELECT abay.send_batch('orders.assign', '[{"data": {"orderId": 1}}, {"data": {"orderId": 2}, "priority": 5}]');
 SELECT queue, id FROM abay.publish('user.signed-up', '{"userId": 7}');
+SELECT id, inserted FROM abay.upsert('article.publish', '{"articleId": 42}', '{"singletonKey": "article-42"}');
 ```
 
-`send` returns the new job's id, or NULL when a policy, a throttle slot or an existing id refused the job. `send_batch` returns the ids it created, which may be fewer than the jobs and are not in their order. `publish` sends one job to every queue subscribed to the event, as [`Publish`](#pubsub) does, and returns one row per subscribed queue in name order, with `id` NULL where that queue refused the job. An event nobody subscribes to returns no rows. It returns the queue with each id because the `id` option, when given, is the job's id in every queue. The functions live in the configured schema: `myschema.send` for `Schema: "myschema"`.
+`send` returns the new job's id, or NULL when a policy, a throttle slot or an existing id refused the job. `send_batch` returns the ids it created, which may be fewer than the jobs and are not in their order. `publish` sends one job to every queue subscribed to the event, as [`Publish`](#pubsub) does, and returns one row per subscribed queue in name order, with `id` NULL where that queue refused the job. An event nobody subscribes to returns no rows. It returns the queue with each id because the `id` option, when given, is the job's id in every queue. `upsert` does what [`Upsert`](#updating-and-upserting-jobs) does. It returns one row per job it edited, with `inserted` false, or one row for the job it inserted, with `inserted` true. It returns several rows with `match` `"all"`, and none when nothing matched and the queue refused the insert. The functions live in the configured schema: `myschema.send` for `Schema: "myschema"`.
 
 The options object of `send` and `publish`, and each job object of `send_batch`, take these keys. A missing key or a JSON null inherits the queue's setting, then the default. Durations are whole seconds.
 
@@ -474,13 +504,16 @@ The options object of `send` and `publish`, and each job object of `send_batch`,
 | `deleteAfterSeconds` | at least 0; 0 keeps the job forever | `DeleteAfter` |
 | `heartbeatSeconds` | at least 10 | `Heartbeat` |
 | `data` | the payload; `send_batch` job objects only | the `data` argument |
+| `match` | `"newest"` (default), `"oldest"` or `"all"`; `upsert` only, with `singletonKey` | `UpdateOptions.Match` |
+
+`upsert` takes these keys except `singletonSeconds` and `singletonNextSlot`, since an edit keeps the job's throttle slot. Exactly one of `id` and `singletonKey` selects the job; on a `key_strict_fifo` queue it must be `singletonKey`. On an edited job a key that is present is changed, and a missing key or a JSON null leaves the value as it is, so `upsert` cannot clear `deadLetter` or `heartbeatSeconds` the way `Update` can. A `groupId` without `groupTier` clears the tier. A NULL `data` keeps an edited job's payload and inserts none; a JSON `null` clears it.
 
 Errors raise and abort the statement, and with it the caller's transaction:
 
 | SQLSTATE | When |
 |---|---|
 | `QB001` | The queue, or the `deadLetter` queue, does not exist. |
-| `22023` (`invalid_parameter_value`) | An unknown key, a value of the wrong type or out of range, a missing required key, or a malformed argument. The message names the key. For `publish` also an empty event, or no `singletonKey` while a `key_strict_fifo` queue is subscribed; then no queue gets a job. |
+| `22023` (`invalid_parameter_value`) | An unknown key, a value of the wrong type or out of range, a missing required key, or a malformed argument. The message names the key. For `publish` also an empty event, or no `singletonKey` while a `key_strict_fifo` queue is subscribed; then no queue gets a job. For `upsert` also both or neither of `id` and `singletonKey`, or `match` without `singletonKey`. |
 
 A job a policy or throttle refuses never raises.
 
@@ -525,6 +558,18 @@ GRANT SELECT ON abay.subscription TO app;
 GRANT INSERT, SELECT (name, id, start_after) ON abay.job TO app;
 ```
 
+`upsert` needs every grant `send` needs, on each table it upserts into, and the three below. Its update reads the columns it matches on and keeps, and writes the columns it edits, on the queue's own table. A queue with `Partition` needs the same `SELECT` and `UPDATE` on its table. `data` is written but never read, so the role still cannot read other jobs' data. It can change the listed columns of any job in that table directly, as `UPDATE` allows.
+
+```sql
+GRANT EXECUTE ON FUNCTION abay.upsert(text, jsonb, jsonb) TO app;
+GRANT SELECT (name, state, singleton_key, created_on, priority, keep_until, expire_seconds, deletion_seconds,
+              retry_limit, retry_delay, retry_backoff, retry_delay_max, dead_letter, heartbeat_seconds, group_id, group_tier)
+  ON abay.job_common TO app;
+GRANT UPDATE (data, priority, start_after, keep_until, expire_seconds, deletion_seconds,
+              retry_limit, retry_delay, retry_backoff, retry_delay_max, dead_letter, heartbeat_seconds, group_id, group_tier)
+  ON abay.job_common TO app;
+```
+
 Jobs created this way are ordinary jobs, worked by Go workers like any other.
 
 ## Delivery guarantees
@@ -554,6 +599,7 @@ Polling is what correctness depends on: an idle worker fetches every `WorkOption
 | Next-due timer | The worker's last fetch, or a local send, saw a job whose start time is in the future. One timer per worker. |
 | `ResumeQueue` | The queue was resumed after a pause. |
 | Fail, `Retry`, `Resume` | On abay's own pool: `Fail`, `FailByID`, a worker's fail or the supervisor's expiry sweep failed jobs of the queue (the workers of the queue and of its dead letter queue wake), or `Retry` or `Resume` made jobs runnable again. From any process, or your transaction at commit: the same statements send a NOTIFY for a queue with `Notify` set that now holds a job due at once, a retry without delay or a dead letter copy. |
+| `Update`, `Upsert` | An `Upsert` inserted a job, or an `Update` or `Upsert` edited a job, that is due now. On abay's own pool the queue's workers wake, and an edit that defers a job sets their next-due timer. From any process, or your transaction at commit: the statement sends a NOTIFY for a queue with `Notify` set. |
 | `Redrive` | `Redrive` moved jobs back to their queues. On abay's own pool the workers of each of those queues wake. From any process, or your transaction at commit: the statement sends a NOTIFY for each of those queues with `Notify` set. |
 | A slot freed | A job that held a slot another job waits for was completed, cancelled, deleted, failed or expired: a job of a [group](#group-concurrency), or one of a `PolicySingleton`, `PolicyStately` or `PolicyKeyStrictFIFO` queue (a failed `PolicyKeyStrictFIFO` job still holds its key). On abay's own pool the queue's workers wake. From any process, or your transaction at commit: the statement sends a NOTIFY for a queue with `Notify` set. With `LocalGroupConcurrency`, a handler that returns also wakes the other workers of its `Work` call. |
 
@@ -570,6 +616,8 @@ Measured by this project's tests on one development machine against a local data
 | A job held back by a group limit or a singleton key, once the job holding the slot is completed, cancelled, deleted, failed or expired | 1 to 21 ms after the call, in the same process or by NOTIFY from another client |
 | A job moved back by `Redrive` | 4 to 39 ms after the call, in the same process or by NOTIFY from another client |
 | A job `Publish` sent to two subscribed queues, one with its own table | 4 to 29 ms after the call for each queue, in the same process or by NOTIFY from another client |
+| A job `Upsert` inserted, or a deferred job an `Update` or `Upsert` made due now, on the shared table or a queue's own table | 2 to 21 ms after the call, in the same process or by NOTIFY from another client |
+| A job `Upsert` inserted with a 1 second delay, or an `Update` deferred to 1 second from now | picked up 1.00 to 1.02 s after the call |
 | A new 250 ms interval schedule, stored on the lease holder, by another client, or in a transaction | first job 10 to 185 ms after `ScheduleEvery` returned or the transaction committed (at the schedule's next grid instant), with the default 30 second claim interval |
 
 A retry with a delay sends no NOTIFY, because nothing can run yet: a worker woken by the fail in the same process reads the next due time and sets its timer, and other processes' workers find it at their next poll or through their own next-due timer. A dead letter queue named only on the job (`SendOptions.DeadLetter`), and not read back with the job, is not woken in the same process; its NOTIFY (with `Notify` set) or its next poll covers it.
@@ -681,7 +729,7 @@ The machine: an Apple M1 Pro (8 cores: 6 performance, 2 efficiency) with 16 GB o
 What abay has that differs:
 
 - Queue policies (`short`, `singleton`, `stately`, `exclusive`, `key_strict_fifo`) and dead letter queues, with no paid tier. River keeps its dead letter queue, strict per-key ordering (sequences) and durable periodic jobs in River Pro.
-- SQL functions (`abay.send`, `abay.send_batch`, `abay.publish`) that create jobs correctly from triggers, `pg_cron` or any language.
+- SQL functions (`abay.send`, `abay.send_batch`, `abay.publish`, `abay.upsert`) that create jobs correctly from triggers, `pg_cron` or any language.
 - `Publish` sends to every subscribed queue in one statement, so the jobs commit together.
 - Schedules stored in the database, including interval schedules down to 100 ms, and `Leader` for in-process loops on one instance.
 - Wake-ups on local sends, NOTIFY and the next due time, so most jobs do not wait for a polling interval.

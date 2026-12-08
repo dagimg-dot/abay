@@ -98,17 +98,30 @@
 // a caller's transaction with SendOptions.DB). An event nobody subscribes to creates nothing and is
 // not an error.
 //
+// # Updating and upserting jobs
+//
+//	res, err := abayClient.Update(ctx, "article", article, abay.UpdateOptions{SingletonKey: "article-42"})
+//	up, err := abayClient.Upsert(ctx, "article", article, abay.UpdateOptions{SingletonKey: "article-42"})
+//
+// Update edits queued (created or retry) jobs in place, selected by UpdateOptions.ID or by
+// SingletonKey and Match, and changes only the fields set: the payload is replaced whole when data
+// is not nil, and the job's id, state, singleton key and throttle slot never change. A job already
+// fetched is not edited. Upsert edits the same way and inserts a job when nothing matched; when that
+// insert loses a race to a concurrent Upsert of the same key it edits that job instead, so
+// concurrent Upserts of one key agree on one job.
+//
 // # Sending jobs from SQL
 //
-// Every schema has functions that create jobs with the same statements Send, Insert and Publish
-// run, so a trigger, a pg_cron entry, psql or a service in another language can enqueue in its own
-// transaction. Use them rather than inserting into the job table: they copy the queue's policy
+// Every schema has functions that create jobs with the same statements Send, Insert, Publish and
+// Upsert run, so a trigger, a pg_cron entry, psql or a service in another language can enqueue in
+// its own transaction. Use them rather than inserting into the job table: they copy the queue's policy
 // onto the job, inherit the queue's settings, compute throttle slots, skip a job a policy refuses
 // instead of failing the transaction, and send NOTIFY on a notify queue.
 //
 //	abay.send(queue text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS uuid
 //	abay.send_batch(queue text, jobs jsonb) RETURNS SETOF uuid
 //	abay.publish(event text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS TABLE (queue text, id uuid)
+//	abay.upsert(queue text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS TABLE (id uuid, inserted boolean)
 //
 // send returns the new job's id, or NULL when the queue's policy, a throttle slot or an existing id
 // refused the job, which is when Send returns "". send_batch takes a JSON array of job objects and
@@ -116,13 +129,16 @@
 // Insert returns them. publish sends one job to every queue subscribed to event, as Publish does,
 // and returns one row per subscribed queue in name order, with id NULL where that queue refused the
 // job; an event nobody subscribes to returns no rows. It returns the queue with each id because the
-// id option, when given, is the job's id in every queue. The schema name is the configured one:
-// myschema.send for Schema "myschema".
+// id option, when given, is the job's id in every queue. upsert does what Upsert does and returns
+// one row per job it edited (inserted false) or the one job it inserted (inserted true); several
+// rows with match "all", none when nothing matched and the queue refused the insert. The schema name
+// is the configured one: myschema.send for Schema "myschema".
 //
 //	SELECT abay.send('orders.assign', '{"orderId": 42}');
 //	SELECT abay.send('orders.assign', '{"orderId": 42}', '{"startAfter": 30, "singletonKey": "42"}');
 //	SELECT abay.send_batch('orders.assign', '[{"data": {"orderId": 1}}, {"data": {"orderId": 2}, "priority": 5}]');
 //	SELECT queue, id FROM abay.publish('user.signed-up', '{"userId": 7}');
+//	SELECT id, inserted FROM abay.upsert('article', '{"articleId": 42}', '{"singletonKey": "article-42"}');
 //
 // The options object of send and publish, and each job object of send_batch, takes these keys. A
 // missing key or a JSON null inherits the queue's setting, then the default, as SendOptions does.
@@ -148,14 +164,23 @@
 // The options of send and publish also take singletonNextSlot (true or false): with
 // singletonSeconds, a job its slot refuses is sent once more into the next slot, deferred to that
 // slot's start, as SendDebounced does. Each send_batch job object also takes data, the job's
-// payload; send and publish take the payload as their data argument instead.
+// payload; send, publish and upsert take the payload as their data argument instead.
+//
+// upsert takes the keys above but singletonSeconds and singletonNextSlot, since an edit keeps the
+// job's throttle slot, plus match ("newest", the default, "oldest" or "all", as UpdateOptions.Match).
+// Exactly one of id and singletonKey selects the job; on a key_strict_fifo queue it must be
+// singletonKey. A key that is present is changed on an edited job and a missing key or JSON null
+// leaves it, so upsert cannot clear deadLetter or heartbeatSeconds as Update can. A groupId without
+// groupTier clears the tier. data NULL keeps an edited job's payload and inserts none; JSON null
+// clears it.
 //
 // Errors raise and abort the statement, and with it the caller's transaction. A queue, or a
 // deadLetter queue, that does not exist raises SQLSTATE QB001. An unknown key, a value of the wrong
 // type or out of range, a missing required key or a malformed argument raises SQLSTATE 22023
 // (invalid_parameter_value) with the key in the message, as does an empty event for publish, or a
 // publish without singletonKey to an event a key_strict_fifo queue subscribes to (then no queue
-// gets a job). A job a policy or throttle refuses never raises.
+// gets a job), and an upsert with both or neither of id and singletonKey, or match without
+// singletonKey. A job a policy or throttle refuses never raises.
 //
 // The functions are SECURITY INVOKER, so they run with the caller's privileges. This is the minimal
 // set a role needs to call send and send_batch, here for schema abay and role app (each grant is
@@ -185,6 +210,18 @@
 //	GRANT EXECUTE ON FUNCTION abay.publish(text, jsonb, jsonb) TO app;
 //	GRANT SELECT ON abay.subscription TO app;
 //	GRANT INSERT, SELECT (name, id, start_after) ON abay.job TO app;
+//
+// upsert needs every grant send needs, on each table it upserts into, and these. Its update reads
+// the columns it matches on and keeps and writes the columns it edits, on the queue's own table, so
+// a queue with Partition needs the same SELECT and UPDATE on its table. data is written, never read,
+// so the role still cannot read other jobs' data; it can change the listed columns of any job of
+// that table directly, as UPDATE allows:
+//
+//	GRANT EXECUTE ON FUNCTION abay.upsert(text, jsonb, jsonb) TO app;
+//	GRANT SELECT (name, state, singleton_key, created_on, priority, keep_until, expire_seconds, deletion_seconds, retry_limit, retry_delay, retry_backoff, retry_delay_max, dead_letter, heartbeat_seconds, group_id, group_tier) ON abay.job_common TO app;
+//	GRANT UPDATE (data, priority, start_after, keep_until, expire_seconds, deletion_seconds, retry_limit, retry_delay, retry_backoff, retry_delay_max, dead_letter, heartbeat_seconds, group_id, group_tier) ON abay.job_common TO app;
+//	GRANT SELECT (name, state, singleton_key, created_on, priority, keep_until, expire_seconds, deletion_seconds, retry_limit, retry_delay, retry_backoff, retry_delay_max, dead_letter, heartbeat_seconds, group_id, group_tier) ON abay.<table_name> TO app;
+//	GRANT UPDATE (data, priority, start_after, keep_until, expire_seconds, deletion_seconds, retry_limit, retry_delay, retry_backoff, retry_delay_max, dead_letter, heartbeat_seconds, group_id, group_tier) ON abay.<table_name> TO app;
 //
 // The functions run in the caller's transaction, so a job sent from a trigger commits or rolls
 // back with the row that fired it:

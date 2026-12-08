@@ -19,8 +19,8 @@ const schemaToken = "${schema}"
 // Version is the abay schema version this release installs and runs on. abay numbers its own
 // versions, starting at 1: version 1 is the layout copied from pg-boss schema 48 with 'every' added
 // to schedule.kind, the leader table of Client.Leader, plus the SQL API functions send,
-// send_batch and publish. Raising it requires a step in migrations from the previous version and
-// the matching edit to testdata/schema.json.
+// send_batch, publish and upsert. Raising it requires a step in migrations from the previous
+// version and the matching edit to testdata/schema.json.
 const Version = 1
 
 func createSchemaSQL() string {

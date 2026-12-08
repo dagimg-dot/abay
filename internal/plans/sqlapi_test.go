@@ -11,7 +11,7 @@ import (
 func TestSQLAPIEmbedsInsertJobs(t *testing.T) {
 	for _, s := range []string{"abay", `"My-Schema"`} {
 		fns := SQLAPIFunctions(s)
-		if len(fns) != 3 {
+		if len(fns) != 4 {
 			t.Fatalf("%s: %d functions", s, len(fns))
 		}
 		for _, notify := range []bool{false, true} {
@@ -30,13 +30,57 @@ func TestSQLAPIEmbedsInsertJobs(t *testing.T) {
 				t.Errorf("%s: publish does not embed PublishJobs (debounce=%v)", s, debounce)
 			}
 		}
+		// upsert embeds InsertJobs with and without upsert_by_key, both notify variants.
+		for _, notify := range []bool{false, true} {
+			for _, byKey := range []bool{false, true} {
+				want := InsertJobs(s, InsertJobsOptions{Table: "T", Notify: notify, UpsertByKey: byKey})
+				want = strings.Replace(strings.ReplaceAll(want, "%", "%%"), q(s, "T"), "%I.%I", 1)
+				if !strings.Contains(fns[3], apiInsertTag+want+apiInsertTag) {
+					t.Errorf("%s: upsert does not embed InsertJobs (notify=%v, upsertByKey=%v)", s, notify, byKey)
+				}
+			}
+		}
 		if !strings.Contains(fns[0], "FUNCTION "+s+".send(") || !strings.Contains(fns[1], "FUNCTION "+s+".send_batch(") ||
-			!strings.Contains(fns[2], "FUNCTION "+s+".publish(") {
+			!strings.Contains(fns[2], "FUNCTION "+s+".publish(") || !strings.Contains(fns[3], "FUNCTION "+s+".upsert(") {
 			t.Errorf("%s: functions are not created in the schema", s)
 		}
 		for _, fn := range fns {
 			if !strings.Contains(fn, "SECURITY INVOKER") || strings.Contains(fn, "SECURITY DEFINER") {
 				t.Errorf("%s: functions must be SECURITY INVOKER", s)
+			}
+		}
+	}
+}
+
+// The upsert function's update is UpdateJob: its format() template filled with each variant's parts,
+// as the function fills it, gives UpdateJob's text, and the function holds every part.
+func TestSQLAPIEmbedsUpdateJob(t *testing.T) {
+	for _, s := range []string{"abay", `"My-Schema"`} {
+		fn := upsertFunction(s)
+		tmpl := apiUpdate(s)
+		if !strings.Contains(fn, tmpl) {
+			t.Fatalf("%s: upsert does not hold the update template", s)
+		}
+		tmpl = strings.TrimSuffix(strings.TrimPrefix(tmpl, apiUpdateTag), apiUpdateTag)
+		for _, tc := range []struct {
+			byKey bool
+			match string
+		}{{false, ""}, {true, MatchNewest}, {true, MatchOldest}, {true, MatchAll}} {
+			for _, data := range []bool{false, true} {
+				for _, notify := range []bool{false, true} {
+					target, set, tail := updateTarget(tc.byKey, tc.match), updateData(data), updateTail(s, notify)
+					// format(): %1$I.%2$I is the table, %N$s a part, %% a percent sign.
+					got := strings.NewReplacer(apiUpdateFormats, q(s, "T"), "%3$s", target, "%4$s", set, "%5$s", tail, "%%", "%").Replace(tmpl)
+					want := UpdateJob(s, UpdateJobOptions{Table: "T", ByKey: tc.byKey, Match: tc.match, Data: data, Notify: notify})
+					if got != want {
+						t.Errorf("%s %+v data=%v notify=%v: the template does not give UpdateJob\ngot:  %s\nwant: %s", s, tc, data, notify, got, want)
+					}
+					for _, part := range []string{target, set, tail} {
+						if part != "" && !strings.Contains(fn, apiPartTag+part+apiPartTag) {
+							t.Errorf("%s: upsert does not hold the part %q", s, part)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -66,6 +110,21 @@ func TestSQLAPIKeysAreRecordsetColumns(t *testing.T) {
 	}
 	if seen["data"] || !seen[apiDebounceOption] {
 		t.Error("send takes data as an argument and singletonNextSlot as an option")
+	}
+	// upsert takes every key an update acts on, plus match, and no throttle slot.
+	for _, k := range UpsertOptionKeys() {
+		if k == apiMatchOption {
+			continue
+		}
+		re := regexp.MustCompile(`(^|\s)"?` + regexp.QuoteMeta(k) + `"? `)
+		if !re.MatchString(cols) {
+			t.Errorf("upsert option %s is not a recordset column", k)
+		}
+	}
+	upsert := " " + strings.Join(UpsertOptionKeys(), " ") + " "
+	if strings.Contains(upsert, " singletonSeconds ") || strings.Contains(upsert, " "+apiDebounceOption+" ") ||
+		!strings.Contains(upsert, " "+apiMatchOption+" ") || !strings.Contains(upsert, " singletonKey ") {
+		t.Errorf("upsert keys: %s", upsert)
 	}
 	batch := strings.Join(SendBatchJobKeys(), " ")
 	if !strings.Contains(batch, "data") || strings.Contains(batch, apiDebounceOption) {
