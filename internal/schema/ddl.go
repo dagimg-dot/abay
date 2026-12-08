@@ -19,8 +19,10 @@ const schemaToken = "${schema}"
 // Version is the abay schema version this release installs and runs on. abay numbers its own
 // versions, starting at 1: version 1 is the layout copied from pg-boss schema 48 with 'every' added
 // to schedule.kind, the leader table of Client.Leader, plus the SQL API functions send,
-// send_batch, publish and upsert. Raising it requires a step in migrations from the previous
-// version and the matching edit to testdata/schema.json.
+// send_batch, publish and upsert. It leaves out pg-boss's background async migrations (BAM): the
+// bam table, the job_table_run_async function that fills it, and the version.bam_on claim column.
+// Raising it requires a step in migrations from the previous version and the matching edit to
+// testdata/schema.json.
 const Version = 1
 
 func createSchemaSQL() string {
@@ -59,7 +61,6 @@ func createTableVersion() string {
     CREATE TABLE ${schema}.version (
       version int primary key,
       cron_on timestamp with time zone,
-      bam_on timestamp with time zone,
       flow_on timestamp with time zone,
       reindex_on timestamp with time zone,
       monitor_backoff_on timestamp with time zone
@@ -154,26 +155,6 @@ func createTableSubscription() string {
       created_on timestamp with time zone not null default now(),
       updated_on timestamp with time zone not null default now(),
       PRIMARY KEY(event, name)
-    )
-  `
-}
-
-// bam.created_on defaults to clock_timestamp() so several enqueues in one transaction keep their
-// order. abay never writes this table; it is carried over from the copied layout.
-func createTableBam() string {
-	return `
-    CREATE TABLE ${schema}.bam (
-      id uuid PRIMARY KEY default gen_random_uuid(),
-      name text NOT NULL,
-      version int NOT NULL,
-      status text NOT NULL DEFAULT 'pending',
-      queue text,
-      table_name text NOT NULL,
-      command text NOT NULL,
-      error text,
-      created_on timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-      started_on timestamp with time zone,
-      completed_on timestamp with time zone
     )
   `
 }
@@ -287,53 +268,6 @@ func jobTableRunFunction() string {
       LOOP
         EXECUTE ${schema}.job_table_format(command, tbl.table_name);
       END LOOP;
-    END;
-    $$
-    LANGUAGE plpgsql;
-  `
-}
-
-func jobTableRunAsyncFunction() string {
-	return `
-    CREATE FUNCTION ${schema}.job_table_run_async(command_name text, version int, command text, tbl_name text DEFAULT NULL, queue_name text DEFAULT NULL)
-    RETURNS VOID AS
-    $$
-    BEGIN
-      IF queue_name IS NOT NULL THEN
-        SELECT table_name INTO tbl_name FROM ${schema}.queue WHERE name = queue_name;
-      END IF;
-
-      IF tbl_name IS NOT NULL THEN
-        INSERT INTO ${schema}.bam (name, version, status, queue, table_name, command)
-        VALUES (
-          command_name,
-          version,
-          'pending',
-          queue_name,
-          tbl_name,
-          ${schema}.job_table_format(command, tbl_name)
-        );
-        RETURN;
-      END IF;
-
-      INSERT INTO ${schema}.bam (name, version, status, queue, table_name, command)
-      SELECT
-        command_name,
-        version,
-        'pending',
-        NULL,
-        'job_common',
-        ${schema}.job_table_format(command, 'job_common')
-      UNION ALL
-      SELECT
-        command_name,
-        version,
-        'pending',
-        queue.name,
-        queue.table_name,
-        ${schema}.job_table_format(command, queue.table_name)
-      FROM ${schema}.queue
-      WHERE partition = true;
     END;
     $$
     LANGUAGE plpgsql;
@@ -743,11 +677,9 @@ func installStatements(schema string, createSchema bool) ([]string, error) {
 		createTableQueue(),
 		createTableSchedule(),
 		createTableSubscription(),
-		createTableBam(),
 
 		jobTableFormatFunction(),
 		jobTableRunFunction(),
-		jobTableRunAsyncFunction(),
 
 		createTableJob(),
 		createPrimaryKeyJob(),

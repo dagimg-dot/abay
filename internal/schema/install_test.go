@@ -40,6 +40,45 @@ func TestEnsureFreshInstall(t *testing.T) {
 	}
 }
 
+// A fresh install carries nothing of pg-boss's background async migrations (BAM): no bam table, no
+// job_table_run_async function that fills it, and no version.bam_on claim column.
+func TestInstallHasNoBam(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pool := testdb.Pool(t, 4)
+	schema := testdb.Schema(t)
+	if _, err := Install(ctx, pool, schema, true); err != nil {
+		t.Fatal(err)
+	}
+	var objects []string
+	rows, err := pool.Query(ctx, `
+    SELECT 'table ' || c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = $1 AND c.relname = 'bam'
+    UNION ALL
+    SELECT 'function ' || p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = $1 AND p.proname = 'job_table_run_async'
+    UNION ALL
+    SELECT 'column version.' || a.attname FROM pg_attribute a
+    JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = $1 AND c.relname = 'version' AND a.attname = 'bam_on' AND NOT a.attisdropped`, Resolve(schema))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var o string
+		if err := rows.Scan(&o); err != nil {
+			t.Fatal(err)
+		}
+		objects = append(objects, o)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(objects) != 0 {
+		t.Fatalf("a fresh install has BAM objects: %v", objects)
+	}
+}
+
 func TestEnsureCheckOnlyRefusesMissingSchema(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

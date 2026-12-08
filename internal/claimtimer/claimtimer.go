@@ -46,7 +46,7 @@
 // on every round. If A stops after its claim at t=120, B's attempt at t=181 finds the row 61s old
 // and wins: the deployment's passes stay one interval and a beat apart.
 //
-// The supervisor, flow resolver and BAM poll call Anchor whatever the outcome. Instance B there
+// The supervisor and flow resolver call Anchor whatever the outcome. Instance B there
 // tries next at t=67, then t=127, and so on. Measured from its own refusal, a loser can trail the
 // row by up to one interval, which is why pg-boss uses the age only for cron.
 package claimtimer

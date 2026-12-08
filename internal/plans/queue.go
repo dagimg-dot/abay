@@ -194,8 +194,8 @@ func DeadLetterReferrer(s string) string {
 //     one of them, so it can never be part of a deadlock; the caller retries on lock_not_available.
 //  3. DeleteQueueCall runs the installed delete_queue(), which drops the table or deletes the rows
 //     left in job_common, then the queue row.
-//  4. For a queue with its own table, DeleteQueueBam removes its BAM commands that have not
-//     completed, which would otherwise run against the dropped table.
+//
+// pg-boss also deletes the dropped table's unfinished BAM commands. abay has no bam table.
 
 // DeleteQueueTarget reads a queue's table and partition flag. $1 is the queue name.
 func DeleteQueueTarget(s string) string {
@@ -221,11 +221,6 @@ func LockQueueTables(s, table string) string {
 // DeleteQueueCall calls the installed delete_queue(). $1 is the queue name.
 func DeleteQueueCall(s string) string {
 	return `SELECT ` + q(s, "delete_queue") + `($1)`
-}
-
-// DeleteQueueBam removes the unfinished BAM commands of a dropped table. $1 is the table name.
-func DeleteQueueBam(s string) string {
-	return `DELETE FROM ` + q(s, "bam") + ` WHERE table_name = $1 AND status <> 'completed'`
 }
 
 // DeleteAllJobs is one batch of deleting every job of one queue from table. See deleteJobsBatch.

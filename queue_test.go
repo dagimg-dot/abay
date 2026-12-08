@@ -471,12 +471,6 @@ func TestDeleteQueuePartitioned(t *testing.T) {
 	mustCreate(t, c, "q", QueueOptions{Partition: true, Policy: PolicyKeyStrictFIFO})
 	table := mustGet(t, c, "q").Table
 	insertJobsKeyed(t, c, "q", 5)
-	rt := c.rt.Load()
-	if _, err := rt.pool.Exec(ctx, `INSERT INTO `+c.Schema()+`.bam (name, version, status, queue, table_name, command)
-		VALUES ('a', 48, 'pending', 'q', $1, 'x'), ('b', 48, 'failed', 'q', $1, 'x'), ('c', 48, 'completed', 'q', $1, 'x'),
-		       ('d', 48, 'pending', 'other', 'job_common', 'x')`, table); err != nil {
-		t.Fatal(err)
-	}
 
 	if err := c.DeleteQueue(ctx, "q"); err != nil {
 		t.Fatal(err)
@@ -486,12 +480,6 @@ func TestDeleteQueuePartitioned(t *testing.T) {
 	}
 	if q, _ := c.GetQueue(ctx, "q"); q != nil {
 		t.Error("queue row not deleted")
-	}
-	if n := queryInt(t, c, `SELECT count(*) FROM `+c.Schema()+`.bam WHERE table_name = $1 AND status <> 'completed'`, table); n != 0 {
-		t.Errorf("%d unfinished bam commands left for the dropped table", n)
-	}
-	if n := queryInt(t, c, `SELECT count(*) FROM `+c.Schema()+`.bam`); n != 2 {
-		t.Errorf("bam rows left %d, want the completed one and the other table's", n)
 	}
 
 	// Recreated in the shared table, it uses job_common.

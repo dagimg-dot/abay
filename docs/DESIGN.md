@@ -36,11 +36,11 @@ Why start from pg-boss's layout and SQL instead of a new design:
 - pg-boss's issue tracker and release notes stay useful as a source of bugs to check for and fixes to port, even with no compatibility promise.
 
 Costs, accepted:
-- abay carries a table it does not use yet (`bam`). It costs nothing at rest. The `instance` table is used by the instance registry since M6c, and the `warning` table by warning persistence since M6c.
-- Some of them can be dropped now that abay owns the schema (`bam` is the first candidate). That is done in a numbered migration, not ad hoc.
+- abay carried pg-boss's background async migrations (BAM) unused: the `bam` table, the `job_table_run_async` function that fills it, and the `version.bam_on` claim column. They were dropped from schema version 1 before its release, so the drop needed no migration. `DeleteQueue` skips pg-boss's step that deletes a dropped table's unfinished `bam` rows. The `instance` table is used by the instance registry since M6c, and the `warning` table by warning persistence since M6c.
+- Once version 1 is released, a copied object abay stops using is dropped in a numbered migration, not ad hoc.
 
 Schema versions and migrations:
-- abay numbers its own schema versions, starting at 1. Version 1 is the pg-boss 48 layout, `'every'` as a schedule kind, and the D7 functions, with `instance.go_version` where pg-boss has `node_version` (changed in M6c, before any release).
+- abay numbers its own schema versions, starting at 1. Version 1 is the pg-boss 48 layout, `'every'` as a schedule kind, and the D7 functions, with `instance.go_version` where pg-boss has `node_version` (changed in M6c, before any release) and without BAM (dropped before any release).
 - abay owns its migrations: `Start` installs on an empty database and upgrades an older abay schema step by step under the install advisory lock. A schema newer than the binary knows is refused with a clear error, because abay's own later versions are not guaranteed to be additive.
 - abay calls the functions installed in the database (`create_queue`, `delete_queue`, `job_now`) and never inlines their bodies, so a queue partition always gets the indexes of the installed version.
 - At start, abay warns about expected indexes that are missing or not yet valid.

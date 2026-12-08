@@ -697,15 +697,8 @@ func (c *Client) deleteQueueTx(ctx context.Context, tx pgx.Tx, name string) erro
 			}
 		}
 	}
-	if _, err := tx.Exec(ctx, plans.DeleteQueueCall(s), name); err != nil {
-		return err
-	}
-	if partition {
-		if _, err := tx.Exec(ctx, plans.DeleteQueueBam(s), table); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := tx.Exec(ctx, plans.DeleteQueueCall(s), name)
+	return err
 }
 
 func (c *Client) batchSize() int {
