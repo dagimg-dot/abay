@@ -637,6 +637,17 @@ func (w *stressWorld) txSend(c *Client, rng *mrand.Rand, q *stressQueue, rollbac
 		opts := sendOptions(ji)
 		opts.DB = tx
 		id, err := c.Send(bg, q.name, ji.Data, opts)
+		if err != nil && pgdb.SQLState(err) == pgdb.CodeDeadlockDetected {
+			// Two transactions that each send to two keys of a policy queue, in opposite orders,
+			// wait on each other's uncommitted index entries, and PostgreSQL aborts one. That is
+			// the caller's transaction; nothing of it commits.
+			_ = tx.Rollback(bg)
+			w.ledger.mu.Lock()
+			w.ledger.rolledBack = append(w.ledger.rolledBack, ids...)
+			w.ledger.counts["tx_deadlocks"]++
+			w.ledger.mu.Unlock()
+			return
+		}
 		if err != nil {
 			w.ledger.problem("tx send %s: %v", q.name, err)
 			return
