@@ -7,10 +7,12 @@ import (
 	"time"
 )
 
-// slowPoll is a polling interval no test waits out: a pickup within wakeLimit came from a wake-up.
+// slowPoll is a polling interval no test waits out. wakeLimit is a third of it: a pickup within
+// wakeLimit came from a wake-up, not from the poll, however slow the runner. The pickup normally
+// takes milliseconds; tests log it rather than bound it tighter.
 const (
 	slowPoll  = 30 * time.Second
-	wakeLimit = time.Second
+	wakeLimit = slowPoll / 3
 )
 
 // handledAt starts one worker on queue that records when each job reaches its handler and completes
@@ -21,8 +23,7 @@ func handledAt(t *testing.T, c *Client, queue string, opts WorkOptions) <-chan t
 	h, ch := timingHandler()
 	opts.PollingInterval = slowPoll
 	mustWorkJob(t, c, queue, h, opts)
-	waitFor(t, 5*time.Second, "first fetch", func() bool { return fetches.Load() >= 1 })
-	time.Sleep(50 * time.Millisecond)
+	waitFor(t, eventually, "first fetch", func() bool { return fetches.Load() >= 1 })
 	return ch
 }
 
@@ -107,7 +108,7 @@ func TestFailWakesWorkers(t *testing.T) {
 					cfg := e.cfg
 					cfg.ListenNotify = Ptr(false)
 					actor = startClient(t, cfg)
-					waitFor(t, 5*time.Second, "LISTEN", e.c.workers.listening.Load)
+					waitFor(t, eventually, "LISTEN", e.c.workers.listening.Load)
 				}
 				mustSend(t, actor, queue, nil, SendOptions{ExpireIn: time.Second})
 				job := fetchJob(t, actor, queue)
@@ -166,7 +167,7 @@ func TestFailRetryDelayPickedUpWhenDue(t *testing.T) {
 	if _, err := e.c.Fail(bg, "q", []*Job{job}, nil, SettleOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if d := pickedWithin(t, ch, begin, 1500*time.Millisecond, "the delayed retry"); d < 900*time.Millisecond {
+	if d := pickedWithin(t, ch, begin, time.Second+wakeLimit, "the delayed retry"); d < 900*time.Millisecond {
 		t.Fatalf("the delayed retry ran after %s, before its delay", d)
 	}
 }

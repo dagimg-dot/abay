@@ -172,7 +172,7 @@ func TestInstanceHeartbeat(t *testing.T) {
 	mustSend(t, c, "q", nil, SendOptions{})
 
 	var in Instance
-	waitFor(t, 10*time.Second, "a heartbeat recording the finished batch", func() bool {
+	waitFor(t, eventually, "a heartbeat recording the finished batch", func() bool {
 		in = onlyInstance(t, c)
 		return len(in.Workers) == 1 && in.Workers[0].LastJobEndedOn != nil
 	})
@@ -221,7 +221,7 @@ func TestInstanceRowRestored(t *testing.T) {
 	execSQL(t, c, `DELETE FROM `+cfg.Schema+`.instance`)
 	reader := testdb.Pool(t, 1)
 	var row regRow
-	waitFor(t, 5*time.Second, "the row back", func() bool {
+	waitFor(t, eventually, "the row back", func() bool {
 		var ok bool
 		row, ok = readReg(t, reader, cfg.Schema, registered.ID)
 		return ok
@@ -254,13 +254,13 @@ func TestInstanceHeartbeatFailureRecovers(t *testing.T) {
 		}
 		return false
 	}
-	waitFor(t, 5*time.Second, "a failed heartbeat reported", failed)
+	waitFor(t, eventually, "a failed heartbeat reported", failed)
 	var before time.Time
 	if err := reader.QueryRow(bg, `SELECT heartbeat_on FROM `+cfg.Schema+`.instance_gone WHERE id = $1`, id).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
 	execSQL(t, c, `ALTER TABLE `+cfg.Schema+`.instance_gone RENAME TO instance`)
-	waitFor(t, 5*time.Second, "a heartbeat after the failure", func() bool {
+	waitFor(t, eventually, "a heartbeat after the failure", func() bool {
 		r, ok := readReg(t, reader, cfg.Schema, id)
 		return ok && r.heartbeatOn.After(before)
 	})
@@ -554,7 +554,7 @@ func TestInstanceCrashRestarts(t *testing.T) {
 			t.Fatalf("%d crash restarts before the row went quiet", n)
 		}
 		reader := testdb.Pool(t, 1)
-		waitFor(t, 10*time.Second, "the recount", func() bool {
+		waitFor(t, eventually, "the recount", func() bool {
 			var n int
 			if err := reader.QueryRow(bg, `SELECT crash_restarts FROM `+cfg.Schema+`.instance WHERE id = $1`, c.InstanceID()).Scan(&n); err != nil {
 				t.Fatal(err)
@@ -634,14 +634,14 @@ func TestInstanceWarningData(t *testing.T) {
 	cfg.ListenNotify = nil
 	cfg.OnWarning = rec.onWarning
 	c := startClient(t, cfg)
-	waitFor(t, 10*time.Second, "LISTEN established", c.workers.listening.Load)
+	waitFor(t, eventually, "LISTEN established", c.workers.listening.Load)
 	killed := queryInt(t, c, `SELECT count(pg_terminate_backend(pid))::int FROM pg_stat_activity
 		WHERE application_name = $1 AND pid <> pg_backend_pid()
 		  AND (query ILIKE 'listen %' OR query ILIKE '%pg_listening_channels%')`, "abay:"+c.InstanceID()[:8])
 	if killed != 1 {
 		t.Fatalf("terminated %d listener backends, want 1", killed)
 	}
-	waitFor(t, 10*time.Second, "the listener warning", func() bool {
+	waitFor(t, eventually, "the listener warning", func() bool {
 		return len(rec.warningsOf(WarningListenNotifyUnavailable)) > 0
 	})
 	if w := rec.warningsOf(WarningListenNotifyUnavailable)[0]; w.Data["instance"] != c.InstanceID() {

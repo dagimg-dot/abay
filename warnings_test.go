@@ -83,7 +83,7 @@ func stored(t *testing.T, pool *pgxpool.Pool, schema, typ string) []storedWarnin
 func waitStored(t *testing.T, pool *pgxpool.Pool, schema, typ string, n int) []storedWarning {
 	t.Helper()
 	var rows []storedWarning
-	waitFor(t, 15*time.Second, "stored "+typ+" warnings", func() bool {
+	waitFor(t, eventually, "stored "+typ+" warnings", func() bool {
 		rows = stored(t, pool, schema, typ)
 		return len(rows) >= n
 	})
@@ -386,7 +386,7 @@ func TestWarningSourcesPersist(t *testing.T) {
 	t.Run("listen notify unavailable", func(t *testing.T) {
 		t.Parallel()
 		e := newPersistEnv(t, func(cfg *Config) { cfg.ListenNotify = nil })
-		waitFor(t, 10*time.Second, "LISTEN established", e.c.workers.listening.Load)
+		waitFor(t, eventually, "LISTEN established", e.c.workers.listening.Load)
 		killed := queryInt(t, e.c, `SELECT count(pg_terminate_backend(pid))::int FROM pg_stat_activity
 			WHERE application_name = $1 AND pid <> pg_backend_pid()
 			  AND (query ILIKE 'listen %' OR query ILIKE '%pg_listening_channels%')`, "abay:"+e.c.InstanceID()[:8])
@@ -467,7 +467,7 @@ func churnCommon(t *testing.T, c *Client) {
 		t.Fatal(err)
 	}
 	want := before + 100 + int(tag.RowsAffected())
-	waitFor(t, 15*time.Second, "the churn in pg_stat_user_tables", func() bool { return writes() >= want })
+	waitFor(t, eventually, "the churn in pg_stat_user_tables", func() bool { return writes() >= want })
 }
 
 // The first overrun of a queue is written at once; the rest are counted and Stop writes the count
@@ -486,7 +486,7 @@ func TestWarningOverrunCountedUntilStop(t *testing.T) {
 		<-release // ignores ctx
 		return nil
 	}, WorkOptions{LocalConcurrency: 3, PollingInterval: 100 * time.Millisecond})
-	waitFor(t, 10*time.Second, "three overruns emitted", func() bool { return len(e.rec.warningsOf(WarningHandlerOverrun)) == 3 })
+	waitFor(t, eventually, "three overruns emitted", func() bool { return len(e.rec.warningsOf(WarningHandlerOverrun)) == 3 })
 	first := waitStored(t, e.pool, e.c.Schema(), WarningHandlerOverrun, 1)
 	// Nothing more is written while the window lasts.
 	time.Sleep(200 * time.Millisecond)
@@ -561,7 +561,7 @@ func TestWarningOverrunWindows(t *testing.T) {
 		t.Fatalf("rows %v, %v", rows[0].data, rows[1].data)
 	}
 	// A window with none: the tally ends.
-	waitFor(t, 10*time.Second, "the tally to end", func() bool {
+	waitFor(t, eventually, "the tally to end", func() bool {
 		s := c.warnings.Load()
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -589,7 +589,7 @@ func TestWarningOverrunNotWritten(t *testing.T) {
 		<-release
 		return nil
 	}, WorkOptions{PollingInterval: 100 * time.Millisecond})
-	waitFor(t, 10*time.Second, "overrun emitted", func() bool { return len(e.rec.warningsOf(WarningHandlerOverrun)) == 1 })
+	waitFor(t, eventually, "overrun emitted", func() bool { return len(e.rec.warningsOf(WarningHandlerOverrun)) == 1 })
 	close(release)
 	if err := e.c.Stop(bg); err != nil {
 		t.Fatal(err)
@@ -676,7 +676,7 @@ func TestWarningWriteFailure(t *testing.T) {
 	}
 	// A tallied write fails the same way, from its own goroutine.
 	e.c.warn(Warning{Type: WarningHandlerOverrun, Message: "m", Data: map[string]any{"queue": "q", "jobs": []string{"j"}, "expireInSeconds": 1}})
-	waitFor(t, 5*time.Second, "the tallied write's error", func() bool { return len(e.rec.persistErrors()) == 3 })
+	waitFor(t, eventually, "the tallied write's error", func() bool { return len(e.rec.persistErrors()) == 3 })
 	if errs := e.rec.persistErrors(); errs[2].Queue != "q" {
 		t.Fatalf("tallied error %v", errs[2])
 	}

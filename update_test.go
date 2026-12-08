@@ -478,7 +478,7 @@ func TestUpdateWakesWorkers(t *testing.T) {
 				cfg := e.cfg
 				cfg.ListenNotify = Ptr(false)
 				actor = startClient(t, cfg)
-				waitFor(t, 5*time.Second, "LISTEN", e.c.workers.listening.Load)
+				waitFor(t, eventually, "LISTEN", e.c.workers.listening.Load)
 			}
 			for _, q := range []string{"q", "own"} {
 				id := mustSend(t, e.c, q, nil, SendOptions{StartAfter: time.Hour, SingletonKey: "k"})

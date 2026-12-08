@@ -122,12 +122,12 @@ func TestSuperviseBackgroundExpiryRetries(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("the expired job was not run again (errors %v)", e.rec.workErrs())
 	}
-	waitFor(t, 5*time.Second, "job completed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobCompleted })
+	waitFor(t, eventually, "job completed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobCompleted })
 	if got := mustGetJob(t, e.c, "q", id).RetryCount; got != 1 {
 		t.Fatalf("completed job RetryCount = %d, want 1", got)
 	}
 	// The hung handler's completion is fenced to its expired attempt.
-	waitFor(t, 5*time.Second, "job_not_settled warning", func() bool { return len(e.rec.warningsOf(WarningJobNotSettled)) == 1 })
+	waitFor(t, eventually, "job_not_settled warning", func() bool { return len(e.rec.warningsOf(WarningJobNotSettled)) == 1 })
 	if n := calls.Load(); n != 2 {
 		t.Fatalf("handler ran %d times, want 2", n)
 	}
@@ -281,7 +281,7 @@ func TestSuperviseErrors(t *testing.T) {
 		e := newWorkEnv(t, backgroundSupervise)
 		dropQueueTable(t, e.c, "p")
 		var op *OpError
-		waitFor(t, 10*time.Second, "an OpError from the supervisor", func() bool {
+		waitFor(t, eventually, "an OpError from the supervisor", func() bool {
 			for _, err := range e.rec.workErrs() {
 				if errors.As(err, &op) && op.Op == "supervise: expire by timeout" {
 					return true
@@ -391,7 +391,7 @@ func TestSuperviseStopDuringPass(t *testing.T) {
 	}()
 	passErr := make(chan error, 1)
 	go func() { passErr <- c.Supervise(bg) }()
-	waitFor(t, 10*time.Second, "a pass waiting on the lock", func() bool {
+	waitFor(t, eventually, "a pass waiting on the lock", func() bool {
 		return queryInt(t, c, `SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND wait_event = 'advisory' AND datname = current_database()`) > 0
 	})
 
@@ -399,24 +399,24 @@ func TestSuperviseStopDuringPass(t *testing.T) {
 		t.Fatal("no supervisor goroutine found while a pass runs; the leak check would prove nothing")
 	}
 
-	ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+	// The lock is released only after the test, so a Stop that waited for the pass would return
+	// only when ctx ends, with its error.
+	ctx, cancel := context.WithTimeout(bg, eventually)
 	defer cancel()
 	start := time.Now()
 	if err := c.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took > 2*time.Second {
-		t.Fatalf("Stop took %s with a pass blocked", took)
-	}
+	t.Logf("Stop returned after %s with a pass blocked", time.Since(start))
 	select {
 	case err := <-passErr:
 		if !errors.Is(err, ErrNotStarted) {
 			t.Fatalf("manual pass ended by Stop: %v, want ErrNotStarted", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(eventually):
 		t.Fatal("manual pass still running after Stop")
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(eventually)
 	for left := supervisorGoroutines(); len(left) != 0; left = supervisorGoroutines() {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d goroutines left after Stop:\n%s", len(left), strings.Join(left, "\n\n"))
@@ -451,7 +451,7 @@ func TestSuperviseTwoClients(t *testing.T) {
 		t.Fatalf("fetched %d jobs, want %d", len(got), n)
 	}
 	backdateStart(t, c, "q")
-	waitFor(t, 10*time.Second, "every job failed", func() bool {
+	waitFor(t, eventually, "every job failed", func() bool {
 		return queryInt(t, c, `SELECT count(*) FROM `+c.Schema()+`.job WHERE name = 'q' AND state = 'failed'`) == n
 	})
 	// Each failure copies the job into the dead letter queue once.

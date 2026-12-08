@@ -747,7 +747,7 @@ func TestRedriveWakesWorkers(t *testing.T) {
 				cfg := e.cfg
 				cfg.ListenNotify = Ptr(false)
 				actor = startClient(t, cfg)
-				waitFor(t, 5*time.Second, "LISTEN", e.c.workers.listening.Load)
+				waitFor(t, eventually, "LISTEN", e.c.workers.listening.Load)
 			}
 			deadLettered(t, actor, "q", nil, SendOptions{})
 			ch := handledAt(t, e.c, "q", WorkOptions{})

@@ -100,7 +100,7 @@ func TestStopBoundsStuckHandler(t *testing.T) {
 		t.Fatal("the failed job was not worked after the restart")
 	}
 	if j := mustGetJob(t, c, "stuck", id); j.State != JobCompleted {
-		waitFor(t, 2*time.Second, "job completed", func() bool { return mustGetJob(t, c, "stuck", id).State == JobCompleted })
+		waitFor(t, eventually, "job completed", func() bool { return mustGetJob(t, c, "stuck", id).State == JobCompleted })
 	}
 }
 

@@ -313,7 +313,7 @@ func xactID(t *testing.T, tx pgx.Tx) string {
 // waitOnXact waits until some backend waits for the transaction xid to end.
 func waitOnXact(t *testing.T, c *Client, xid string) {
 	t.Helper()
-	waitFor(t, 10*time.Second, "a wait on transaction "+xid, func() bool {
+	waitFor(t, eventually, "a wait on transaction "+xid, func() bool {
 		return queryInt(t, c, `SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid' AND transactionid::text = $1 AND NOT granted`, xid) > 0
 	})
 }
@@ -321,7 +321,7 @@ func waitOnXact(t *testing.T, c *Client, xid string) {
 // waitBlocked waits until the backend pid waits on a lock.
 func waitBlocked(t *testing.T, c *Client, pid uint32) {
 	t.Helper()
-	waitFor(t, 10*time.Second, "the upsert to wait on a lock", func() bool {
+	waitFor(t, eventually, "the upsert to wait on a lock", func() bool {
 		return queryInt(t, c, `SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted`, int(pid)) > 0
 	})
 }
@@ -510,7 +510,7 @@ func TestUpsertWakesWorkers(t *testing.T) {
 				cfg := e.cfg
 				cfg.ListenNotify = Ptr(false)
 				actor = startClient(t, cfg)
-				waitFor(t, 5*time.Second, "LISTEN", e.c.workers.listening.Load)
+				waitFor(t, eventually, "LISTEN", e.c.workers.listening.Load)
 			}
 			for _, q := range []string{"q", "own"} {
 				ch := handledAt(t, e.c, q, WorkOptions{})

@@ -10,6 +10,11 @@ import (
 	"github.com/dagimg-dot/abay/internal/testdb"
 )
 
+// eventually bounds a wait for an outcome that must come, such as a job finishing or a client
+// subscribing. A passing test returns as soon as the outcome is seen, so the bound costs nothing
+// there; it is long so that a slow, shared runner does not fail a test that is only slow.
+const eventually = 30 * time.Second
+
 // recorder collects what a client reports through its hooks.
 type recorder struct {
 	mu       sync.Mutex

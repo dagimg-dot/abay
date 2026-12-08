@@ -15,7 +15,7 @@ import (
 // committed its completion yet, so tests that read the database afterwards wait on this instead.
 func waitCompleted(t *testing.T, c *Client, queue string, n int) {
 	t.Helper()
-	waitFor(t, 15*time.Second, fmt.Sprintf("%d completed jobs", n), func() bool {
+	waitFor(t, eventually, fmt.Sprintf("%d completed jobs", n), func() bool {
 		return queryInt(t, c, `SELECT count(*) FROM `+c.Schema()+`.job WHERE name = $1 AND state = 'completed'`, queue) == n
 	})
 }
@@ -355,7 +355,7 @@ func TestWorkGroupConcurrency(t *testing.T) {
 	e := newWorkEnv(t, func(cfg *Config) { cfg.ListenNotify = nil })
 	other := startClient(t, e.cfg)
 	mustCreate(t, e.c, "q", QueueOptions{Notify: true})
-	waitFor(t, 5*time.Second, "LISTEN", func() bool {
+	waitFor(t, eventually, "LISTEN", func() bool {
 		return e.c.workers.listening.Load() && other.workers.listening.Load()
 	})
 	var mu sync.Mutex
@@ -513,7 +513,7 @@ func TestGroupSlotWake(t *testing.T) {
 				cfg := e.cfg
 				cfg.ListenNotify = Ptr(false)
 				actor = startClient(t, cfg)
-				waitFor(t, 5*time.Second, "LISTEN", e.c.workers.listening.Load)
+				waitFor(t, eventually, "LISTEN", e.c.workers.listening.Load)
 			}
 			// A singleton queue's jobs have no group, so only the policy frees the slot.
 			opts := SendOptions{SingletonKey: "k", ExpireIn: time.Second}
@@ -563,12 +563,17 @@ func TestGroupBlockedNoBusyLoop(t *testing.T) {
 		groupOf(t, e.c, "q", "g", "", 5)
 		fetchJob(t, e.c, "q") // holds the group's only slot
 		fetches := countFetchesOn(e.c, "q")
+		began := time.Now()
 		mustWorkJob(t, e.c, "q", func(context.Context, *Job) error { return nil },
 			WorkOptions{LocalConcurrency: 2, GroupConcurrency: &GroupLimit{Default: 1}, PollingInterval: time.Second})
 		time.Sleep(2500 * time.Millisecond)
-		// Two workers: a first fetch each and two polls each, with room for timing.
-		if n := fetches.Load(); n > 8 {
-			t.Fatalf("%d fetches in 2.5s with 1s polling", n)
+		// Two workers: a first fetch each and a poll each second, with room for timing. The window
+		// is measured, since a busy runner can stretch the sleep; a busy loop would fetch hundreds
+		// of times.
+		n, polls := fetches.Load(), int64(time.Since(began)/time.Second)
+		t.Logf("%d fetches in %s with 1s polling", n, time.Since(began).Round(time.Millisecond))
+		if most := 2 * (polls + 2); n > most {
+			t.Fatalf("%d fetches in %s with 1s polling, want at most %d", n, time.Since(began), most)
 		}
 		if n := queryInt(t, e.c, `SELECT count(*) FROM `+e.c.Schema()+`.job WHERE state = 'active'`); n != 1 {
 			t.Fatalf("%d active jobs, want the one held", n)
@@ -595,12 +600,15 @@ func TestGroupBlockedNoBusyLoop(t *testing.T) {
 			LocalGroupConcurrency: &GroupLimit{Default: 1, Tiers: map[string]int{"pro": 2}},
 			PollingInterval:       time.Second,
 		})
-		waitFor(t, 5*time.Second, "a handler running", func() bool { return started.Load() == 1 })
-		base := fetches.Load()
+		waitFor(t, eventually, "a handler running", func() bool { return started.Load() == 1 })
+		base, began := fetches.Load(), time.Now()
 		time.Sleep(2500 * time.Millisecond)
-		n := fetches.Load() - base
-		if n > 6 {
-			t.Fatalf("%d fetches in 2.5s with 1s polling", n)
+		// The idle worker polls each second, with room for timing; the window is measured, since a
+		// busy runner can stretch the sleep.
+		n, polls := fetches.Load()-base, int64(time.Since(began)/time.Second)
+		t.Logf("%d fetches in %s with 1s polling", n, time.Since(began).Round(time.Millisecond))
+		if most := 2 * (polls + 1); n > most {
+			t.Fatalf("%d fetches in %s with 1s polling, want at most %d", n, time.Since(began), most)
 		}
 		if s := started.Load(); s != 1 {
 			t.Fatalf("%d handlers started for a group limited to 1", s)

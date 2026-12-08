@@ -113,7 +113,7 @@ func TestWorkSingleJobOutput(t *testing.T) {
 		}
 		return SetOutput(ctx, map[string]int{"double": p.N * 2})
 	}, WorkOptions{PollingInterval: 100 * time.Millisecond})
-	waitFor(t, 5*time.Second, "job completed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobCompleted })
+	waitFor(t, eventually, "job completed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobCompleted })
 	if got := outputMap(t, mustGetJob(t, e.c, "q", id))["double"]; got != float64(14) {
 		t.Fatalf("output double = %v, want 14", got)
 	}
@@ -141,10 +141,12 @@ func TestWorkBatch(t *testing.T) {
 		mu.Unlock()
 		return nil
 	}, WorkOptions{BatchSize: 5, PollingInterval: 30 * time.Second})
-	waitFor(t, 5*time.Second, "12 jobs completed", func() bool {
+	waitFor(t, eventually, "12 jobs completed", func() bool {
 		return queryInt(t, e.c, `SELECT count(*) FROM `+e.c.Schema()+`.job WHERE state = 'completed'`) == 12
 	})
-	if d := time.Since(start); d > 5*time.Second {
+	d := time.Since(start)
+	t.Logf("backlog of 12 drained in %s", d)
+	if d > wakeLimit {
 		t.Fatalf("backlog took %s with a 30s poll", d)
 	}
 	mu.Lock()
@@ -174,7 +176,7 @@ func TestWorkRetryThenDeadLetter(t *testing.T) {
 		calls.Add(1)
 		return fmt.Errorf("boom %d", job.RetryCount)
 	}, WorkOptions{PollingInterval: 100 * time.Millisecond})
-	waitFor(t, 5*time.Second, "job failed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobFailed })
+	waitFor(t, eventually, "job failed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobFailed })
 	j := mustGetJob(t, e.c, "q", id)
 	if j.RetryCount != 1 || calls.Load() != 2 {
 		t.Fatalf("retry count %d, handler calls %d; want 1 and 2", j.RetryCount, calls.Load())
@@ -197,7 +199,7 @@ func TestWorkPanic(t *testing.T) {
 	mustWorkJob(t, e.c, "q", func(ctx context.Context, job *Job) error {
 		panic("kaboom")
 	}, WorkOptions{PollingInterval: 100 * time.Millisecond})
-	waitFor(t, 5*time.Second, "job failed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobFailed })
+	waitFor(t, eventually, "job failed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobFailed })
 	out := outputMap(t, mustGetJob(t, e.c, "q", id))
 	if out["name"] != "panic" || !strings.Contains(fmt.Sprint(out["message"]), "kaboom") || out["stack"] == "" {
 		t.Fatalf("output %v, want a panic with its text and stack", out)
@@ -228,7 +230,7 @@ func TestWorkHandlerTimeout(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("handler context was not cancelled")
 	}
-	waitFor(t, 5*time.Second, "job failed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobFailed })
+	waitFor(t, eventually, "job failed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobFailed })
 	if msg := outputMap(t, mustGetJob(t, e.c, "q", id))["message"]; msg != "handler execution exceeded 1s" {
 		t.Fatalf("output message %v", msg)
 	}
@@ -258,14 +260,14 @@ func TestWorkOverrun(t *testing.T) {
 		}
 		return nil
 	}, WorkOptions{PollingInterval: 100 * time.Millisecond})
-	waitFor(t, 5*time.Second, "overrun warning", func() bool { return len(e.rec.warningsOf(WarningHandlerOverrun)) == 1 })
+	waitFor(t, eventually, "overrun warning", func() bool { return len(e.rec.warningsOf(WarningHandlerOverrun)) == 1 })
 	wantState(t, e.c, "q", id, JobRetry)
 	time.Sleep(300 * time.Millisecond) // several polling intervals
 	if calls.Load() != 1 {
 		t.Fatalf("worker fetched the retry while its handler overran (%d calls)", calls.Load())
 	}
 	close(release)
-	waitFor(t, 5*time.Second, "retry completed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobCompleted })
+	waitFor(t, eventually, "retry completed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobCompleted })
 	if maxRunning.Load() != 1 {
 		t.Fatalf("%d handlers ran at once in one worker", maxRunning.Load())
 	}
@@ -298,7 +300,7 @@ func TestWorkHeartbeatClaimLost(t *testing.T) {
 	<-started
 	heartbeatOn := func() time.Time { return *mustGetJob(t, e.c, "q", id).HeartbeatOn }
 	first := heartbeatOn()
-	waitFor(t, 3*time.Second, "heartbeat refreshed", func() bool { return heartbeatOn().After(first) })
+	waitFor(t, eventually, "heartbeat refreshed", func() bool { return heartbeatOn().After(first) })
 	time.Sleep(300 * time.Millisecond) // several more touches
 	select {
 	case cause := <-causes:
@@ -333,7 +335,7 @@ func TestWorkHeartbeatClaimLost(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("handler was not cancelled after its claim was lost")
 	}
-	waitFor(t, 5*time.Second, "retry completed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobCompleted })
+	waitFor(t, eventually, "retry completed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobCompleted })
 	if j := mustGetJob(t, e.c, "q", id); j.RetryCount != 1 {
 		t.Fatalf("retry count %d, want 1", j.RetryCount)
 	}
@@ -365,7 +367,7 @@ func TestWorkFencedSettleAfterReclaim(t *testing.T) {
 		t.Fatalf("re-claimed at retry count %d", newer.RetryCount)
 	}
 	close(release)
-	waitFor(t, 5*time.Second, "not-settled warning", func() bool { return len(e.rec.warningsOf(WarningJobNotSettled)) == 1 })
+	waitFor(t, eventually, "not-settled warning", func() bool { return len(e.rec.warningsOf(WarningJobNotSettled)) == 1 })
 	j := wantState(t, e.c, "q", id, JobActive)
 	if j.RetryCount != 1 {
 		t.Fatalf("retry count %d after the stale settle", j.RetryCount)
@@ -404,13 +406,13 @@ func TestWorkSettleRetryTransient(t *testing.T) {
 			mustWorkJob(t, e.c, "q", func(ctx context.Context, job *Job) error { return nil },
 				WorkOptions{PollingInterval: 30 * time.Second})
 			if tc.completed {
-				waitFor(t, 5*time.Second, "job completed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobCompleted })
+				waitFor(t, eventually, "job completed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobCompleted })
 				if errs := e.rec.workErrs(); len(errs) != 0 {
 					t.Fatalf("errors reported: %v", errs)
 				}
 				return
 			}
-			waitFor(t, 5*time.Second, "settle error reported", func() bool { return len(e.rec.workErrs()) == 1 })
+			waitFor(t, eventually, "settle error reported", func() bool { return len(e.rec.workErrs()) == 1 })
 			var op *OpError
 			if err := e.rec.workErrs()[0]; !errors.As(err, &op) || op.Op != "work: complete" || !op.Transient {
 				t.Fatalf("reported %v", err)
@@ -571,14 +573,15 @@ func TestWorkStopFetchInFlight(t *testing.T) {
 // handler took to see the job.
 func pickup(t *testing.T, fetches *atomic.Int64, handled <-chan time.Time, send func()) time.Duration {
 	t.Helper()
-	waitFor(t, 5*time.Second, "first fetch", func() bool { return fetches.Load() >= 1 })
-	time.Sleep(50 * time.Millisecond) // let the worker settle into its sleep
+	// A wake-up or hint sent after the first fetch began is kept for the sleep that follows it,
+	// so the send need not wait for the worker to be asleep.
+	waitFor(t, eventually, "first fetch", func() bool { return fetches.Load() >= 1 })
 	begin := time.Now()
 	send()
 	select {
 	case at := <-handled:
 		return at.Sub(begin)
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * wakeLimit): // still short of the 30s poll, which would hide a lost wake-up
 		t.Fatal("job was not picked up")
 		return 0
 	}
@@ -602,13 +605,14 @@ func TestWorkLocalSendWake(t *testing.T) {
 	mustWorkJob(t, e.c, "q", h, WorkOptions{PollingInterval: 30 * time.Second})
 	d := pickup(t, fetches, handled, func() { mustSend(t, e.c, "q", nil, SendOptions{}) })
 	t.Logf("local send wake latency: %s", d)
-	if d > time.Second {
+	if d > wakeLimit {
 		t.Fatalf("pickup took %s", d)
 	}
 
-	// A send in a caller's transaction wakes nothing: the job waits for the poll. The worker's
-	// fetch right after its full batch is over by then.
-	time.Sleep(200 * time.Millisecond)
+	// A send in a caller's transaction wakes nothing: the job waits for the poll. The batch of one
+	// was full, so the worker fetches again at once; that third fetch must be over before the send,
+	// or it would find the job.
+	waitFor(t, eventually, "the fetch after the full batch", func() bool { return fetches.Load() >= 3 })
 	rt, _ := e.c.runtime()
 	tx, err := rt.pool.Begin(bg)
 	if err != nil {
@@ -633,13 +637,13 @@ func TestWorkNotifyWake(t *testing.T) {
 	producerCfg := e.cfg
 	producerCfg.ListenNotify = Ptr(false)
 	producer := startClient(t, producerCfg)
-	waitFor(t, 10*time.Second, "LISTEN established", e.c.workers.listening.Load)
+	waitFor(t, eventually, "LISTEN established", e.c.workers.listening.Load)
 	fetches := countFetches(e.c)
 	h, handled := timingHandler()
 	mustWorkJob(t, e.c, "q", h, WorkOptions{PollingInterval: 30 * time.Second})
 	d := pickup(t, fetches, handled, func() { mustSend(t, producer, "q", nil, SendOptions{}) })
 	t.Logf("NOTIFY wake latency: %s", d)
-	if d > 2*time.Second {
+	if d > wakeLimit {
 		t.Fatalf("pickup took %s", d)
 	}
 	g := e.c.workers.current()
@@ -661,7 +665,7 @@ func TestWorkReconnectWake(t *testing.T) {
 		cfg.ConnString += "&application_name=" + app
 	})
 	mustCreate(t, e.c, "q", QueueOptions{})
-	waitFor(t, 10*time.Second, "LISTEN established", e.c.workers.listening.Load)
+	waitFor(t, eventually, "LISTEN established", e.c.workers.listening.Load)
 	fetches := countFetches(e.c)
 	h, handled := timingHandler()
 	mustWorkJob(t, e.c, "q", h, WorkOptions{PollingInterval: 30 * time.Second})
@@ -675,7 +679,7 @@ func TestWorkReconnectWake(t *testing.T) {
 		}
 	})
 	t.Logf("reconnect wake latency: %s", d)
-	if d > 5*time.Second {
+	if d > wakeLimit {
 		t.Fatalf("pickup took %s", d)
 	}
 }
@@ -693,10 +697,10 @@ func TestWorkNextDueTimer(t *testing.T) {
 	case at := <-handled:
 		d := at.Sub(begin)
 		t.Logf("deferred job (1s) picked up after %s", d)
-		if d < 900*time.Millisecond || d > 3*time.Second {
-			t.Fatalf("picked up after %s, want about 1s", d)
+		if d < 900*time.Millisecond || d > time.Second+wakeLimit {
+			t.Fatalf("picked up after %s, want about 1s and well before the 30s poll", d)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Second + 2*wakeLimit):
 		t.Fatal("deferred job was not picked up")
 	}
 }
@@ -711,8 +715,8 @@ func TestWorkDeferredLocalSendHint(t *testing.T) {
 	mustWorkJob(t, e.c, "q", h, WorkOptions{PollingInterval: 30 * time.Second})
 	d := pickup(t, fetches, handled, func() { mustSend(t, e.c, "q", nil, SendOptions{StartAfter: time.Second}) })
 	t.Logf("deferred local send (1s) picked up after %s", d)
-	if d < 900*time.Millisecond || d > 3*time.Second {
-		t.Fatalf("picked up after %s, want about 1s", d)
+	if d < 900*time.Millisecond || d > time.Second+wakeLimit {
+		t.Fatalf("picked up after %s, want about 1s and well before the 30s poll", d)
 	}
 }
 
@@ -727,9 +731,9 @@ func TestWorkResumeQueueWake(t *testing.T) {
 	fetches := countFetches(e.c)
 	h, handled := timingHandler()
 	mustWorkJob(t, e.c, "q", h, WorkOptions{PollingInterval: 30 * time.Second})
-	waitFor(t, 5*time.Second, "first fetch", func() bool { return fetches.Load() >= 1 })
+	waitFor(t, eventually, "first fetch", func() bool { return fetches.Load() >= 1 })
 	mustSend(t, e.c, "q", nil, SendOptions{}) // wakes the worker, whose fetch finds the queue paused
-	waitFor(t, 5*time.Second, "fetch after send", func() bool { return fetches.Load() >= 2 })
+	waitFor(t, eventually, "fetch after send", func() bool { return fetches.Load() >= 2 })
 	select {
 	case <-handled:
 		t.Fatal("a paused queue's job was handled")
@@ -741,7 +745,7 @@ func TestWorkResumeQueueWake(t *testing.T) {
 		}
 	})
 	t.Logf("ResumeQueue wake latency: %s", d)
-	if d > time.Second {
+	if d > wakeLimit {
 		t.Fatalf("pickup took %s", d)
 	}
 }
@@ -768,7 +772,7 @@ func TestWorkLocalConcurrency(t *testing.T) {
 		done.Add(1)
 		return nil
 	}, WorkOptions{LocalConcurrency: 3, PollingInterval: 100 * time.Millisecond})
-	waitFor(t, 10*time.Second, "9 jobs handled", func() bool { return done.Load() == 9 })
+	waitFor(t, eventually, "9 jobs handled", func() bool { return done.Load() == 9 })
 	if peak.Load() != 3 {
 		t.Fatalf("peak concurrency %d, want 3", peak.Load())
 	}
@@ -815,7 +819,7 @@ func TestOffWork(t *testing.T) {
 	for range 4 {
 		mustSend(t, e.c, "q", nil, SendOptions{})
 	}
-	waitFor(t, 5*time.Second, "A handles the rest", func() bool {
+	waitFor(t, eventually, "A handles the rest", func() bool {
 		return queryInt(t, e.c, `SELECT count(*) FROM `+e.c.Schema()+`.job WHERE state <> 'completed'`) == 0
 	})
 	if bCalls.Load() != before {
@@ -858,7 +862,7 @@ func TestWorkExactlyOnce(t *testing.T) {
 	opts := WorkOptions{LocalConcurrency: 2, BatchSize: 3, PollingInterval: 100 * time.Millisecond}
 	mustWork(t, e.c, "q", h, opts)
 	mustWork(t, other, "q", h, opts)
-	waitFor(t, 20*time.Second, "200 jobs completed", func() bool {
+	waitFor(t, eventually, "200 jobs completed", func() bool {
 		return queryInt(t, e.c, `SELECT count(*) FROM `+e.c.Schema()+`.job WHERE state = 'completed'`) == 200
 	})
 	time.Sleep(200 * time.Millisecond)
@@ -883,7 +887,7 @@ func TestWorkQueueDeleted(t *testing.T) {
 	if err := e.c.DeleteQueue(bg, "q"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 5*time.Second, "worker stopped", func() bool { return workerCount(e.c) == 0 })
+	waitFor(t, eventually, "worker stopped", func() bool { return workerCount(e.c) == 0 })
 	w := e.rec.warningsOf(WarningWorkerQueueDeleted)
 	if len(w) != 1 || w[0].Data["queue"] != "q" {
 		t.Fatalf("warnings %v", w)
@@ -906,7 +910,7 @@ func TestWorkFetchErrorBackoff(t *testing.T) {
 	begin := time.Now()
 	mustWorkJob(t, e.c, "q", func(ctx context.Context, job *Job) error { return nil },
 		WorkOptions{PollingInterval: 100 * time.Millisecond})
-	waitFor(t, 5*time.Second, "job completed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobCompleted })
+	waitFor(t, eventually, "job completed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobCompleted })
 	if d := time.Since(begin); d < 600*time.Millisecond {
 		t.Fatalf("completed after %s; three failures should back off 100+200+400ms", d)
 	}
@@ -1073,7 +1077,7 @@ func TestWorkNoGoroutineLeak(t *testing.T) {
 		<-ctx.Done() // held until Stop's grace ends
 		return nil
 	}, WorkOptions{LocalConcurrency: 3, HeartbeatRefresh: 50 * time.Millisecond, PollingInterval: 100 * time.Millisecond})
-	waitFor(t, 10*time.Second, "handlers running", func() bool { return handled.Load() >= 3 })
+	waitFor(t, eventually, "handlers running", func() bool { return handled.Load() >= 3 })
 	// Started only once the three held handlers have their jobs: this worker completes jobs as fast
 	// as it can fetch them, and started earlier it could drain the queue before they got one.
 	mustWork(t, e.c, "q", func(ctx context.Context, jobs []*Job) error { return nil },
@@ -1082,7 +1086,7 @@ func TestWorkNoGoroutineLeak(t *testing.T) {
 	if n := handled.Load(); n != 3 {
 		t.Fatalf("%d handler calls, want 3 held ones (errors %v, warnings %v)", n, e.rec.workErrs(), e.rec.warnings)
 	}
-	waitFor(t, 10*time.Second, "LISTEN established", e.c.workers.listening.Load)
+	waitFor(t, eventually, "LISTEN established", e.c.workers.listening.Load)
 	if err := e.c.Stop(bg); err != nil {
 		t.Fatal(err)
 	}

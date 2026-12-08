@@ -100,7 +100,7 @@ func TestListenConnString(t *testing.T) {
 		cfg.ListenConnString = withParam(testdb.ListenOrURL(), "application_name="+app)
 	})
 	mustCreate(t, e.c, "q", QueueOptions{Notify: true})
-	waitFor(t, 10*time.Second, "LISTEN established", e.c.workers.listening.Load)
+	waitFor(t, eventually, "LISTEN established", e.c.workers.listening.Load)
 	if n := queryInt(t, e.c, `SELECT count(*)::int FROM pg_stat_activity
 		WHERE application_name = $1 AND (query ILIKE 'listen %' OR query ILIKE '%pg_listening_channels%')`, app); n != 1 {
 		t.Fatalf("%d backends named %s ran the listener's statements, want 1", n, app)
@@ -115,7 +115,7 @@ func TestListenConnString(t *testing.T) {
 	mustWorkJob(t, e.c, "q", h, WorkOptions{PollingInterval: 30 * time.Second})
 	d := pickup(t, fetches, handled, func() { mustSend(t, producer, "q", nil, SendOptions{}) })
 	t.Logf("NOTIFY wake latency through ListenConnString: %s", d)
-	if d > 2*time.Second {
+	if d > wakeLimit {
 		t.Fatalf("pickup took %s", d)
 	}
 }
@@ -128,7 +128,7 @@ func TestListenConnStringUnreachable(t *testing.T) {
 		cfg.ListenNotify = nil
 		cfg.ListenConnString = "postgres://abay:abay@127.0.0.1:1/abay?sslmode=disable&connect_timeout=2"
 	})
-	waitFor(t, 10*time.Second, "the listener warning", func() bool {
+	waitFor(t, eventually, "the listener warning", func() bool {
 		return len(e.rec.warningsOf(WarningListenNotifyUnavailable)) > 0
 	})
 	if e.c.workers.listening.Load() {

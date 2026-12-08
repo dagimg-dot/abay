@@ -566,7 +566,7 @@ func TestPublishWakesWorkers(t *testing.T) {
 				cfg := e.cfg
 				cfg.ListenNotify = Ptr(false)
 				actor = startClient(t, cfg)
-				waitFor(t, 5*time.Second, "LISTEN", e.c.workers.listening.Load)
+				waitFor(t, eventually, "LISTEN", e.c.workers.listening.Load)
 			}
 			chA := handledAt(t, e.c, "a", WorkOptions{})
 			chB := handledAt(t, e.c, "b.own", WorkOptions{})
@@ -647,7 +647,7 @@ func TestPublishSkipsQueueDeletedMeanwhile(t *testing.T) {
 		res, err := c.Publish(bg, "ev", nil, SendOptions{})
 		done <- outcome{res, err}
 	}()
-	waitFor(t, 10*time.Second, "the publish to wait for the deleting transaction", func() bool {
+	waitFor(t, eventually, "the publish to wait for the deleting transaction", func() bool {
 		var n int
 		err := pool.QueryRow(bg, `SELECT count(*) FROM pg_stat_activity
 		  WHERE wait_event_type = 'Lock' AND query LIKE '%subscribers AS%' AND query LIKE '%`+c.Schema()+`%'`).Scan(&n)
