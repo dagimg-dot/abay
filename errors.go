@@ -282,6 +282,14 @@ const (
 	// vacuum. It is emitted once per episode. Data holds "table", "tables", "liveTuples",
 	// "deadTuples", "budget" and "vacuumAgeSeconds". Off when Config.MonitorVacuum is false.
 	WarningAutovacuumDisabled = supervisor.WarningAutovacuumDisabled
+
+	// WarningIndexBloat is emitted by the supervise pass for a job index the density check found
+	// bloated and the pass did not rebuild. The message names the reason: Config.Reindex is false,
+	// the connected role does not own the index, the index is larger than
+	// ReindexOptions.MaxIndexBytes, or its REINDEX failed. It is emitted once per index while the
+	// index stays bloated, and again when it is bloated again after a check found it healthy. Data
+	// holds "name", "table", "pages", "entries" and "bytes" (int64) and "owned" (bool).
+	WarningIndexBloat = supervisor.WarningIndexBloat
 )
 
 // Warning is a condition worth an operator's attention that does not fail the call or loop that

@@ -51,7 +51,7 @@ type Config struct {
 	AllowSchemaCaseVariant bool
 
 	// Supervise runs the background supervisor (queue statistics, expiry, heartbeat failure,
-	// retention) in this process. Default true. Instances coordinate through claims in the
+	// retention, index rebuilds) in this process. Default true. Instances coordinate through claims in the
 	// database, so it is safe to leave on everywhere; turn it off on instances that should not do
 	// this work.
 	Supervise *bool
@@ -111,6 +111,24 @@ type Config struct {
 	// queueStatRetentionDays.
 	QueueStatRetentionDays int
 
+	// Reindex rebuilds bloated job indexes with REINDEX INDEX CONCURRENTLY at the end of a supervise
+	// pass. Default true. A btree never shrinks on its own, so a job index keeps the size of the
+	// largest backlog its queue ever held, and every vacuum walks all of it. The rebuild runs only
+	// on indexes the density check in ReindexOptions finds bloated, on one instance per
+	// ReindexInterval. When false, the check still runs on each instance once per ReindexInterval
+	// and emits WarningIndexBloat, and GetReindexCommands lists the statements to run by hand.
+	Reindex *bool
+
+	// ReindexOptions are the thresholds of the density check and the rebuild (pg-boss's reindex
+	// object). The zero value selects every default. Force cannot be set here; pass it to
+	// SuperviseWith.
+	ReindexOptions ReindexOptions
+
+	// ReindexInterval is how often the index check and rebuild run. One instance per interval does
+	// it for the deployment, through a claim in the database. Default 24h; 1s to 24h. pg-boss calls
+	// it reindexIntervalSeconds.
+	ReindexInterval time.Duration
+
 	// QueueCacheInterval is how often the in-memory queue cache is reloaded from the database.
 	// Default 60s; 1s to 24h.
 	QueueCacheInterval time.Duration
@@ -168,6 +186,8 @@ const (
 	DefaultWarningQueueSize     = supervisor.DefaultWarningQueueSize
 	// DefaultQueueStatRetentionDays is Config.QueueStatRetentionDays' default.
 	DefaultQueueStatRetentionDays = supervisor.DefaultQueueStatRetentionDays
+	// DefaultReindexInterval is Config.ReindexInterval's default.
+	DefaultReindexInterval = supervisor.DefaultReindexInterval
 
 	minSlowQueryWarning = supervisor.MinInterval
 
@@ -202,6 +222,9 @@ type settings struct {
 	monitorVacuum          bool
 	persistQueueStats      bool
 	queueStatRetentionDays int
+	reindex                bool
+	reindexOptions         ReindexOptions
+	reindexInterval        time.Duration
 	queueCacheInterval     time.Duration
 	cronMonitorInterval    time.Duration
 	clockMonitorInterval   time.Duration
@@ -247,6 +270,8 @@ func (cfg Config) resolve() (settings, error) {
 		listenNotify:           boolOr(cfg.ListenNotify, true),
 		monitorVacuum:          boolOr(cfg.MonitorVacuum, true),
 		persistQueueStats:      cfg.PersistQueueStats,
+		reindex:                boolOr(cfg.Reindex, true),
+		reindexOptions:         cfg.ReindexOptions,
 		onError:                cfg.OnError,
 		onWarning:              cfg.OnWarning,
 	}
@@ -308,6 +333,16 @@ func (cfg Config) resolve() (settings, error) {
 		errs = append(errs, fmt.Errorf("%w: QueueStatRetentionDays must be between 1 and %d, got %d", ErrInvalidConfig, maxQueueStatRetention, cfg.QueueStatRetentionDays))
 	default:
 		s.queueStatRetentionDays = cfg.QueueStatRetentionDays
+	}
+	// attorney.ts:885-912
+	if s.reindexInterval, err = interval("ReindexInterval", cfg.ReindexInterval, DefaultReindexInterval, time.Second, maxInterval); err != nil {
+		errs = append(errs, err)
+	}
+	if err := cfg.ReindexOptions.internal().Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("%w: ReindexOptions: %w", ErrInvalidConfig, err))
+	}
+	if cfg.ReindexOptions.Force {
+		errs = append(errs, fmt.Errorf("%w: ReindexOptions.Force cannot be configured; pass it to SuperviseWith", ErrInvalidConfig))
 	}
 	if s.queueCacheInterval, err = interval("QueueCacheInterval", cfg.QueueCacheInterval, DefaultQueueCacheInterval, time.Second, maxInterval); err != nil {
 		errs = append(errs, err)

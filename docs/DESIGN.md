@@ -295,7 +295,7 @@ A started client runs its components in this order: queue cache, listener, super
 | M5e | Flows: `Flow` with parents in the call or existing, the flow resolver with its interval claim, `ResolveFlow`, `GetDependencies` and `GetDependents`, release within milliseconds through hints and NOTIFY (see "Flows" below) | done |
 | M6a | Statistics cache and warnings: the monitor's count into the queue row under the stats try-lock, the monitor backoff, `GetQueueStats` from the cache, the backlog, paused-queue, backoff, xmin-horizon and autovacuum-disabled warnings (see "Queue statistics and monitor warnings" below) | done |
 | M6b | Statistics history: `queue_stats` rows per count with their partitions and retention, the throughput counters (deltas, latency histograms, `ReadyOldestSeconds`) and the late-count true-up, history options on `GetQueueStats` (see "Queue statistics history" below) | done |
-| M6c | Operations: instance registry, warnings table, RRULE, rebuild of bloated job indexes | planned |
+| M6c | Operations: instance registry, warnings table, RRULE, rebuild of bloated job indexes | rebuild of bloated job indexes done (see "Index rebuild" below); instance registry, warnings table and RRULE planned |
 
 ### Runtime fixes that the SQL does not carry
 
@@ -322,7 +322,7 @@ About half of pg-boss's 2026 concurrency fixes live in its JavaScript, not its S
 | Wake local workers after an `Upsert` that inserted, or an `Update` or `Upsert` that left a job due now, on the client's own pool, and set their next-due timer when an edit defers a job (see "What wakes a worker") | abay | M5d |
 | Pass a completed flow parent on at once: a local hint from the complete on the client's own pool, and a NOTIFY `flows:resolve:<queue>` from the complete statement that hints every listening resolver, and a pass over every queue after each listener subscribe, a reconnect included. The interval claim stays as the backstop (see "Flows") | abay | M5e |
 | Wake local workers of each queue in which a resolver pass released a child, or set their next-due timer; the resolver's statement also sends NOTIFY (see "What wakes a worker") | abay | M5e |
-| Periodic rebuild of bloated job indexes. Until this lands, Go-only deployments should schedule `REINDEX INDEX CONCURRENTLY` on the job indexes themselves | #876 | M6c |
+| Periodic rebuild of bloated job indexes at the tail of the supervise pass, claimed once per interval across instances (see "Index rebuild") | #876 | M6c |
 
 ### Group concurrency (M5a)
 
@@ -478,6 +478,36 @@ abay changes and additions:
 Measured on the test database (PostgreSQL 18.7 in Docker, tmpfs):
 - The count of two queues in `job_common` holding 101,000 jobs (the M6a workload), with every job created and 41,000 finished in the window, a heavy case: 11 ms without throughput, 38 ms with it (median of 11).
 - With a week of history for 100 queues at one snapshot a minute (1,008,000 rows, 384 MB with indexes, after `VACUUM ANALYZE`), median of 21 runs: the insert of a chunk of 100 queues takes 1.8 ms, of one queue 0.5 ms. For one queue: the newest 1000 raw snapshots 8.5 ms; the last hour raw 1.9 ms; the last hour in 1-minute buckets 6 ms; the last day in 5-minute buckets 36 ms; the whole week with `MaxDataPoints: 300` or 1-hour buckets 175 ms. Most of the week's time is the histogram sum: 10,080 snapshots unnest to 484,000 slot rows (pg-boss's statement as written).
+
+### Index rebuild (M6c)
+
+Ported from pg-boss 12.41.0 (issue #876):
+- The step (`boss.ts` `#reindex`, `#resolveReindexOptions`, `#executeDdl`). It is the last step of the pass, after the queue_stats retention, because a rebuild is DDL that can take seconds. It covers the job tables of the pass's queues, or every job table when the pass has none.
+- The claim (`trySetReindexTime`). A pass that may rebuild stamps `version.reindex_on` when it is at least `Config.ReindexInterval` old (default and maximum 24 hours, minimum 1 second, as `reindexIntervalSeconds`). The instance whose statement returns a row runs that interval's check and rebuild. Schema version 1 already had the column, so this changed no DDL and no manifest.
+- The check-only path (`#detectOnly`). A pass that cannot rebuild, because `Config.Reindex` is false or rebuilds proved unavailable, leaves the claim alone, so a peer that can rebuild still finds it free. It limits itself to one check per interval on its own instance, by the Supervisor's clock.
+- The density check (`getBloatedIndexes`, `INDEX_WIDTH_JOIN`, `EXPECTED_PAGES`, `jobTableScope`, `REINDEX_DEFAULTS`). A valid leaf index of a job table is bloated when it has more than `MinPages` pages (128), fewer than `MaxEntriesPerPage` live entries a page (5), and more than `MinSizeRatio` (4) times the pages its live entries need by `pg_stats` widths. `reltuples` of -1 (never analyzed) never qualifies. Without a scope it covers every table a queue names plus `job` and `job_common`.
+- The rebuild (`getJobIndexes`, `reindexIndex`). The targets are the bloated indexes, or every job index with `Force`, that the role owns (`pg_has_role(current_user, relowner, 'USAGE')`) and that are no larger than `MaxIndexBytes` (2 GiB). Each runs `REINDEX INDEX CONCURRENTLY` on its own, outside any transaction and outside the slow-query timer.
+- The leftovers (`#dropReindexLeftovers`, `getReindexLeftovers`, `dropIndexConcurrently`). Before the first rebuild the pass drops each invalid `_ccnew` stub it owns, skipping a table with a build in `pg_stat_progress_create_index`. A failure there is reported and the rebuilds go on.
+- SQLSTATE 25001 (`IN_TRANSACTION_ERROR`). A rebuild refused because it ran inside a transaction block stops the step, and rebuilds stay off for the life of the Supervisor. The check goes on.
+- The warning (`#warnIndexBloat`, `WARNING_TYPES.INDEX_BLOAT`). `WarningIndexBloat` is emitted once per bloated index that was not rebuilt, with the reason in pg-boss's order: the rebuild's error, the role does not own the index, why rebuilds are unavailable, rebuilds are off, the size cap. An index leaves the warned set when a check no longer returns it, or is rebuilt.
+- `Client.GetReindexCommands` (`getReindexCommands`, `buildReindexCommands`). It lists every stub's drop, of any owner, then every bloated index's rebuild, of any owner. It caps the size only when `MaxIndexBytes` is set. `Force` lists every job index. The list is empty when nothing is bloated.
+- `Client.SuperviseWith` (`supervise(name, options)`). `SuperviseOptions.Reindex` and `ReindexOptions` override the configuration for one pass. `Force` skips the claim and the local limit. `Config.ReindexOptions` refuses `Force`, as `attorney.ts` does.
+
+abay changes and additions:
+- The options are Go fields where pg-boss takes `boolean | object`: `Config.Reindex` (`*bool`) and `Config.ReindexOptions`, and per pass `SuperviseOptions.Reindex` and `ReindexOptions`. `MinPages` and `MinSizeRatio` are pointers, because 0 is a valid threshold. A zero `MaxEntriesPerPage` or `MaxIndexBytes` means the default.
+- A pass with `Reindex: true` and no thresholds of its own keeps `Config.ReindexOptions`. pg-boss uses the defaults there. With rebuilds off, the check uses the configured thresholds. pg-boss uses the defaults.
+- `Force` with `Reindex` false is refused (`ErrInvalidArgument`). pg-boss cannot express it.
+- Every threshold, the schema literal and the table list are bind parameters. Only the quoted index names are interpolated, into the DDL.
+- A failed claim, check, forced list or leftover read is reported, and the pass ends normally. A failed rebuild is reported as an error (op `reindex`) as well as named in the warning. pg-boss only warns about it. A manual pass returns these errors.
+- Stop cancels a rebuild in flight. PostgreSQL then leaves an invalid `_ccnew` stub, which the next rebuild drops.
+- `entries`, `bytes` and `pages` in the warning data are `int64`. pg-boss casts them to float8 because node-postgres returns int8 as text.
+- Not ported: `noReindex` for CockroachDB and YugabyteDB, since abay runs on PostgreSQL only, and `noIndexProgressView`, since the progress view always exists there.
+- Permissions are handled as pg-boss does: an index the role does not own is never a target, so it never issues a REINDEX it would be refused. Since PostgreSQL 17 a role with the `MAINTAIN` privilege could rebuild an index it does not own; the check treats it as not owned.
+
+Measured on the test database (PostgreSQL 18.7 in Docker, tmpfs), a schema with 22 job tables and 252 indexes (`job_common` with 101,000 jobs, 28 MB with its indexes, and 20 queues with their own tables holding 1,000 jobs each), after `ANALYZE`, median of 21 runs:
+- The check over every job table takes 0.43 ms, over `job_common` alone 0.32 ms. It reads only the catalog and `pg_stats`, never an index. With thresholds that let every index through the page and density gates, so the width estimate runs for all 252, it takes 30 ms.
+- The claim takes 0.04 ms, the leftover read 0.09 ms and the forced list of every job index 1.1 ms.
+- A drained backlog of 60,000 jobs on a queue's own table left its `_i11` at 4.1 MB and its primary key at 3.0 MB. `REINDEX INDEX CONCURRENTLY` of each of the three bloated indexes took 1.2 to 1.8 ms and left each at 8 kB. A rebuild of an index with live entries costs more: CONCURRENTLY scans the table twice and sorts the live entries.
 
 ### What wakes a worker (M2)
 

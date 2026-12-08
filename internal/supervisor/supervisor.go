@@ -1,7 +1,8 @@
 // Package supervisor is abay's supervise loop, ported from Boss in pg-boss 12.41.0 (src/boss.ts):
 // the background pass that counts each queue's jobs into the statistics cached on its row, fails
-// jobs which ran past their expiry or missed their heartbeat, deletes jobs past their retention, and
-// warns about large and paused queues and about vacuum trouble.
+// jobs which ran past their expiry or missed their heartbeat, deletes jobs past their retention,
+// rebuilds bloated job indexes, and warns about large and paused queues, vacuum trouble and index
+// bloat.
 //
 // Every abay instance may run a Supervisor on the same schema. Work is shared through per-queue
 // interval claims: a pass stamps queue.monitor_claim_on and queue.maintain_on with a conditional
@@ -42,8 +43,16 @@
 //     684-740), and compare the job tables' dead rows with the previous pass's to emit
 //     WarningXminHorizon or WarningAutovacuumDisabled (lines 742-1033). With PersistQueueStats,
 //     drop the queue_stats partitions past QueueStatRetentionDays
-//     (plans.DropOldQueueStatsPartitions, lines 325-338). The rest of pg-boss's tail (warning and
-//     instance retention, index rebuilds) is not built yet.
+//     (plans.DropOldQueueStatsPartitions, lines 325-338). Warning and instance retention (lines
+//     420-424) are not built yet.
+//  7. Reindex (lines 423-426, 1054-1144), last because a rebuild is DDL that can take seconds. A
+//     pass that may rebuild claims version.reindex_on (plans.TrySetReindexTime) once per
+//     ReindexInterval across instances; one that only checks limits itself to once per
+//     ReindexInterval on this instance. Find the bloated indexes of the pass's job tables
+//     (plans.BloatedIndexes), drop the invalid _ccnew stubs earlier rebuilds left
+//     (plans.ReindexLeftovers), rebuild each owned index within MaxIndexBytes with REINDEX INDEX
+//     CONCURRENTLY outside any transaction, and emit WarningIndexBloat once for each bloated index
+//     left as it was. SQLSTATE 25001 turns rebuilds off for the life of the Supervisor.
 //
 // Without PersistQueueStats the count keeps only the gauges: pg-boss counts the throughput fields
 // (deltas, latency histograms, readyOldestSeconds) in the same aggregate only with
@@ -66,6 +75,9 @@
 //     and the pass goes on.
 //   - The queue_stats partition statements run in a transaction with a 30 s lock_timeout, so one
 //     that waits for the lock on queue_stats gives up rather than queueing every insert behind it.
+//   - A failed REINDEX is reported as an *Error (op "reindex") as well as named in its
+//     WarningIndexBloat. pg-boss only warns. A pass with rebuilds on and no thresholds of its own
+//     keeps Config.Reindex's thresholds, where pg-boss falls back to the defaults.
 package supervisor
 
 import (
@@ -175,12 +187,26 @@ type Config struct {
 	// (queueStatRetentionDays). Default DefaultQueueStatRetentionDays, 1 to MaxQueueStatRetentionDays.
 	QueueStatRetentionDays int
 
+	// NoIndexRebuild turns off the rebuild of bloated job indexes at the pass's tail (pg-boss's
+	// reindex: false). The density check still runs, at most once per ReindexInterval on this
+	// instance, and emits WarningIndexBloat. Default false: bloated indexes are rebuilt.
+	NoIndexRebuild bool
+	// Reindex holds the thresholds of the density check and the rebuild (pg-boss's reindex object).
+	// The zero value selects every default. Force must be false: a manual pass takes it in
+	// PassOptions.
+	Reindex ReindexOptions
+	// ReindexInterval is how often the check and rebuild run, claimed across instances on
+	// version.reindex_on (reindexIntervalSeconds). Default DefaultReindexInterval, between
+	// MinInterval and MaxInterval.
+	ReindexInterval time.Duration
+
 	// OnError receives the errors of the background pass, each an *Error, and the errors of
 	// follow-up statements of a manual pass (the hand-back of a claim, a count update). Nil drops
 	// them. A panic in it is recovered.
 	OnError func(error)
 	// OnWarning receives warnings: kind (WarningSlowQuery, WarningQueueBacklog, WarningQueuePaused,
-	// WarningMonitorBackoff, WarningXminHorizon, WarningAutovacuumDisabled), a message, and data.
+	// WarningMonitorBackoff, WarningXminHorizon, WarningAutovacuumDisabled, WarningIndexBloat), a
+	// message, and data.
 	// Nil drops them. A panic in it is recovered.
 	OnWarning func(kind, msg string, data map[string]any)
 	// OnExpired is called after a batch of an expiry or heartbeat sweep committed and failed at
@@ -244,6 +270,9 @@ type settings struct {
 	noMonitorVacuum     bool
 	persistQueueStats   bool
 	queueStatRetention  int
+	noIndexRebuild      bool
+	reindex             ReindexOptions
+	reindexInterval     time.Duration
 	onError             func(error)
 	onWarning           func(kind, msg string, data map[string]any)
 	onExpired           func(queues []string)
@@ -262,6 +291,8 @@ type Supervisor struct {
 	// vacuum is what the statistics part of the pass keeps between passes. Only the pass holding sem
 	// touches it.
 	vacuum vacuumState
+	// rebuild is what the reindex step keeps between passes. Only the pass holding sem touches it.
+	rebuild reindexState
 
 	mu       sync.Mutex
 	closed   bool
@@ -280,6 +311,8 @@ type Supervisor struct {
 	beforeXmin func(sources []plans.XminSource) error
 	// afterCacheStats runs after each stats aggregate that succeeded, with the queues it wrote.
 	afterCacheStats func(written []string)
+	// execDDL replaces the pool's Exec for the reindex step's DDL.
+	execDDL func(ctx context.Context, sql string) error
 }
 
 // New validates cfg and returns a stopped Supervisor. Supervise works at once; Start arms the
@@ -299,6 +332,9 @@ func New(cfg Config) (*Supervisor, error) {
 		noMonitorVacuum:     cfg.NoMonitorVacuum,
 		persistQueueStats:   cfg.PersistQueueStats,
 		queueStatRetention:  orDefault(cfg.QueueStatRetentionDays, DefaultQueueStatRetentionDays),
+		noIndexRebuild:      cfg.NoIndexRebuild,
+		reindex:             cfg.Reindex,
+		reindexInterval:     orDefault(cfg.ReindexInterval, DefaultReindexInterval),
 		onError:             cfg.OnError,
 		onWarning:           cfg.OnWarning,
 		onExpired:           cfg.OnExpired,
@@ -320,6 +356,7 @@ func New(cfg Config) (*Supervisor, error) {
 		{"SuperviseInterval", s.superviseInterval},
 		{"MonitorInterval", s.monitorInterval},
 		{"MaintenanceInterval", s.maintenanceInterval},
+		{"ReindexInterval", s.reindexInterval},
 	} {
 		if iv.v < MinInterval || iv.v > MaxInterval {
 			errs = append(errs, fmt.Errorf("supervisor: %s must be between %s and %s, got %s", iv.name, MinInterval, MaxInterval, iv.v))
@@ -340,11 +377,18 @@ func New(cfg Config) (*Supervisor, error) {
 	if s.queueStatRetention < 1 || s.queueStatRetention > MaxQueueStatRetentionDays {
 		errs = append(errs, fmt.Errorf("supervisor: QueueStatRetentionDays must be between 1 and %d, got %d", MaxQueueStatRetentionDays, s.queueStatRetention))
 	}
+	if err := s.reindex.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("supervisor: Reindex: %w", err))
+	}
+	// attorney.ts:900-903: a timer that rebuilt every job index on every interval is never wanted.
+	if s.reindex.Force {
+		errs = append(errs, errors.New("supervisor: Reindex.Force cannot be configured; pass it to a manual pass"))
+	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
 
-	sup := &Supervisor{cfg: s, sem: make(chan struct{}, 1), vacuum: newVacuumState()}
+	sup := &Supervisor{cfg: s, sem: make(chan struct{}, 1), vacuum: newVacuumState(), rebuild: reindexState{warned: map[string]bool{}}}
 	sup.life, sup.stopLife = context.WithCancel(context.Background())
 	// boss.ts:211-216: the timer runs the pass every SuperviseInterval, first one interval after
 	// Start, with no run at start.
@@ -394,6 +438,16 @@ func (s *Supervisor) Stop() {
 // Names that are not queues are ignored. It returns ErrStopped after Stop, and ctx's error when ctx
 // ends first.
 func (s *Supervisor) Supervise(ctx context.Context, queueNames ...string) error {
+	return s.SuperviseWith(ctx, PassOptions{}, queueNames...)
+}
+
+// SuperviseWith is Supervise with options for this pass only: the reindex setting and thresholds,
+// Force included (supervise(name, options), boss.ts:343). Options that fail PassOptions.Validate
+// return its error and run nothing.
+func (s *Supervisor) SuperviseWith(ctx context.Context, opts PassOptions, queueNames ...string) error {
+	if err := opts.Validate(); err != nil {
+		return fmt.Errorf("supervisor: %w", err)
+	}
 	for _, name := range queueNames {
 		if err := schema.ValidateQueueName(name); err != nil {
 			return fmt.Errorf("supervisor: %w", err)
@@ -423,7 +477,7 @@ func (s *Supervisor) Supervise(ctx context.Context, queueNames ...string) error 
 	defer func() { <-s.sem }()
 
 	var errs []error
-	err := s.run(ctx, queueNames, nil, func(err error) { errs = append(errs, err) })
+	err := s.run(ctx, queueNames, opts, nil, func(err error) { errs = append(errs, err) })
 	if ctx.Err() != nil {
 		return s.manualCtxErr(ctx, life)
 	}
@@ -447,17 +501,17 @@ func (s *Supervisor) onTimer(ctx context.Context, t *claimtimer.Timer) error {
 		return nil
 	}
 	defer func() { <-s.sem }()
-	return s.run(ctx, nil, t.Anchor, s.reportError)
+	return s.run(ctx, nil, PassOptions{}, t.Anchor, s.reportError)
 }
 
 // run is one pass with panics turned into errors, so no pass ends the process or the loop.
-func (s *Supervisor) run(ctx context.Context, names []string, anchor func(), report func(error)) (err error) {
+func (s *Supervisor) run(ctx context.Context, names []string, opts PassOptions, anchor func(), report func(error)) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = &Error{Op: "supervise", Err: fmt.Errorf("panic: %v", r)}
 		}
 	}()
-	return s.pass(ctx, names, anchor, report)
+	return s.pass(ctx, names, opts, anchor, report)
 }
 
 // reportError hands an error to Config.OnError.

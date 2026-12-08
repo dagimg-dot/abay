@@ -48,10 +48,11 @@ type tableGroup struct {
 	names []string
 }
 
-// pass is one supervise pass (boss.ts:361-427). anchor is the timer's Anchor for the background
-// pass and nil for a manual one. report receives the failures of the pass's parts, which do not stop
-// the pass; the returned error is a failure to read the queues or ctx's error.
-func (s *Supervisor) pass(ctx context.Context, names []string, anchor func(), report func(error)) error {
+// pass is one supervise pass (boss.ts:361-427). opts are a manual pass's options, zero for the
+// background pass. anchor is the timer's Anchor for the background pass and nil for a manual one.
+// report receives the failures of the pass's parts, which do not stop the pass; the returned error
+// is a failure to read the queues or ctx's error.
+func (s *Supervisor) pass(ctx context.Context, names []string, opts PassOptions, anchor func(), report func(error)) error {
 	queues, err := s.readQueues(ctx, names)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -117,8 +118,7 @@ func (s *Supervisor) pass(ctx context.Context, names []string, anchor func(), re
 	}
 
 	// boss.ts:410-421: the backoff right after the aggregates it measures, the vacuum check, then
-	// queue_stats retention. The rest of pg-boss's tail (boss.ts:420-426: warning and instance
-	// retention, reindex) is not built yet.
+	// queue_stats retention. Warning and instance retention (boss.ts:420-424) are not built yet.
 	s.applyMonitorBackoff(ctx, report)
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -133,7 +133,16 @@ func (s *Supervisor) pass(ctx context.Context, names []string, anchor func(), re
 			return ctx.Err()
 		}
 	}
-	return nil
+
+	// boss.ts:423-426: last in the pass, since a rebuild is DDL that can run for seconds and nothing
+	// time-sensitive should wait behind it. It covers the job tables of the pass's queues, or every
+	// job table when there are none.
+	tables := make([]string, len(groups))
+	for i, g := range groups {
+		tables[i] = g.table
+	}
+	s.reindex(ctx, tables, opts, report)
+	return ctx.Err()
 }
 
 // fail reports a failed part of the pass, unless the pass's context has ended, in which case the

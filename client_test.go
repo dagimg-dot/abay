@@ -35,6 +35,13 @@ func TestNewValidatesConfig(t *testing.T) {
 		"flow interval negative":    func() Config { c := base(); c.FlowInterval = -time.Second; return c }(),
 		"stat retention negative":   func() Config { c := base(); c.QueueStatRetentionDays = -1; return c }(),
 		"stat retention too long":   func() Config { c := base(); c.QueueStatRetentionDays = 366; return c }(),
+		"reindex interval short":    func() Config { c := base(); c.ReindexInterval = 999 * time.Millisecond; return c }(),
+		"reindex interval long":     func() Config { c := base(); c.ReindexInterval = 25 * time.Hour; return c }(),
+		"reindex force":             func() Config { c := base(); c.ReindexOptions.Force = true; return c }(),
+		"reindex min pages":         func() Config { c := base(); c.ReindexOptions.MinPages = Ptr(-1); return c }(),
+		"reindex entries negative":  func() Config { c := base(); c.ReindexOptions.MaxEntriesPerPage = -1; return c }(),
+		"reindex ratio negative":    func() Config { c := base(); c.ReindexOptions.MinSizeRatio = Ptr(-1.0); return c }(),
+		"reindex bytes negative":    func() Config { c := base(); c.ReindexOptions.MaxIndexBytes = -1; return c }(),
 	}
 	for name, cfg := range cases {
 		if _, err := New(cfg); !errors.Is(err, ErrInvalidConfig) {
@@ -52,7 +59,8 @@ func TestNewValidatesConfig(t *testing.T) {
 		s.superviseInterval != DefaultSuperviseInterval || s.monitorInterval != DefaultMonitorInterval ||
 		s.maintenanceInterval != DefaultMaintenanceInterval || s.queueCacheInterval != DefaultQueueCacheInterval ||
 		s.cronMonitorInterval != DefaultCronMonitorInterval || s.clockMonitorInterval != DefaultClockMonitorInterval ||
-		s.persistQueueStats || s.queueStatRetentionDays != DefaultQueueStatRetentionDays || DefaultQueueStatRetentionDays != 7 {
+		s.persistQueueStats || s.queueStatRetentionDays != DefaultQueueStatRetentionDays || DefaultQueueStatRetentionDays != 7 ||
+		!s.reindex || s.reindexInterval != DefaultReindexInterval || DefaultReindexInterval != 24*time.Hour {
 		t.Errorf("defaults not applied: %+v", s)
 	}
 	if c.Schema() != `"My-Schema"` {
