@@ -371,10 +371,12 @@ func (g *registry) start(c *Client, rt *runtime) error {
 	return nil
 }
 
-// stop ends the heartbeat, waiting for a statement in flight until ctx ends, then marks the row
-// stopped (registrar.ts stop). The mark is best effort and silent, as in pg-boss: a row that misses
-// it goes quiet after three heartbeats, as a crashed one does. It runs even when ctx has ended,
-// bounded by registryStopTimeout.
+// stop ends the heartbeat, cancelling a statement in flight, then marks the row stopped
+// (registrar.ts stop). pg-boss waits for the beat in flight; abay cancels it, so a database that does
+// not answer cannot hold Stop for the beat's own timeout. A beat that still lands after the mark
+// leaves stopped_on alone. The mark is best effort and silent, as in pg-boss: a row that misses it
+// goes quiet after three heartbeats, as a crashed one does. It runs even when ctx has ended, bounded
+// by registryStopTimeout.
 func (g *registry) stop(ctx context.Context) error {
 	g.mu.Lock()
 	r := g.run
@@ -384,13 +386,8 @@ func (g *registry) stop(ctx context.Context) error {
 		return nil
 	}
 	close(r.quit)
-	select {
-	case <-r.done:
-	case <-ctx.Done():
-		r.cancel()
-		<-r.done
-	}
 	r.cancel()
+	<-r.done
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), registryStopTimeout)
 	defer cancel()
 	_, _ = r.rt.pool.Exec(sctx, plans.StopInstance(r.c.cfg.schema), r.c.instanceID)

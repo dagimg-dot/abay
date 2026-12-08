@@ -577,7 +577,7 @@ abay changes and additions:
 - `config` records the `Config` fields that are neither connection settings nor hooks, by their lowerCamelCase names, durations in seconds with a `Seconds` suffix, through an allowlist as in pg-boss. `adapter` is `abay` or `caller`, `poolMaxConns` the pool's size, `startAttempt` the attempt the registration came from when it was not the first. `persist_warnings` is `Config.PersistWarnings`, and `config` carries `persistWarnings` and `warningRetentionDays`, as pg-boss records them.
 - A worker entry records the options `Work` was given (`pollingIntervalSeconds` only when set), its batch size, the jobs its workers hold, and the latest fetch, end of a batch and failed fetch of its workers. Times are UTC with milliseconds, as JavaScript's `toISOString` writes them.
 - Registry statements have a 30 s timeout, and the stop mark 5 s, so `Stop` with an ended context still marks the row. pg-boss sets none.
-- `Stop` cancels a heartbeat in flight once its context ends. pg-boss waits for it.
+- `Stop` cancels a heartbeat in flight rather than waiting for it, so a database that does not answer cannot hold `Stop` for the beat's 30 s timeout. A beat that lands after the stop mark leaves `stopped_on` alone. pg-boss waits for it.
 - The two pass-tail statements run on their own: a failed delete is reported and the trim still runs. pg-boss skips the trim.
 - Every value is a bind parameter, including the retention days and the kept counts pg-boss interpolates.
 - An empty `InstanceName` means no name. pg-boss rejects an empty string.

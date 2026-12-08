@@ -269,6 +269,52 @@ func TestInstanceHeartbeatFailureRecovers(t *testing.T) {
 	}
 }
 
+// Stop with context.Background() does not wait for a heartbeat that gets no answer: the beat in
+// flight is cancelled, and only the stop mark, bounded by registryStopTimeout, is waited for. Here
+// both wait on a row lock that the test holds.
+func TestInstanceStopCancelsStuckHeartbeat(t *testing.T) {
+	t.Parallel()
+	cfg := registryConfig(t)
+	cfg.InstanceHeartbeat = time.Second
+	c := startClient(t, cfg)
+	id := c.InstanceID()
+	reader := testdb.Pool(t, 2)
+	tx, err := reader.Begin(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(bg) }()
+	if _, err := tx.Exec(bg, `SELECT 1 FROM `+cfg.Schema+`.instance WHERE id = $1 FOR UPDATE`, id); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, eventually, "a heartbeat waiting on the row lock", func() bool {
+		var n int
+		err := reader.QueryRow(bg, `SELECT count(*)::int FROM pg_stat_activity
+      WHERE wait_event_type = 'Lock' AND query LIKE '%ON CONFLICT (id) DO UPDATE%' AND query LIKE '%' || $1 || '%'`, cfg.Schema).Scan(&n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n > 0
+	})
+	start := time.Now()
+	stopped := make(chan error, 1)
+	go func() { stopped <- c.Stop(bg) }()
+	// Waiting for the beat would take until registryOpTimeout ends it; the stop mark alone takes
+	// registryStopTimeout.
+	limit := registryOpTimeout / 2
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		t.Logf("Stop returned after %s with a heartbeat stuck on a lock", time.Since(start).Round(time.Millisecond))
+	case <-time.After(limit):
+		_ = tx.Rollback(bg)
+		<-stopped
+		t.Fatalf("Stop(context.Background()) took %s, want under %s: it waited for the stuck heartbeat", time.Since(start).Round(time.Millisecond), limit)
+	}
+}
+
 // Two clients on one schema are listed oldest first with their own fields; GetInstances pages by
 // Limit and After and validates both (index.ts getInstances, attorney.ts assertListLimit and
 // assertListAfter; registrar.ts getInstances on a deleted After).
