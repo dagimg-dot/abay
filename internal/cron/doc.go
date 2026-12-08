@@ -6,8 +6,9 @@
 // (Parse, the cron-parser dialect pg-boss accepts), zones (LoadLocation), the per-instant rule
 // with pg-boss's DST handling (Schedule.Matches), the occurrence queries built on it (Next, Prev,
 // Latest, Between, Due, FirstInMinute), previewSchedule's listing (Preview), and the pure part of
-// a pass (Pass, State, PlanMinute, PlanSecond, MissedOccurrence). Nothing here touches the
-// database.
+// a pass (Pass, State, PlanMinute, PlanSecond, MissedOccurrence). MinuteSend and MissedRange are
+// the part of a pass that a cron expression and an RRULE share; the timekeeper feeds them a rule's
+// occurrences from package rrule. Nothing here touches the database.
 //
 // # Instants and bounds
 //

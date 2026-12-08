@@ -1,11 +1,13 @@
 // Package timekeeper is abay's scheduler, the database side of pg-boss 12.41.0's Timekeeper
-// (src/timekeeper.ts) over the expression engine in internal/cron.
+// (src/timekeeper.ts) over the expression engines in internal/cron and internal/rrule.
 //
 // # Storage
 //
 // Store, StoreEvery, Remove, RemoveAll, List and Get read and write the schedule table. A schedule
 // is a row keyed (queue, key) holding a recurrence, a payload and the send options of its jobs.
-// Validation happens at write time, so a row the API wrote can always be evaluated.
+// The row's kind is 'cron', 'rrule' or 'every'. Store decides between 'cron' and 'rrule' once, with
+// rrule.IsRule (pg-boss isRrule), and every reader takes the kind from the row. Validation happens
+// at write time, so a row the API wrote can always be evaluated.
 //
 // # The pass
 //
@@ -14,7 +16,10 @@
 // reads every schedule with its queue, evaluates each at one instant of database time with
 // internal/cron (minute precision: the latest occurrence of the 60-second due window, filed as the
 // first occurrence of its UTC minute; second precision: every occurrence after the cursor;
-// `missed: once` after a gap), and sends what came due with one statement per job table. That
+// `missed: once` after a gap), and sends what came due with one statement per job table. An RRULE
+// schedule is always minute precision, and the pass reads every one of its occurrences in the due
+// window rather than only the latest (pg-boss readOccurrences), so two occurrences in different
+// minutes of one window each get a job. That
 // statement inserts the jobs and moves schedule.sent_on by compare-and-set in the same
 // transaction, so an occurrence is created exactly once even when two instances race or the lease
 // changes hands. An instance whose claim was refused retries when the row it lost to comes due,
@@ -38,8 +43,7 @@
 //
 // # Not ported
 //
-// RRULE schedules (stored with kind 'rrule') are refused at write time and skipped with one
-// warning by the pass. The rolling-upgrade bridge to pg-boss's send-it queue, the kind relabel of
-// rows written by older pg-boss releases, and previewSchedule's database default are not needed in
-// a Go-only deployment.
+// The rolling-upgrade bridge to pg-boss's send-it queue, the kind relabel of rows written by older
+// pg-boss releases (dueOccurrences reading a row the other way when its kind disagrees with its
+// expression), and previewSchedule's database default are not needed in a Go-only deployment.
 package timekeeper

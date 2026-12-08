@@ -35,7 +35,7 @@ const (
 	PrecisionMinute Precision = "minute"
 	// PrecisionSecond has the instance holding the scheduler's claim evaluate the schedule every
 	// second and send a job for every occurrence, so a 6-field expression can fire several times a
-	// minute.
+	// minute. An RRULE schedule accepts it and is still sent by the minute, as pg-boss sends one.
 	PrecisionSecond Precision = "second"
 )
 
@@ -48,8 +48,8 @@ const (
 	ScheduleKindCron ScheduleKind = "cron"
 	// ScheduleKindEvery is an interval, stored by ScheduleEvery.
 	ScheduleKindEvery ScheduleKind = "every"
-	// ScheduleKindRRule is an RRULE. abay neither stores nor evaluates these; a row of this kind
-	// written by other means is listed by GetSchedules and skipped by the scheduler.
+	// ScheduleKindRRule is an RFC 5545 recurrence rule, stored by Schedule when its expression is
+	// one (pg-boss isRrule).
 	ScheduleKindRRule ScheduleKind = "rrule"
 )
 
@@ -68,15 +68,18 @@ type ScheduleOptions struct {
 	// schedule with the same key. Default "". Same characters as a queue name.
 	Key string
 
-	// TimeZone is the IANA zone (for example "Europe/Berlin") a cron expression is read in, with
-	// daylight saving transitions handled as cron does. Default UTC. Cron schedules only.
+	// TimeZone is the IANA zone (for example "Europe/Berlin") a cron expression or an RRULE is read
+	// in, with daylight saving transitions handled as cron does for a cron expression and as RFC
+	// 5545 says for an RRULE. Default UTC. An RRULE whose DTSTART names a TZID is read in that zone
+	// instead, though TimeZone must still be valid. Not for interval schedules.
 	TimeZone string
 
-	// Missed is what a cron schedule sends for occurrences that came due while no scheduler pass
-	// ran. Default MissedSkip. An interval schedule always skips missed ticks.
+	// Missed is what a cron or RRULE schedule sends for occurrences that came due while no
+	// scheduler pass ran. Default MissedSkip. An interval schedule always skips missed ticks.
 	Missed MissedPolicy
 
-	// Precision is PrecisionMinute (the default) or PrecisionSecond. Cron schedules only.
+	// Precision is PrecisionMinute (the default) or PrecisionSecond. Not for interval schedules.
+	// An RRULE schedule is always sent by the minute.
 	Precision Precision
 
 	// AllowBacklog lets an interval schedule target a queue with the standard policy, where jobs
@@ -128,16 +131,15 @@ type Schedule struct {
 	Queue string
 	// Key tells the queue's schedules apart; "" is the default schedule.
 	Key string
-	// Kind is the recurrence: ScheduleKindCron or ScheduleKindEvery (or ScheduleKindRRule for a row
-	// abay did not write).
+	// Kind is the recurrence: ScheduleKindCron, ScheduleKindRRule or ScheduleKindEvery.
 	Kind ScheduleKind
-	// Cron is the cron expression of a cron schedule (or the RRULE text of an rrule row); "" for
-	// an interval schedule.
+	// Cron is the expression of a cron or RRULE schedule, as it was stored; "" for an interval
+	// schedule.
 	Cron string
 	// Every is the interval of an interval schedule; 0 otherwise.
 	Every time.Duration
-	// TimeZone is the zone a cron schedule is read in ("UTC" when none was given); "" for an
-	// interval schedule.
+	// TimeZone is the zone a cron or RRULE schedule is read in ("UTC" when none was given); "" for
+	// an interval schedule.
 	TimeZone string
 	// Data is the payload of every job the schedule creates; nil when there is none.
 	Data json.RawMessage
@@ -150,9 +152,18 @@ type Schedule struct {
 	LastJobID string
 }
 
-// Schedule creates or replaces the cron schedule (queue, opts.Key): a job with data is sent to
-// queue at every occurrence of cron. cron is a 5-field (minute hour day-of-month month day-of-week)
-// or 6-field (with seconds first) expression, read in opts.TimeZone.
+// Schedule creates or replaces the cron or RRULE schedule (queue, opts.Key): a job with data is sent
+// to queue at every occurrence of cron. cron is a 5-field (minute hour day-of-month month
+// day-of-week) or 6-field (with seconds first) expression, read in opts.TimeZone, or an RFC 5545
+// recurrence rule, as pg-boss's schedule() takes one.
+//
+// An RRULE is told apart as pg-boss's isRrule does: an iCalendar property at the head of a line, or
+// a FREQ= part. It is either the rule value on its own ("FREQ=WEEKLY;BYDAY=MO;BYHOUR=9") or the
+// DTSTART, RRULE, RDATE and EXDATE lines of a calendar entry. A rule without DTSTART recurs from
+// midnight on 1970-01-01 in opts.TimeZone, so an INTERVAL has the same phase on every instance. A
+// rule with no occurrence left after the database's clock is refused, because it would never send
+// a job. A rule is sent by the minute: one job per UTC minute that holds an occurrence. GetSchedules
+// reports it with ScheduleKindRRule.
 //
 // Every started client with Config.Schedule (the default) takes part in scheduling: one instance at
 // a time wins a claim in the database and sends what is due for the whole deployment, and each
@@ -169,8 +180,8 @@ type Schedule struct {
 // Storing the same definition again keeps the schedule's place; a changed expression, zone or
 // precision starts it afresh from now, so nothing before now is owed.
 //
-// An invalid expression, zone or option returns an error wrapping ErrInvalidArgument, an RRULE one
-// wrapping ErrNotSupported, and a queue or dead letter queue that does not exist one wrapping
+// An invalid expression, zone or option, or a spent RRULE, returns an error wrapping
+// ErrInvalidArgument, and a queue or dead letter queue that does not exist one wrapping
 // ErrQueueNotFound. Schedule returns ErrNotStarted before Start.
 func (c *Client) Schedule(ctx context.Context, queue, cron string, data any, opts ScheduleOptions) error {
 	tkOpts, body, err := opts.resolve(queue, data)
@@ -457,8 +468,6 @@ func scheduleError(op, queue string, err error) error {
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, timekeeper.ErrNotSupported):
-		return fmt.Errorf("%w: %s", ErrNotSupported, trimCause(err, timekeeper.ErrNotSupported))
 	case errors.Is(err, timekeeper.ErrInvalidSchedule):
 		return fmt.Errorf("%w: %s", ErrInvalidArgument, trimCause(err, timekeeper.ErrInvalidSchedule))
 	case errors.Is(err, timekeeper.ErrQueueNotFound):

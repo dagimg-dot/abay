@@ -224,6 +224,41 @@ func TestScheduleSecondPrecisionWorked(t *testing.T) {
 	}
 }
 
+// rruleTest.ts 'sends a job for a schedule created from a recurrence rule': a minutely rule sends a
+// job, and GetSchedules reports it as an RRULE. A schedule owes nothing from before it was stored,
+// so its cursor goes back a minute for the first pass to send, as in pg-boss's test.
+func TestScheduleRRuleWorked(t *testing.T) {
+	t.Parallel()
+	c := startClient(t, schedConfig(t))
+	mustCreate(t, c, "rule", QueueOptions{})
+	if err := c.Schedule(bg, "rule", "FREQ=MINUTELY", map[string]any{"rule": true}, ScheduleOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := c.runtime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.pool.Exec(bg, `UPDATE `+c.cfg.schema+`.schedule SET sent_on = sent_on - interval '1 minute'`); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 8*time.Second, "the rule's job in the database", func() bool {
+		jobs, err := c.FindJobs(bg, "rule", FindJobsOptions{})
+		return err == nil && len(jobs) == 1
+	})
+	jobs, err := c.FindJobs(bg, "rule", FindJobsOptions{})
+	if err != nil || len(jobs) != 1 || string(jobs[0].Data) != `{"rule": true}` {
+		t.Fatalf("jobs %+v %v", jobs, err)
+	}
+	waitFor(t, 8*time.Second, "the rule's last job id", func() bool {
+		s, err := c.GetSchedules(bg, GetSchedulesOptions{Queue: "rule"})
+		return err == nil && len(s) == 1 && s[0].LastJobID != ""
+	})
+	s := mustSchedules(t, c, GetSchedulesOptions{Queue: "rule"})[0]
+	if s.Kind != ScheduleKindRRule || s.Cron != "FREQ=MINUTELY" || s.TimeZone != "UTC" || s.Every != 0 || s.LastJobID != jobs[0].ID {
+		t.Fatalf("schedule %+v", s)
+	}
+}
+
 // A 250ms interval schedule on a short, notify queue is worked end to end at about four jobs a
 // second, each once.
 func TestScheduleEveryWorked(t *testing.T) {
@@ -287,7 +322,7 @@ func TestScheduleEveryValidation(t *testing.T) {
 		{"below 100ms", "ok", 99 * time.Millisecond, ScheduleOptions{}, "at least 100ms"},
 		{"not whole milliseconds", "ok", 250*time.Millisecond + time.Microsecond, ScheduleOptions{}, "whole number of milliseconds"},
 		{"time zone", "ok", time.Second, ScheduleOptions{TimeZone: "UTC"}, "takes no time zone"},
-		{"precision", "ok", time.Second, ScheduleOptions{Precision: PrecisionSecond}, "cron schedules only"},
+		{"precision", "ok", time.Second, ScheduleOptions{Precision: PrecisionSecond}, "cron and RRULE schedules only"},
 		{"missed once", "ok", time.Second, ScheduleOptions{Missed: MissedOnce}, "always skips missed ticks"},
 		{"debounce", "ok", time.Second, ScheduleOptions{Job: SendOptions{Throttle: time.Second, Debounce: true}}, "singletonNextSlot"},
 	}
@@ -308,16 +343,20 @@ func TestScheduleEveryValidation(t *testing.T) {
 	}
 }
 
-// RRULE is not supported, an unknown queue or dead letter queue is not found, invalid input is an
-// invalid argument, and nothing works before Start.
+// An unknown queue or dead letter queue is not found, invalid input (a broken or spent RRULE
+// included) is an invalid argument, and nothing works before Start.
 func TestScheduleErrors(t *testing.T) {
 	t.Parallel()
 	c, cfg := startNew(t)
 	mustCreate(t, c, "q", QueueOptions{Policy: PolicyShort, Notify: true})
 
-	err := c.Schedule(bg, "q", "RRULE:FREQ=MINUTELY", nil, ScheduleOptions{})
-	if !errors.Is(err, ErrNotSupported) || errors.Is(err, ErrInvalidArgument) || strings.Contains(err.Error(), "timekeeper") {
-		t.Fatalf("RRULE: %v", err)
+	err := c.Schedule(bg, "q", "FREQ=DAILY;BYHOURS=9", nil, ScheduleOptions{})
+	if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), `Unsupported part "BYHOURS=9"`) || strings.Contains(err.Error(), "timekeeper") {
+		t.Fatalf("invalid RRULE: %v", err)
+	}
+	err = c.Schedule(bg, "q", "DTSTART:20200101T000000Z\nRRULE:FREQ=DAILY;COUNT=3", nil, ScheduleOptions{})
+	if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "no occurrence left") {
+		t.Fatalf("spent RRULE: %v", err)
 	}
 	if err := c.Schedule(bg, "nope", "* * * * *", nil, ScheduleOptions{}); !errors.Is(err, ErrQueueNotFound) || !strings.Contains(err.Error(), "nope") {
 		t.Fatalf("unknown queue: %v", err)

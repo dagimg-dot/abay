@@ -52,7 +52,7 @@ Whichever abay instance wins a claim does that work for every instance on the sc
 
 ### D3. pgx v5 is the only runtime dependency
 
-- `github.com/jackc/pgx/v5` with `pgxpool`. No ORM, no assertion library, no cron library.
+- `github.com/jackc/pgx/v5` with `pgxpool`. No ORM, no assertion library, no cron library, no RRULE library.
 - Every data method accepts an optional caller-owned transaction. The abstraction is one small interface satisfied by `*pgxpool.Pool`, `*pgx.Conn` and `pgx.Tx`:
 
 ```go
@@ -260,6 +260,7 @@ abay/
     plans/                SQL builders for every statement
     supervisor/           monitor pass (statistics, expiry, heartbeat), maintain pass (retention), vacuum check
     cron/                 cron expression parser and per-instant matcher, DST rules
+    rrule/                RFC 5545 recurrence rule parser and evaluator, standard library only
     timekeeper/           schedule pass: claim, due evaluation, sent_on compare-and-set send
     leader/               lease engine behind Client.Leader
     listener/             LISTEN/NOTIFY connection with heartbeat and reconnect
@@ -288,7 +289,7 @@ A started client runs its components in this order: queue cache, listener, super
 | M1c | SQL API (D7): `abay.send`, `abay.send_batch` inside the abay schema, generated from the M1b insert builder, with the equality test against Go's `Send`; abay's own schema versions and migrations | done |
 | M2 | Worker runtime: `Work`/`OffWork`, polling loop, local concurrency, handler timeout, heartbeats, graceful `Stop`, LISTEN/NOTIFY wake-ups | done |
 | M3 | Supervisor: claim timer, per-queue monitor claim with expiry and heartbeat failure, per-queue maintain claim with retention deletes, manual `Supervise` | done |
-| M4 | Scheduling: cron parser and matcher, `Schedule`/`Unschedule`/`GetSchedules`, cron pass with exactly-once send, time zones and DST, `missed: skip|once` | done, including second precision (moved up from M6), interval schedules and `Leader` (D8). RRULE is rejected as not supported |
+| M4 | Scheduling: cron parser and matcher, `Schedule`/`Unschedule`/`GetSchedules`, cron pass with exactly-once send, time zones and DST, `missed: skip|once` | done, including second precision (moved up from M6), interval schedules and `Leader` (D8). RRULE came in M6c |
 | M5a | Group concurrency: `GroupConcurrency` on fetch and work (default limit and tiers) with the post-commit give-back, `LocalGroupConcurrency` on work, wake-ups when a slot frees (see "Group concurrency" below) | done |
 | M5b | Dead letter redrive: `Redrive` and `PreviewRedrive` with every pg-boss filter, policy conflicts failed in place, dependency rows moved to the redriven job, wake-ups of the destination queues (see "Dead letter redrive" below) | done |
 | M5c | Pub/sub: `Subscribe`, `Unsubscribe`, `GetSubscriptions`, and `Publish` as one statement that sends to every subscribed queue, with the SQL function `publish` and wake-ups of the subscribed queues (see "Pub/sub" below) | done |
@@ -296,7 +297,7 @@ A started client runs its components in this order: queue cache, listener, super
 | M5e | Flows: `Flow` with parents in the call or existing, the flow resolver with its interval claim, `ResolveFlow`, `GetDependencies` and `GetDependents`, release within milliseconds through hints and NOTIFY (see "Flows" below) | done |
 | M6a | Statistics cache and warnings: the monitor's count into the queue row under the stats try-lock, the monitor backoff, `GetQueueStats` from the cache, the backlog, paused-queue, backoff, xmin-horizon and autovacuum-disabled warnings (see "Queue statistics and monitor warnings" below) | done |
 | M6b | Statistics history: `queue_stats` rows per count with their partitions and retention, the throughput counters (deltas, latency histograms, `ReadyOldestSeconds`) and the late-count true-up, history options on `GetQueueStats` (see "Queue statistics history" below) | done |
-| M6c | Operations: instance registry, warnings table, RRULE, rebuild of bloated job indexes | rebuild of bloated job indexes, instance registry and warnings table done (see "Index rebuild", "Instance registry" and "Warning table" below); RRULE planned |
+| M6c | Operations: instance registry, warnings table, RRULE, rebuild of bloated job indexes | done (see "Index rebuild", "Instance registry", "Warning table" and "RRULE schedules" below) |
 
 ### Runtime fixes that the SQL does not carry
 
@@ -570,6 +571,43 @@ Measured on the test database (PostgreSQL 18.7 in Docker, tmpfs, three runs), wi
 - A write through `Client.warn`, median of 51: 0.04 to 0.14 ms.
 - `GetWarnings`, median of 21: 20 rows 0.11 to 0.13 ms; 20 rows after the 50,000th 0.20 to 0.46 ms; 20 rows of a type that is 10% of the table 0.17 to 0.56 ms; the default 1,000 rows 3.1 to 6.9 ms, of which the query is 1.5 to 3.7 ms and the rest decoding the JSON. A type with no rows walks the whole index: 20 ms.
 - The retention with nothing to delete: 0.12 to 0.28 ms. Deleting a day's rows (about 270): 0.5 to 1.9 ms.
+
+### RRULE schedules (M6c)
+
+Ported from pg-boss 12.41.0:
+- The format test (`rrule.ts` `isRrule`, `RRULE_SHAPE`), as `rrule.IsRule`. `Store` decides a schedule's kind with it once, when it writes the row (`timekeeper.ts` `schedule`), and every reader takes the kind from the row. Replacing a cron expression with a rule, or back, rewrites the kind.
+- The validation (`rrule.ts` `toIcs`, `assertParts`, `assertDates`, `assertValues`, `assertRrule`), with pg-boss's messages. The expression is judged before the zone, and the zone is judged even when `DTSTART` names a `TZID`. The strict RFC 5545 checks pg-boss turns on (`buildRule`, `strict: true`) are rrule-temporal's `enforceStrictRfc`, with rrule-temporal's messages. A bad zone wraps `cron.ErrUnknownTimeZone`, in the words a cron schedule uses.
+- The spent check (`rrule.ts` `assertRruleSends`, called from `schedule`). `Store` refuses a rule with no occurrence after `job_now()`, judged on the database's clock as the pass is.
+- The anchor (`EPOCH_DTSTART`). A rule without `DTSTART` recurs from 1970-01-01T00:00:00, floating, in the schedule's zone.
+- The zone (`buildRule`). A `TZID` on `DTSTART` decides it, else the schedule's zone. A UTC `DTSTART` is an instant whose local time in that zone the rule repeats.
+- The due read (`timekeeper.ts` `readOccurrences`, `rrule.ts` `occurrencesInWindow`). The pass reads every occurrence of a rule in the 60-second window, where it reads only a cron expression's latest.
+- The catch-up (`missedOccurrence`, `rrule.ts` `latestOccurrenceBefore`, `STEP_SECONDS`, `STEP_GROWTH`). Under `missed: once` the pass reads the latest occurrence in (max(last pass, `created_on`), window start] over windows that widen backwards from an hour, four times wider each step.
+- The send (`minuteSend`, `firstOccurrenceOfMinute`). `cron.MinuteSend` is now shared by both formats: one job per UTC minute, compared with the cursor by the minute's first occurrence, the cursor moved to the newest occurrence, only the latest after a gap under `once`.
+- The failures (`cron`). A due window or a minute that cannot be read skips the row with "could not be evaluated and was skipped". A catch-up that cannot be read warns "could not be caught up on the gap since the last cron pass" and still sends what is due now, since pg-boss keeps the two reads in separate tries. Both are `invalid_schedule` warnings, once per definition.
+- Precision (`isSecondCron`). Only a cron row is ever second precision. A rule accepts `precision: 'second'` and is sent by the minute.
+- Schema: `kind` and its `'rrule'` value were in schema version 1. This changed no DDL and no manifest.
+
+The evaluator is abay's own (`internal/rrule`). pg-boss evaluates rules with rrule-temporal and the Temporal polyfill. abay keeps pgx as its only dependency (D3), so it parses and evaluates RFC 5545 itself, in about 1,600 lines of standard library Go. pg-boss's `test/rruleTest.ts` is the specification: every case that applies is ported, with its name. Where pg-boss says nothing and defers to rrule-temporal, abay follows RFC 5545, and the package doc lists each choice. The tests add 39 examples of RFC 5545 3.8.5.3, daylight saving in New York and London, leap years, `BYSETPOS`, negative `BYMONTHDAY`, a check that `Next`, `Between` and `Latest` agree over four zones, and a fuzz test of the parser.
+
+abay changes and additions:
+- Daylight saving follows RFC 5545. A `DTSTART`, `RDATE`, `EXDATE` or floating `UNTIL` at a skipped local time means the instant the gap's length later (3.3.5), and one at a repeated local time its first instant. A generated occurrence at a skipped local time is dropped (3.3.10), as rrule-temporal and abay's cron do. One at a repeated local time happens once, at its first instant. `HOURLY`, `MINUTELY` and `SECONDLY` step in elapsed time, so a repeated hour holds occurrences in both copies.
+- Every query is bounded by `rrule.MaxSteps`, a million periods, days or candidates, and fails with `rrule.ErrSearchLimit` past it. rrule-temporal stops at 10,000 iterations of its own. A rule with no occurrence in the next 401 years is spent: the Gregorian calendar repeats every 400 years.
+- A `COUNT` rule counts its occurrences from `DTSTART` once per parsed rule. A pass parses each rule again, so a rule with a large `COUNT` pays the walk once a pass.
+- `Latest` reads a finite rule back from its last occurrence rather than from the end of the range. The case pg-boss narrows its steps for, a per-second rule whose `UNTIL` passed days before the gap, answers at once.
+- Refused where pg-boss accepts: `RSCALE` other than `GREGORIAN`, `SKIP=BACKWARD` and `SKIP=FORWARD`, which abay does not evaluate; `BYHOUR`, `BYMINUTE` or `BYSECOND` with a `DATE` `DTSTART`, which RFC 5545 forbids; a `BYDAY` ordinal beyond 53 or a `BYSETPOS` beyond 366 either way, which can never match.
+- A `DTSTART` the rule does not produce is not an occurrence, as in rrule-temporal. RFC 5545 counts it as the first one.
+- An `RDATE` `PERIOD` stands for its start.
+- `Store` reads `job_now()` for the spent check, one extra round trip for a rule. pg-boss uses its cached database time.
+- `ErrNotSupported` is no longer returned by any call. It stays exported so code that checks for it still compiles. The internal `timekeeper.ErrNotSupported` is gone. `StoreEvery`'s message for a precision now says "cron and RRULE schedules only".
+- Not ported: `previewSchedule`, which abay does not have for either format, and the kind relabel (`dueOccurrences` reading a row the other way when its kind disagrees with its expression), which only rows written by older pg-boss releases need.
+
+Measured with `go test -bench` in `internal/rrule` (Go 1.27.4, an 8-core arm64 laptop, three runs of 300 ms each; ranges are the three results). The rules are a daily one, weekdays at two times, the last Friday of the month, the last weekday by `BYSETPOS`, `BYWEEKNO=20`, every 15 seconds, every second of the first of the month, a calendar entry with `EXDATE` and `RDATE`, and a daily `COUNT=1000`:
+- `Next`, the read storing a rule makes: 0.09 to 1.0 µs for every rule but `BYWEEKNO`, which takes 29 to 35 µs because each candidate year is built day by day.
+- The 60-second due window a pass reads: 0.05 to 1.8 µs, and 14 to 17 µs for `BYWEEKNO`.
+- A 30-day `missed: once` catch-up: 0.25 to 14 µs, 98 to 105 µs for `BYWEEKNO`, and 3.9 to 4.8 ms for every second of the first of the month, whose last occurrence before the gap's end is a day of 86,400 occurrences read in full.
+- Parsing and binding a rule, which a pass does for each rule row: 5 to 59 µs, most of it loading the zone.
+- The first read of a `COUNT` rule, which walks from `DTSTART`: 38 to 54 µs for a daily `COUNT=1000`, 3.8 to 4.0 ms for a per-second `COUNT=100000`.
+- Not measured: a pass over many rule rows on the database, and the extra round trip `Store` makes.
 
 ### What wakes a worker (M2)
 

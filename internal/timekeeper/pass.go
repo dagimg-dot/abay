@@ -17,6 +17,7 @@ import (
 	"github.com/dagimg-dot/abay/internal/cron"
 	"github.com/dagimg-dot/abay/internal/pgdb"
 	"github.com/dagimg-dot/abay/internal/plans"
+	"github.com/dagimg-dot/abay/internal/rrule"
 	"github.com/dagimg-dot/abay/internal/schema"
 )
 
@@ -40,6 +41,7 @@ type entry struct {
 	row      row
 	missed   cron.MissedPolicy
 	sched    *cron.Schedule // kind cron
+	rule     *rrule.Rule    // kind rrule, always minute precision
 	second   bool           // kind cron evaluated every second
 	every    time.Duration  // kind every
 	job      jobRow         // the job fields every job of the schedule is inserted with
@@ -275,6 +277,10 @@ func (tk *Timekeeper) plan(lastPass time.Time, rows []row) []plan {
 			if s, ok := e.sched.PlanSecond(p, tk.state(e)); ok {
 				todo = append(todo, plan{e, s})
 			}
+		case e.rule != nil:
+			if s, ok := tk.planRule(e, p, broken); ok {
+				todo = append(todo, plan{e, s})
+			}
 		default:
 			if s, ok := e.sched.PlanMinute(p, tk.state(e)); ok {
 				todo = append(todo, plan{e, s})
@@ -287,6 +293,52 @@ func (tk *Timekeeper) plan(lastPass time.Time, rows []row) []plan {
 	tk.secondCache, tk.everyCache = seconds, everys
 	tk.mu.Unlock()
 	return todo
+}
+
+// planRule is the minute-precision evaluation of an RRULE schedule in a pass, pg-boss cron()
+// (timekeeper.ts:945-990) for kind rrule, with ruleSend's errors reported as invalid_schedule
+// warnings: once per definition, like every other unusable row.
+func (tk *Timekeeper) planRule(e *entry, p cron.Pass, broken map[string]bool) (cron.Send, bool) {
+	send, ok, skip, missedErr := ruleSend(e.rule, p, tk.state(e))
+	switch {
+	case skip != nil:
+		tk.warnRow(e.row, broken, skipped(e.row, skip))
+	case missedErr != nil:
+		tk.warnRow(e.row, broken, fmt.Sprintf("Warning: schedule for queue %q (key %q) could not be caught up on the gap since the last cron pass: %v", e.row.name, e.row.key, missedErr))
+	}
+	return send, ok
+}
+
+// ruleSend is what an RRULE schedule sends in a pass at p: every occurrence in the due window
+// (pg-boss readOccurrences, which reads a rule's whole window where it reads only a cron
+// expression's latest occurrence), the latest one in cron.MissedRange under `missed: once`
+// (missedOccurrence), then cron.MinuteSend (minuteSend). A due window or a minute that cannot be
+// read returns skip, and the schedule sends nothing. A catch-up that cannot be read returns
+// missedErr and the due occurrences are still sent, since pg-boss keeps the two reads in separate
+// tries so a catch-up failure does not cost the occurrence due now.
+func ruleSend(r *rrule.Rule, p cron.Pass, st cron.State) (send cron.Send, ok bool, skip, missedErr error) {
+	due, err := r.Between(p.WindowStart(), p.Now)
+	if err != nil {
+		return cron.Send{}, false, err, nil
+	}
+	var missed time.Time
+	hasMissed := false
+	if after, upTo, inGap := cron.MissedRange(p, st); inGap {
+		missed, hasMissed, missedErr = r.Latest(after, upTo)
+		if missedErr != nil {
+			hasMissed = false
+		}
+	}
+	send, ok, err = cron.MinuteSend(p, st, due, missed, hasMissed, r.FirstInMinute)
+	if err != nil {
+		return cron.Send{}, false, err, missedErr
+	}
+	return send, ok, nil, missedErr
+}
+
+// skipped is the warning for a schedule a pass could not evaluate and skipped (timekeeper.ts:940).
+func skipped(x row, err error) string {
+	return fmt.Sprintf("Warning: schedule for queue %q (key %q) could not be evaluated and was skipped: %v", x.name, x.key, err)
 }
 
 // state is what the cron package needs to know about a schedule besides its expression.
@@ -318,7 +370,7 @@ func (tk *Timekeeper) cache(rows []row, broken map[string]bool) []*entry {
 	for _, x := range rows {
 		e, err := resolve(x)
 		if err != nil {
-			tk.warnRow(x, broken, err)
+			tk.warnRow(x, broken, skipped(x, err))
 			continue
 		}
 		out = append(out, e)
@@ -362,7 +414,14 @@ func resolve(x row) (*entry, error) {
 		}
 		e.every = d
 	case plans.ScheduleKindRRule:
-		return nil, fmt.Errorf("%w: RRULE schedules are not evaluated by abay", ErrNotSupported)
+		// rrule.New, not rrule.Validate: a TZID decides the zone, and the pass evaluates a rule
+		// whose stored zone is wrong as pg-boss's does, in DTSTART's zone.
+		r, err := rrule.New(x.cron, x.timezone)
+		if err != nil {
+			return nil, err
+		}
+		e.rule = r
+		e.missed = cron.ReadMissedPolicy(so.Missed)
 	default:
 		return nil, fmt.Errorf("unknown schedule kind %q", x.kind)
 	}
@@ -371,8 +430,9 @@ func resolve(x row) (*entry, error) {
 	return e, nil
 }
 
-// warnRow reports a row that cannot be evaluated, once per definition until it is repaired.
-func (tk *Timekeeper) warnRow(x row, broken map[string]bool, err error) {
+// warnRow reports a row that cannot be evaluated with message, once per definition until it is
+// repaired.
+func (tk *Timekeeper) warnRow(x row, broken map[string]bool, message string) {
 	options := ""
 	if x.options != nil {
 		options = *x.options
@@ -386,9 +446,7 @@ func (tk *Timekeeper) warnRow(x row, broken map[string]bool, err error) {
 		return
 	}
 	// Held until loadMu, which every caller of cache holds, is released.
-	tk.deferWarn(WarningInvalidSchedule,
-		fmt.Sprintf("Warning: schedule for queue %q (key %q) could not be evaluated and was skipped: %v", x.name, x.key, err),
-		map[string]any{"queue": x.name, "key": x.key, "cron": x.cron, "timezone": x.timezone})
+	tk.deferWarn(WarningInvalidSchedule, message, map[string]any{"queue": x.name, "key": x.key, "cron": x.cron, "timezone": x.timezone})
 }
 
 // ---------------------------------------------------------------------------------------------

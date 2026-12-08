@@ -2,7 +2,6 @@ package cron
 
 import (
 	"errors"
-	"regexp"
 	"slices"
 	"time"
 )
@@ -72,15 +71,6 @@ func IsSecondCron(expr string, precision string) bool {
 	return err == nil && e.NamesNonZeroSecond()
 }
 
-var rruleShape = regexp.MustCompile(`(?im)^[ \t]*[a-z][a-z0-9-]*[;:]|(?:^|[\s;])FREQ=`)
-
-// LooksLikeRRule reports whether pg-boss would store expr with kind 'rrule' rather than 'cron'
-// (rrule.ts isRrule): an iCalendar property at the start of any line, or a FREQ= part. No cron
-// expression matches. This package evaluates cron expressions only.
-func LooksLikeRRule(expr string) bool {
-	return rruleShape.MatchString(expr)
-}
-
 // Pass is the clock of one cron pass.
 type Pass struct {
 	// Now is database time (instance clock plus measured skew), read once for the whole pass.
@@ -140,43 +130,70 @@ type Send struct {
 	Through time.Time
 }
 
-// MissedOccurrence is pg-boss missedOccurrence for a cron expression: the occurrence in the gap that
-// a schedule under MissedOnce owes a job for. It is the latest occurrence in
-// (max(LastPass, CreatedOn), WindowStart]. False under MissedSkip, without a LastPass, or when that
-// range is empty.
-func (s *Schedule) MissedOccurrence(p Pass, st State) (time.Time, bool) {
+// MissedRange is the range pg-boss missedOccurrence reads a schedule's catch-up from:
+// (max(LastPass, CreatedOn), WindowStart]. False under MissedSkip, without a LastPass, or when the
+// range is empty. The latest occurrence in it is the one a schedule under MissedOnce owes a job for.
+func MissedRange(p Pass, st State) (after, upTo time.Time, ok bool) {
 	if ReadMissedPolicy(string(st.Missed)) != MissedOnce || p.LastPass.IsZero() {
-		return time.Time{}, false
+		return time.Time{}, time.Time{}, false
 	}
-	from := p.LastPass
-	if st.CreatedOn.After(from) {
-		from = st.CreatedOn
+	after = p.LastPass
+	if st.CreatedOn.After(after) {
+		after = st.CreatedOn
 	}
-	windowStart := p.WindowStart()
-	if !from.Before(windowStart) {
-		return time.Time{}, false
+	upTo = p.WindowStart()
+	if !after.Before(upTo) {
+		return time.Time{}, time.Time{}, false
 	}
-	return s.Latest(from, windowStart)
+	return after, upTo, true
 }
 
-// PlanMinute is pg-boss's minute-precision evaluation of one schedule in a pass (cron() reading
-// dueOccurrences and missedOccurrence, then minuteSend). False means the pass sends nothing for it
-// and runs no statement for it.
-//
-//   - Occurrences: Due(p.Now) (at most one), plus MissedOccurrence under MissedOnce. After a gap
-//     under MissedOnce only the latest of them is sent.
-//   - Nothing when the newest occurrence is at or before st.Hint.
-//   - One job per UTC minute holding an occurrence. Its Occurrence is FirstInMinute of that minute,
-//     so a later occurrence of a minute already sent compares at or before the cursor and inserts
-//     nothing, and its Slot is MinuteSlot of the minute.
-//   - Through is the newest occurrence, which can be later than the last job's Occurrence.
-func (s *Schedule) PlanMinute(p Pass, st State) (Send, bool) {
-	var all []time.Time
-	if missed, ok := s.MissedOccurrence(p, st); ok {
-		all = append(all, missed)
+// MissedOccurrence is pg-boss missedOccurrence for a cron expression: the latest occurrence in
+// MissedRange. False when there is no range or it holds no occurrence.
+func (s *Schedule) MissedOccurrence(p Pass, st State) (time.Time, bool) {
+	after, upTo, ok := MissedRange(p, st)
+	if !ok {
+		return time.Time{}, false
 	}
-	if due, ok := s.Due(p.Now); ok {
-		all = append(all, due)
+	return s.Latest(after, upTo)
+}
+
+// PlanMinute is pg-boss's minute-precision evaluation of one cron schedule in a pass (cron()
+// reading dueOccurrences and missedOccurrence, then minuteSend). False means the pass sends nothing
+// for it and runs no statement for it. Due(p.Now) gives at most one due occurrence, since a cron
+// expression needs only the latest one in the window. MinuteSend says what is sent.
+func (s *Schedule) PlanMinute(p Pass, st State) (Send, bool) {
+	var due []time.Time
+	if d, ok := s.Due(p.Now); ok {
+		due = append(due, d)
+	}
+	missed, hasMissed := s.MissedOccurrence(p, st)
+	send, ok, _ := MinuteSend(p, st, due, missed, hasMissed, func(t time.Time) (time.Time, bool, error) {
+		first, ok := s.FirstInMinute(t)
+		return first, ok, nil
+	})
+	return send, ok
+}
+
+// MinuteSend is pg-boss minuteSend (timekeeper.ts): what a minute-precision schedule sends in a
+// pass, for a cron expression or a rule. due are the occurrences in the due window, oldest first.
+// missed is the catch-up occurrence when hasMissed. firstInMinute is the expression's first
+// occurrence in the UTC minute holding an instant. False means the pass sends nothing for it and
+// runs no statement for it.
+//
+//   - After a gap under MissedOnce only the latest of all the occurrences is sent.
+//   - Nothing when the newest occurrence is at or before st.Hint.
+//   - One job per UTC minute holding an occurrence. Its Occurrence is firstInMinute of that minute,
+//     so a later occurrence of a minute already sent compares at or before the cursor and inserts
+//     nothing, and its Slot is MinuteSlot of the minute. An occurrence stands for its minute when
+//     firstInMinute finds none.
+//   - Through is the newest occurrence, which can be later than the last job's Occurrence.
+//
+// An error from firstInMinute is returned, and the pass skips the schedule.
+func MinuteSend(p Pass, st State, due []time.Time, missed time.Time, hasMissed bool, firstInMinute func(time.Time) (time.Time, bool, error)) (Send, bool, error) {
+	all := slices.Clone(due)
+	if hasMissed {
+		all = append(all, missed)
 	}
 	slices.SortFunc(all, func(a, b time.Time) int { return a.Compare(b) })
 
@@ -185,12 +202,12 @@ func (s *Schedule) PlanMinute(p Pass, st State) (Send, bool) {
 		sent = all[len(all)-1:]
 	}
 	if len(sent) == 0 {
-		return Send{}, false
+		return Send{}, false, nil
 	}
 
 	through := sent[len(sent)-1]
 	if !st.Hint.IsZero() && !through.After(st.Hint) {
-		return Send{}, false
+		return Send{}, false, nil
 	}
 
 	var jobs []Job
@@ -199,13 +216,16 @@ func (s *Schedule) PlanMinute(p Pass, st State) (Send, bool) {
 		if len(jobs) > 0 && jobs[len(jobs)-1].Slot == slot {
 			continue
 		}
-		first, ok := s.FirstInMinute(occurrence)
+		first, ok, err := firstInMinute(occurrence)
+		if err != nil {
+			return Send{}, false, err
+		}
 		if !ok {
 			first = occurrence
 		}
 		jobs = append(jobs, Job{Occurrence: first, Slot: slot})
 	}
-	return Send{Jobs: jobs, Through: through}, true
+	return Send{Jobs: jobs, Through: through}, true, nil
 }
 
 // PlanSecond is pg-boss secondSend: the evaluation of a schedule for which IsSecondCron is true,

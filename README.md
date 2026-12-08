@@ -367,7 +367,37 @@ err := abayClient.Schedule(ctx, "digest", "0 7 * * 1-5", digest{Edition: "mornin
 - Expressions have 5 fields (minute hour day-of-month month day-of-week) or 6 with seconds first.
 - `Precision: abay.PrecisionSecond` evaluates the schedule every second on the lease holder, so a 6-field expression can fire several times a minute. The default, `PrecisionMinute`, sends at most one job per minute.
 - `Missed` decides what happens to occurrences that came due while no instance was scheduling: `MissedSkip` sends nothing for them, `MissedOnce` sends one job for all of them.
-- `Unschedule` removes a schedule, `GetSchedules` lists them, and `DeleteQueue` removes a queue's schedules with it. RRULE schedules are not supported (`ErrNotSupported`).
+- `Unschedule` removes a schedule, `GetSchedules` lists them, and `DeleteQueue` removes a queue's schedules with it.
+
+### RRULE
+
+`Schedule` also takes an RFC 5545 recurrence rule, for calendars cron cannot express. abay tells one from a cron expression as pg-boss does: an iCalendar property at the start of a line, or a `FREQ=` part. `GetSchedules` reports it with `Kind` `abay.ScheduleKindRRule` and the rule in `Cron`.
+
+```go
+// 17:00 on the last weekday of every month, New York time.
+err := abayClient.Schedule(ctx, "invoices", "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;BYHOUR=17;BYMINUTE=0", nil, abay.ScheduleOptions{
+	Key:      "month-end",
+	TimeZone: "America/New_York",
+})
+
+// The recurrence lines of a calendar entry: weekdays at 09:00 Berlin time from September,
+// except Christmas Eve, plus one Sunday.
+err = abayClient.Schedule(ctx, "standup", strings.Join([]string{
+	"DTSTART;TZID=Europe/Berlin:20260901T090000",
+	"RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+	"EXDATE;TZID=Europe/Berlin:20261224T090000",
+	"RDATE;TZID=Europe/Berlin:20261227T100000",
+}, "\n"), nil, abay.ScheduleOptions{Key: "weekdays", Missed: abay.MissedOnce})
+```
+
+- A rule is either the RRULE value on its own or the `DTSTART`, `RRULE`, `RDATE` and `EXDATE` lines of a calendar entry. Every `FREQ`, `INTERVAL`, `COUNT`, `UNTIL`, `WKST` and BYxxx part is supported. `RSCALE` is accepted only as `GREGORIAN`.
+- A rule without `DTSTART` recurs from midnight on 1970-01-01 in `TimeZone`, so an `INTERVAL` has the same phase on every instance. `COUNT` needs a `DTSTART` to count from.
+- A `DTSTART` with a `TZID` decides the zone the rule is read in. `TimeZone` must still be a valid zone.
+- Daylight saving follows RFC 5545. A daily or coarser rule keeps its local time, skips an occurrence whose local time the clocks skip, and sends a repeated local time once, at its first instant. An hourly, minutely or secondly rule counts elapsed time, so it keeps running through both copies of a repeated hour.
+- A rule is sent by the minute: one job for each UTC minute that holds an occurrence. `PrecisionSecond` is accepted and changes nothing.
+- `Missed` works as for cron: `MissedOnce` sends one job for the latest occurrence of the gap.
+- `Schedule` refuses a rule pg-boss refuses, with pg-boss's messages, and a rule with no occurrence left after the database's clock, which would never send a job (`ErrInvalidArgument`). A stored rule that runs out sends nothing more and stays in the table until you remove it.
+- abay evaluates the rules itself, with no dependency. Every read is bounded and gives up after a million steps. `Schedule` refuses a rule whose next occurrence takes more than that to find. The pass skips a rule whose due window does, and reports it with `WarningInvalidSchedule`. A catch-up that does is reported the same way, and the occurrences due now are still sent.
 
 ### Interval schedules
 
@@ -404,6 +434,7 @@ The lease lasts `LeaseTTL` (5 seconds by default) and is renewed every third of 
 | You need | Use |
 |---|---|
 | Work at fixed wall-clock times (daily, hourly, weekdays at 07:00), in a time zone | `Schedule` (cron) |
+| A calendar cron cannot express (the last weekday of the month, every other Tuesday, with exceptions) | `Schedule` (RRULE) |
 | A durable job every N seconds or milliseconds, retried on failure and visible in the job table | `ScheduleEvery` |
 | An in-process loop on one instance, where a skipped tick is harmless, or an interval below 100 ms | `Leader` |
 
@@ -800,7 +831,7 @@ Errors returned by abay wrap these sentinels. Test them with `errors.Is`.
 | `ErrQueueBusy` | `DeleteQueue` could not lock a partitioned queue's table within about three seconds. The queue is left in place; try again. |
 | `ErrNotSettled` | A fenced `Complete`, `Fail`, `Cancel`, `Touch` or `DeleteJob` settled fewer jobs than given: they expired or were claimed again. The result lists the jobs settled; `errors.As` with `*abay.NotSettledError` gives the missing ids. Roll back your transaction if it depends on them. |
 | `ErrFlowRefused` | A queue refused a job of a `Flow` (its policy, a throttle slot or an existing id), so `Flow` created nothing. Change the jobs, or wait for the job holding the slot. |
-| `ErrNotSupported` | The feature is not implemented, such as an RRULE schedule. |
+| `ErrNotSupported` | The feature is not implemented. No call returns it at present; it is kept for code that checks for it. |
 | `ErrLeaseLost` | Cause of a `Leader` function's context when this instance lost the lease. Stop the current run. |
 | `ErrHandlersRunning` | `Stop` cancelled handlers that had not returned `StopHandlerWait` later. Their jobs were failed and everything else was stopped; `errors.As` with `*abay.HandlersRunningError` gives the count and the queues. Make the handlers return when their context is done. |
 | `ErrSchemaNotInstalled` | `Start` with `Migrate` false found no abay schema. Install it with a client that may migrate. |
@@ -870,7 +901,7 @@ What abay has that differs:
 - Schedules stored in the database, including interval schedules down to 100 ms, and `Leader` for in-process loops on one instance.
 - Wake-ups on local sends, NOTIFY and the next due time, so most jobs do not wait for a polling interval.
 
-What abay lacks: a web UI, RRULE schedules, any production track record, and more than one maintainer.
+What abay lacks: a web UI, any production track record, and more than one maintainer.
 
 Other free options with features River keeps in Pro include [Workhorse](https://github.com/stablemates/workhorse) (Apache-2.0, PostgreSQL, workers in several languages, young), [DBOS Transact](https://github.com/dbos-inc/dbos-transact-golang) (MIT, durable workflows and queues on your PostgreSQL) and, if you already run Redis, [asynq](https://github.com/hibiken/asynq) (which cannot enqueue in a transaction with your SQL data).
 

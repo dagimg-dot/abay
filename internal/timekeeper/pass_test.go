@@ -293,26 +293,6 @@ func TestBrokenRowsWarnOnceAndOthersFire(t *testing.T) {
 	noErrors(t, e.rec)
 }
 
-// RRULE is not ported: a row of kind rrule is skipped with one warning, and the others fire.
-func TestRRuleRowSkippedWithOneWarning(t *testing.T) {
-	T0 := time.Date(2026, 1, 1, 12, 0, 15, 0, time.UTC)
-	e := newEnv(t, T0)
-	e.createQueue("rule", abay.QueueOptions{})
-	e.createQueue("cron", abay.QueueOptions{})
-	e.insertRow("rule", "", "rrule", "FREQ=MINUTELY", "UTC", `{}`)
-	e.store("cron", "* * * * *", nil, timekeeper.Options{})
-	e.start(e.newTK())
-	e.advanceTo(T0.Add(3 * minute))
-
-	ws := e.rec.warningsOf(timekeeper.WarningInvalidSchedule)
-	if len(ws) != 1 || ws[0].data["queue"] != "rule" || !strings.Contains(ws[0].msg, "RRULE") {
-		t.Fatalf("warnings = %+v", ws)
-	}
-	if r, c := e.jobs("rule"), e.jobs("cron"); r != 0 || c != 3 {
-		t.Errorf("rule %d cron %d", r, c)
-	}
-}
-
 // scheduleLastJobTest.ts:74 'should record the job the schedule created', 90 'should record each
 // key independently', 155 'leaves updatedOn alone when a schedule fires'; and Wake.
 func TestLastJobIDAndWake(t *testing.T) {

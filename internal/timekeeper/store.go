@@ -15,6 +15,7 @@ import (
 	"github.com/dagimg-dot/abay/internal/cron"
 	"github.com/dagimg-dot/abay/internal/pgdb"
 	"github.com/dagimg-dot/abay/internal/plans"
+	"github.com/dagimg-dot/abay/internal/rrule"
 )
 
 // Errors the storage API wraps. The root package maps them onto its own sentinels.
@@ -24,8 +25,6 @@ var (
 	ErrInvalidSchedule = errors.New("timekeeper: invalid schedule")
 	// ErrQueueNotFound is returned when the schedule's queue does not exist.
 	ErrQueueNotFound = errors.New("timekeeper: queue not found")
-	// ErrNotSupported is returned for a recurrence abay does not evaluate: RRULE.
-	ErrNotSupported = errors.New("timekeeper: not supported")
 )
 
 // List limits of GetSchedules, pg-boss LIST_LIMIT_DEFAULT and LIST_LIMIT_MAX (attorney.ts:725-726).
@@ -67,13 +66,15 @@ type Options struct {
 	// Key tells several schedules of one queue apart. Default "". Same character rule as a queue
 	// name (attorney.ts assertKey).
 	Key string
-	// TimeZone is the IANA zone (or fixed offset) a cron expression is read in. "" is UTC. Cron
-	// schedules only.
+	// TimeZone is the IANA zone (or fixed offset) a cron expression or an RRULE is read in. "" is
+	// UTC. An RRULE whose DTSTART names a TZID is read in that zone instead, but TimeZone is still
+	// judged. Not for interval schedules.
 	TimeZone string
-	// Missed is what a cron schedule sends for occurrences that came due while no pass ran:
-	// "skip" (the default, also "") or "once". Interval schedules always skip.
+	// Missed is what a cron or RRULE schedule sends for occurrences that came due while no pass
+	// ran: "skip" (the default, also "") or "once". Interval schedules always skip.
 	Missed string
-	// Precision is "minute" (the default, also "") or "second". Cron schedules only.
+	// Precision is "minute" (the default, also "") or "second". Not for interval schedules. An
+	// RRULE accepts "second" and is still sent by the minute, as pg-boss sends one.
 	Precision string
 	// AllowBacklog lets an interval schedule target a queue whose policy is standard, where jobs
 	// pile up when a tick takes longer than the interval. abay addition (DESIGN D8).
@@ -96,8 +97,8 @@ type Schedule struct {
 	Key  string
 	// Kind is "cron", "every" or "rrule".
 	Kind string
-	// Expression is the schedule.cron column: the cron expression, or for kind "every" the interval
-	// in Go duration syntax.
+	// Expression is the schedule.cron column: the cron expression, the RRULE text for kind
+	// "rrule", or for kind "every" the interval in Go duration syntax.
 	Expression string
 	// TimeZone is the stored zone, "UTC" when none was stored.
 	TimeZone string
@@ -214,16 +215,19 @@ func readQueue(ctx context.Context, db pgdb.DB, s, name string) (queueInfo, erro
 	return qi, nil
 }
 
-// Store creates or replaces the cron schedule (queue, opts.Key), pg-boss schedule()
-// (timekeeper.ts:1742-1794). expr is a 5- or 6-field cron expression in pg-boss's dialect; data
+// Store creates or replaces the cron or RRULE schedule (queue, opts.Key), pg-boss schedule()
+// (timekeeper.ts:1742-1794). expr is a 5- or 6-field cron expression in pg-boss's dialect, or an
+// RRULE (rrule.IsRule decides which, as pg-boss isRrule does, and the row's kind records it); data
 // is the JSON payload of every job, nil for none. s is the configured schema string. db may be the
 // caller's transaction.
 //
-// Validation, in pg-boss's order: the expression is non-empty, is not an RRULE (ErrNotSupported),
-// parses, and its zone loads; the job options pass send's checks; the key's characters; missed in
-// {skip, once}; precision in {minute, second}; singletonNextSlot is refused with second precision
-// (timekeeper.ts:1782). Then the queue must exist (ErrQueueNotFound), and a key_strict_fifo queue
-// needs a singletonKey, which pg-boss only finds at pass time (timekeeper.ts:1061).
+// Validation, in pg-boss's order: the expression is non-empty; a cron expression parses and its
+// zone loads, or an RRULE passes rrule.Validate; an RRULE has an occurrence after job_now() (pg-boss
+// assertRruleSends, judged on the database's clock as the pass is); the job options pass send's
+// checks; the key's characters; missed in {skip, once}; precision in {minute, second};
+// singletonNextSlot is refused with second precision (timekeeper.ts:1782). Then the queue must
+// exist (ErrQueueNotFound), and a key_strict_fifo queue needs a singletonKey, which pg-boss only
+// finds at pass time (timekeeper.ts:1061).
 //
 // Storing the same definition again keeps the schedule's cursor; a new or changed expression, zone
 // or precision starts it at job_now(), so nothing before now is owed.
@@ -234,10 +238,17 @@ func Store(ctx context.Context, db pgdb.DB, s, queue, expr string, data json.Raw
 	if strings.TrimSpace(expr) == "" {
 		return fmt.Errorf("%w: %w", ErrInvalidSchedule, cron.ErrEmptyExpression)
 	}
-	if cron.LooksLikeRRule(expr) {
-		return fmt.Errorf("%w: RRULE schedules are not supported by abay, only cron expressions and intervals: %q", ErrNotSupported, expr)
+	tz := opts.TimeZone
+	if tz == "" {
+		tz = "UTC"
 	}
-	if _, err := cron.New(expr, opts.TimeZone); err != nil {
+	kind := plans.ScheduleKindCron
+	if rrule.IsRule(expr) {
+		kind = plans.ScheduleKindRRule
+		if err := checkRule(ctx, db, s, expr, tz); err != nil {
+			return err
+		}
+	} else if _, err := cron.New(expr, opts.TimeZone); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidSchedule, err)
 	}
 	if err := checkCommon(data, opts); err != nil {
@@ -262,15 +273,32 @@ func Store(ctx context.Context, db pgdb.DB, s, queue, expr string, data json.Raw
 	if err := checkStrictFIFO(qi, opts.Job); err != nil {
 		return err
 	}
-	tz := opts.TimeZone
-	if tz == "" {
-		tz = "UTC"
-	}
-	return upsert(ctx, db, s, queue, opts.Key, plans.ScheduleKindCron, expr, tz, data, storedOptions{
+	return upsert(ctx, db, s, queue, opts.Key, kind, expr, tz, data, storedOptions{
 		JobOptions: opts.Job,
 		Missed:     opts.Missed,
 		Precision:  opts.Precision,
 	})
+}
+
+// checkRule is pg-boss assertRrule then assertRruleSends (rrule.ts) for an RRULE being stored: the
+// rule and the zone are valid, and the rule has an occurrence after job_now(). A spent rule would
+// sit in the table and never send a job, which is the one failure the caller could not see.
+func checkRule(ctx context.Context, db pgdb.DB, s, expr, tz string) error {
+	if err := rrule.Validate(expr, tz); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidSchedule, err)
+	}
+	r, err := rrule.New(expr, tz)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidSchedule, err)
+	}
+	var nowMs float64
+	if err := db.QueryRow(ctx, plans.GetTime(s)).Scan(&nowMs); err != nil {
+		return fmt.Errorf("timekeeper: read database time: %w", err)
+	}
+	if err := r.CheckSends(time.UnixMilli(int64(nowMs))); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidSchedule, err)
+	}
+	return nil
 }
 
 // StoreEvery creates or replaces the interval schedule (queue, opts.Key): a job at every multiple
@@ -297,7 +325,7 @@ func StoreEvery(ctx context.Context, db pgdb.DB, s, queue string, every time.Dur
 	case opts.Missed != "" && opts.Missed != string(cron.MissedSkip):
 		return invalid("an interval schedule always skips missed ticks: after a pause or a lease handoff it starts from the current occurrence")
 	case opts.Precision != "":
-		return invalid("precision applies to cron schedules only")
+		return invalid("precision applies to cron and RRULE schedules only")
 	case opts.Job.SingletonNextSlot:
 		return invalid("singletonNextSlot is not supported on an interval schedule: each occurrence is inserted once")
 	}

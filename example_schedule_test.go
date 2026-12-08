@@ -53,6 +53,46 @@ func ExampleClient_Schedule() {
 	// digest/weekday-morning: "0 7 * * 1-5" in Europe/Berlin, missed: once
 }
 
+// Schedule also takes an RFC 5545 recurrence rule, for calendars cron cannot express: here 17:00
+// on the last weekday of every month, New York time. GetSchedules reports it as an RRULE.
+func ExampleClient_Schedule_rrule() {
+	url, schema, cleanup := exampleDB()
+	defer cleanup()
+	ctx := context.Background()
+
+	abayClient, err := abay.New(abay.Config{ConnString: url, Schema: schema})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := abayClient.Start(ctx); err != nil {
+		log.Fatal(err)
+	}
+	defer abayClient.Stop(ctx)
+
+	if err := abayClient.CreateQueue(ctx, "invoices", abay.QueueOptions{}); err != nil {
+		log.Fatal(err)
+	}
+
+	err = abayClient.Schedule(ctx, "invoices", "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;BYHOUR=17;BYMINUTE=0", nil, abay.ScheduleOptions{
+		Key:      "month-end",
+		TimeZone: "America/New_York",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	schedules, err := abayClient.GetSchedules(ctx, abay.GetSchedulesOptions{Queue: "invoices"})
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, s := range schedules {
+		fmt.Printf("%s/%s: %s %q in %s\n", s.Queue, s.Key, s.Kind, s.Cron, s.TimeZone)
+	}
+
+	// Output:
+	// invoices/month-end: rrule "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;BYHOUR=17;BYMINUTE=0" in America/New_York
+}
+
 // ScheduleEvery sends a job at every multiple of an interval. The queue needs Notify, so workers
 // are woken at once, and PolicyShort, so a slow tick drops the next job instead of queueing it.
 func ExampleClient_ScheduleEvery() {

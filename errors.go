@@ -49,8 +49,9 @@ var (
 	// nothing. pg-boss raises "one or more jobs could not be created".
 	ErrFlowRefused = errors.New("abay: a queue refused a job of the flow")
 
-	// ErrNotSupported is returned for a feature abay does not implement, such as an RRULE
-	// schedule.
+	// ErrNotSupported is for a feature abay does not implement. No call returns it at present:
+	// RRULE schedules, which it was returned for, are supported since M6c. It stays so code that
+	// checks for it still compiles.
 	ErrNotSupported = errors.New("abay: not supported")
 
 	// ErrLeaseLost is the cause a Leader function's context is cancelled with when this instance
@@ -239,9 +240,10 @@ const (
 	WarningClockSkew = timekeeper.WarningClockSkew
 
 	// WarningInvalidSchedule is emitted by the scheduler, once per row, for a stored schedule it
-	// cannot evaluate (for example an RRULE row, or a row edited by hand into an invalid state),
-	// which is skipped until it is fixed, and once for a schedule whose jobs could not be sent
-	// until a send succeeds. Data holds "queue", "key", "cron" and "timezone".
+	// cannot evaluate (for example a row edited by hand into an invalid state, or an RRULE the
+	// scheduler gave up reading), which is skipped until it is fixed, once for an RRULE whose
+	// missed occurrence could not be caught up, and once for a schedule whose jobs could not be
+	// sent until a send succeeds. Data holds "queue", "key", "cron" and "timezone".
 	WarningInvalidSchedule = timekeeper.WarningInvalidSchedule
 
 	// WarningQueueBacklog is emitted by a monitor pass that counted a queue holding more queued
