@@ -94,3 +94,12 @@ func (tk *Timekeeper) CachedEvery() int {
 
 // DebounceStartAfter exposes debounceStartAfter.
 var DebounceStartAfter = debounceStartAfter
+
+// LoadLocked reports whether someone holds tk's loadMu.
+func LoadLocked(tk *Timekeeper) bool {
+	if tk.loadMu.TryLock() {
+		tk.loadMu.Unlock()
+		return false
+	}
+	return true
+}

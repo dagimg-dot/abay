@@ -1,7 +1,9 @@
 package timekeeper_test
 
 import (
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -180,6 +182,43 @@ func TestDSTSkippedHourNewYork(t *testing.T) {
 	e.advanceTo(time.Date(2026, 3, 8, 7, 45, 0, 0, time.UTC))
 	if s, x := e.jobs("skipped"), e.jobs("exists"); s != 0 || x != 1 {
 		t.Fatalf("spring forward: skipped %d exists %d, want 0 and 1", s, x)
+	}
+}
+
+// A broken row's warning reaches OnWarning after loadMu is released, from a pass and from a
+// reload, so a hook or a warning write that blocks never holds up the reads that need it.
+func TestBrokenRowWarnsOutsideLoadLock(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, time.Date(2026, 1, 1, 12, 0, 15, 0, time.UTC))
+	e.createQueue("broken", abay.QueueOptions{})
+	e.insertRow("broken", "", "cron", "* * * * *", "Mars/Phobos", `{}`)
+	var (
+		tk   *timekeeper.Timekeeper
+		mu   sync.Mutex
+		held []bool
+	)
+	tk = e.newTK(func(c *timekeeper.Config) {
+		c.OnWarning = func(kind, msg string, data map[string]any) {
+			mu.Lock()
+			held = append(held, timekeeper.LoadLocked(tk))
+			mu.Unlock()
+			e.rec.onWarning(kind, msg, data)
+		}
+	})
+	e.start(tk)
+	e.exec(`UPDATE ` + e.schema + `.schedule SET timezone = 'Mars/Deimos' WHERE name = 'broken'`)
+	tk.Reload()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(e.rec.warningsOf(timekeeper.WarningInvalidSchedule)) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("warnings %v", e.rec.warningsOf(timekeeper.WarningInvalidSchedule))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(held, []bool{false, false}) {
+		t.Fatalf("loadMu held during the warnings: %v", held)
 	}
 }
 

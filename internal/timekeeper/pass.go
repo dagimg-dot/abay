@@ -177,6 +177,7 @@ func (tk *Timekeeper) onCron(ctx context.Context, t *claimtimer.Timer, r *lifeti
 	}
 	todo := tk.plan(last, rows)
 	tk.loadMu.Unlock()
+	tk.emitPending()
 	if len(todo) == 0 || ctx.Err() != nil {
 		return nil
 	}
@@ -222,6 +223,7 @@ func (tk *Timekeeper) reload(r *lifetime) {
 	tk.secondCache, tk.everyCache = seconds, everys
 	tk.mu.Unlock()
 	tk.loadMu.Unlock()
+	tk.emitPending()
 	tk.armLease(r)
 }
 
@@ -244,6 +246,7 @@ func (tk *Timekeeper) readRows(ctx context.Context, sql string, args ...any) ([]
 // lastPass is version.cron_on as the won claim replaced it, zero when no pass ever ran.
 func (tk *Timekeeper) pass(ctx context.Context, lastPass time.Time, rows []row) error {
 	todo := tk.plan(lastPass, rows)
+	tk.emitPending()
 	if len(todo) == 0 || ctx.Err() != nil {
 		return nil
 	}
@@ -382,7 +385,8 @@ func (tk *Timekeeper) warnRow(x row, broken map[string]bool, err error) {
 	if seen {
 		return
 	}
-	tk.warn(WarningInvalidSchedule,
+	// Held until loadMu, which every caller of cache holds, is released.
+	tk.deferWarn(WarningInvalidSchedule,
 		fmt.Sprintf("Warning: schedule for queue %q (key %q) could not be evaluated and was skipped: %v", x.name, x.key, err),
 		map[string]any{"queue": x.name, "key": x.key, "cron": x.cron, "timezone": x.timezone})
 }
@@ -735,6 +739,7 @@ func (tk *Timekeeper) sendChunk(ctx context.Context, table string, unsorted []pl
 // reread reads changed or removed schedules again and replaces them in the lease's caches.
 func (tk *Timekeeper) reread(ctx context.Context, gone []*entry) {
 	tk.loadMu.Lock()
+	defer tk.emitPending()
 	defer tk.loadMu.Unlock()
 	var fresh []*entry
 	broken := map[string]bool{}

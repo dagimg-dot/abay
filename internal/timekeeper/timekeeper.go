@@ -93,6 +93,10 @@ type Timekeeper struct {
 	reloadCh chan struct{}
 
 	mu sync.Mutex // guards everything below
+	// pending are the invalid_schedule warnings cache found while loadMu was held. They are emitted
+	// once it is released (emitPending), so a warning hook or a warning write that blocks never
+	// holds loadMu.
+	pending []pendingWarning
 	// skew is database time minus this instance's clock, as last measured (pg-boss clockSkew).
 	skew time.Duration
 	// busy counts passes, ticks and skew checks in flight.
@@ -313,6 +317,30 @@ func (tk *Timekeeper) reportError(err error) {
 	}
 	defer func() { _ = recover() }()
 	tk.onError(err)
+}
+
+// pendingWarning is one warning held until loadMu is released.
+type pendingWarning struct {
+	kind, msg string
+	data      map[string]any
+}
+
+// deferWarn queues a warning for emitPending.
+func (tk *Timekeeper) deferWarn(kind, msg string, data map[string]any) {
+	tk.mu.Lock()
+	tk.pending = append(tk.pending, pendingWarning{kind, msg, data})
+	tk.mu.Unlock()
+}
+
+// emitPending emits the queued warnings. Callers run it after releasing loadMu.
+func (tk *Timekeeper) emitPending() {
+	tk.mu.Lock()
+	pending := tk.pending
+	tk.pending = nil
+	tk.mu.Unlock()
+	for _, w := range pending {
+		tk.warn(w.kind, w.msg, w.data)
+	}
 }
 
 func (tk *Timekeeper) warn(kind, msg string, data map[string]any) {
