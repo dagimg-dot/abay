@@ -211,6 +211,9 @@ func (c *Client) Flow(ctx context.Context, jobs []FlowJob, opts FlowOptions) (ma
 // serialization failure.
 const flowAttempts = 3
 
+// flowParentPasses bounds how often Flow locks the existing parents it has not found yet.
+const flowParentPasses = 3
+
 // insertFlow writes a validated flow on db: it locks and marks the existing parents, inserts each
 // queue's jobs in queue name order and then the dependency rows. It returns, per queue, the jobs
 // created unblocked, for the local wake.
@@ -230,32 +233,37 @@ func (c *Client) insertFlow(ctx context.Context, rt *runtime, db DB, flow []flow
 	}
 	done := map[JobRef]bool{}
 	if len(refs) > 0 {
-		names, pids := refColumns(refs)
-		rows, err := db.Query(ctx, plans.LockFlowParents(s), names, pids)
-		if err != nil {
-			return nil, err
-		}
 		found := map[JobRef]bool{}
-		var name, id, state string
-		var blocking bool
 		var mark []JobRef
-		_, err = pgx.ForEachRow(rows, []any{&name, &id, &state, &blocking}, func() error {
-			ref := JobRef{Queue: name, ID: id}
-			found[ref] = true
-			if state == plans.StateCompleted && !blocking {
-				done[ref] = true
-			} else if !blocking {
-				mark = append(mark, ref)
+		// A fail rewrites a job's row, a delete and an insert of the same id. A lock that waited
+		// for one finds the old row gone, and its statement cannot see the new one, so the parents
+		// a pass missed are locked again by a new statement, which can.
+		missing := refs
+		for pass := 0; pass < flowParentPasses && len(missing) > 0; pass++ {
+			names, pids := refColumns(missing)
+			rows, err := db.Query(ctx, plans.LockFlowParents(s), names, pids)
+			if err != nil {
+				return nil, err
 			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
+			var name, id, state string
+			var blocking bool
+			_, err = pgx.ForEachRow(rows, []any{&name, &id, &state, &blocking}, func() error {
+				ref := JobRef{Queue: name, ID: id}
+				found[ref] = true
+				if state == plans.StateCompleted && !blocking {
+					done[ref] = true
+				} else if !blocking {
+					mark = append(mark, ref)
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			missing = slices.DeleteFunc(slices.Clone(missing), func(p JobRef) bool { return found[p] })
 		}
-		for _, p := range refs {
-			if !found[p] {
-				return nil, invalidArg("Flow: parent job %s in queue %s does not exist", p.ID, p.Queue)
-			}
+		if len(missing) > 0 {
+			return nil, invalidArg("Flow: parent job %s in queue %s does not exist", missing[0].ID, missing[0].Queue)
 		}
 		if len(mark) > 0 {
 			names, pids := refColumns(mark)

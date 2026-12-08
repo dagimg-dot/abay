@@ -648,6 +648,48 @@ func TestStopWithResolverRunning(t *testing.T) {
 	mustResolveEventually(t, c, ids["b"])
 }
 
+// A fail rewrites the job's row (a delete and an insert of the same id). A flow naming the job as
+// a parent while the fail commits waits for it and finds the job as the fail left it, rather than
+// reporting it missing.
+func TestFlowParentFailedMeanwhile(t *testing.T) {
+	t.Parallel()
+	c := jobsClient(t, QueueOptions{RetryLimit: Ptr(1)})
+	parent := mustSend(t, c, "q", nil, SendOptions{})
+	fetchOne(t, c, "q", parent)
+	tx, err := testdb.Pool(t, 1).Begin(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(bg) }()
+	if _, err := c.FailByID(bg, "q", []string{parent}, nil, SettleOptions{DB: tx}); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		ids map[string]string
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ids, err := c.Flow(bg, []FlowJob{{Key: "child", Queue: "q", DependsOnJobs: []JobRef{{Queue: "q", ID: parent}}}}, FlowOptions{})
+		done <- result{ids, err}
+	}()
+	waitFor(t, eventually, "the flow waiting on the parent's row lock", func() bool {
+		return queryInt(t, c, `SELECT count(*)::int FROM pg_stat_activity WHERE wait_event_type = 'Lock'
+			AND query LIKE '%FOR NO KEY UPDATE OF j%' AND query LIKE '%' || $1 || '%'`, c.Schema()) > 0
+	})
+	if err := tx.Commit(bg); err != nil {
+		t.Fatal(err)
+	}
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("Flow: %v", r.err)
+	}
+	wantState(t, c, "q", parent, JobRetry)
+	if child := wantState(t, c, "q", r.ids["child"], JobCreated); !child.Blocked {
+		t.Fatalf("child of a parent in retry is not blocked")
+	}
+}
+
 // mustResolveEventually runs ResolveFlow until the child is unblocked.
 func mustResolveEventually(t *testing.T, c *Client, child string) {
 	t.Helper()
