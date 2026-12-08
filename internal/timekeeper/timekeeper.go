@@ -99,7 +99,8 @@ type Timekeeper struct {
 	pending []pendingWarning
 	// skew is database time minus this instance's clock, as last measured (pg-boss clockSkew).
 	skew time.Duration
-	// busy counts passes, ticks and skew checks in flight.
+	// busy counts passes, ticks and skew checks in flight, the claim at Start from before its
+	// goroutine runs.
 	busy int
 	// leaseUntil is when the cron claim this instance last won runs out, on this instance's clock.
 	leaseUntil time.Time
@@ -209,7 +210,17 @@ func (tk *Timekeeper) Start(ctx context.Context) error {
 	tk.tickOrigin = tk.clock.Now()
 	tk.mu.Unlock()
 
+	// The claim at Start counts as busy from here, not from when its goroutine reaches onCron.
+	// The claim timer arms its first timed attempt before it launches that goroutine, so without
+	// this an instance would read as idle before its first claim had run. The first callback is
+	// always that claim: the timer calls it once at Start and never overlaps calls.
+	var atStart atomic.Bool
+	atStart.Store(true)
+	tk.enter()
 	r.claim = claimtimer.New(tk.clock, tk.interval, func(ctx context.Context, t *claimtimer.Timer) error {
+		if atStart.CompareAndSwap(true, false) {
+			defer tk.leave()
+		}
 		return tk.onCron(ctx, t, r)
 	}, claimtimer.Options{OnError: tk.reportError, RunAtStart: true})
 	tk.run = r
