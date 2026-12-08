@@ -882,4 +882,15 @@ func TestStatsConfig(t *testing.T) {
 	if _, err := supervisor.New(supervisor.Config{Pool: pool, Schema: "abay", WarningQueueSize: 1}); err != nil {
 		t.Fatal(err)
 	}
+	// attorney.ts:598-604: warningRetentionDays from 1 to POLICY.MAX_RETENTION_DAYS.
+	for _, days := range []int{-1, supervisor.MaxWarningRetentionDays + 1} {
+		if _, err := supervisor.New(supervisor.Config{Pool: pool, Schema: "abay", WarningRetentionDays: days}); err == nil || !strings.Contains(err.Error(), "WarningRetentionDays") {
+			t.Fatalf("WarningRetentionDays %d: %v", days, err)
+		}
+	}
+	for _, days := range []int{1, supervisor.MaxWarningRetentionDays} {
+		if _, err := supervisor.New(supervisor.Config{Pool: pool, Schema: "abay", WarningRetentionDays: days}); err != nil {
+			t.Fatalf("WarningRetentionDays %d: %v", days, err)
+		}
+	}
 }

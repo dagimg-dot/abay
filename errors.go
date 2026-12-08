@@ -293,7 +293,9 @@ const (
 )
 
 // Warning is a condition worth an operator's attention that does not fail the call or loop that
-// noticed it. The types and their data follow pg-boss's warning events.
+// noticed it. The types and their data follow pg-boss's warning events. With
+// Config.PersistWarnings every type but WarningStartRetry and WarningJobIndexes is also written to
+// the warning table (see Client.GetWarnings).
 type Warning struct {
 	// Type identifies the warning, for example WarningJobIndexes.
 	Type string

@@ -14,7 +14,8 @@ import (
 // queues only. The pass counts each queue's statistics into its row (see GetQueueStats), fails
 // active jobs past their ExpireIn or whose heartbeat is late (they are retried while they have
 // retries left), deletes jobs past their retention or DeleteAfter, emits the queue and vacuum
-// warnings, and last rebuilds bloated job indexes (see Config.Reindex). It works whether or not
+// warnings, deletes old warnings with Config.PersistWarnings, and last rebuilds bloated job indexes
+// (see Config.Reindex). It works whether or not
 // Config.Supervise runs the background pass, and does not move that pass's timer.
 //
 // The per-queue claims still apply, so a queue this or another instance monitored within
@@ -227,6 +228,8 @@ func (s *superviseComponent) start(c *Client, rt *runtime) error {
 		NoMonitorVacuum:        !c.cfg.monitorVacuum,
 		PersistQueueStats:      c.cfg.persistQueueStats,
 		QueueStatRetentionDays: c.cfg.queueStatRetentionDays,
+		PersistWarnings:        c.cfg.persistWarnings,
+		WarningRetentionDays:   c.cfg.warningRetentionDays,
 		NoIndexRebuild:         !c.cfg.reindex,
 		Reindex:                c.cfg.reindexOptions.internal(),
 		ReindexInterval:        c.cfg.reindexInterval,

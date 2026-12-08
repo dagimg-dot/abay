@@ -741,7 +741,7 @@ for _, in := range instances {
 
 A crashed process never marks its row stopped: `Live` turns false once it has missed three heartbeats, and `CrashRestarts` counts the lives in a row on the same name and host that ended that way. Call `Stop` on `SIGTERM` so a deploy reads as stopped rather than crashed. The supervise pass deletes rows whose heartbeat has not moved for 7 days and keeps the 1,000 newest dead rows; a registering client keeps the 20 newest dead rows of its name (of its host when it has no name). On a pool abay opens, its connections carry `application_name` `abay:` and the first 8 characters of `abayClient.InstanceID()`, so `pg_stat_activity` joins to the row, unless the connection string or `PGAPPNAME` names them. A `Pool` you pass keeps its own name. Set `RegisterInstance: abay.Ptr(false)` for short-lived processes. On the test database a heartbeat takes 0.1 to 0.3 ms and listing 1,000 instances 18 to 30 ms.
 
-**Monitoring.** Use `GetQueueStats` or `GetQueue` for counts, `GetInstances` for the running clients, `FindJobs`, `GetJob`, or SQL on the job table to inspect jobs, and `OnError` and `OnWarning` to see background trouble.
+**Monitoring.** Use `GetQueueStats` or `GetQueue` for counts, `GetInstances` for the running clients, `FindJobs`, `GetJob`, or SQL on the job table to inspect jobs, `OnError` and `OnWarning` to see background trouble, and `GetWarnings` for past warnings when `PersistWarnings` is set (see [Errors and warnings](#errors-and-warnings)).
 
 ## Configuration reference
 
@@ -763,6 +763,8 @@ Exactly one of `ConnString` and `Pool` must be set. Every other field is optiona
 | `MaintenanceInterval` | `time.Duration` | 24h | How often each queue's retention is enforced. 1s to 24h. |
 | `SlowQueryWarning` | `time.Duration` | 30s | A supervisor statement slower than this emits `WarningSlowQuery`. At least 1s. |
 | `WarningQueueSize` | `int` | 10000 | A queue with more queued jobs than this emits `WarningQueueBacklog`, unless its `QueueOptions.WarningQueueSize` sets its own threshold. At least 1. |
+| `PersistWarnings` | `bool` | false | Also writes warnings to the schema's warning table, which `GetWarnings` reads. `WarningStartRetry` and `WarningJobIndexes` are not written. |
+| `WarningRetentionDays` | `int` | 365 | How many days of warnings the supervisor keeps when `PersistWarnings` is set. 1 to 365. |
 | `MonitorVacuum` | `*bool` | true | Checks on each supervise pass that vacuum keeps up with the job tables, and pauses statistics counts that hold vacuum back too long. When false, counts run every `MonitorInterval` whatever they cost. |
 | `PersistQueueStats` | `bool` | false | Measures each queue's throughput on every count and keeps a history of snapshots, which `GetQueueStats` then returns. |
 | `QueueStatRetentionDays` | `int` | 7 | How many days of statistics history the supervisor keeps, one partition per UTC day. 1 to 365. |
@@ -820,6 +822,21 @@ Warnings reach `OnWarning` as `abay.Warning` with a `Type`, a message and data. 
 | `WarningXminHorizon` | A job table is over its autovacuum budget, a vacuum ran and reclaimed nothing, and something holds the transaction horizon back. The data names the holder. | Once until no table is over budget, then again. Once only, with `error` in the data, when the role can read none of the places a holder can be. |
 | `WarningAutovacuumDisabled` | A job table with `autovacuum_enabled = false` is over its autovacuum budget and its dead rows grew with no vacuum. | Once until no such table is over budget, then again. |
 | `WarningIndexBloat` | A job index is bloated and the pass did not rebuild it. The message names the reason. | Once per index while it stays bloated, then again if it bloats again. |
+
+**Warning history.** With `PersistWarnings: true`, abay also writes each warning to the schema's `warning` table, with its type, message, data as JSON and the time. `GetWarnings` reads them newest first, optionally of one type, and pages with `After`:
+
+```go
+warnings, err := abayClient.GetWarnings(ctx, abay.GetWarningsOptions{Type: abay.WarningSlowQuery, Limit: 20})
+if err != nil {
+	return err
+}
+for _, w := range warnings {
+	log.Printf("%s %s: %s %v", w.CreatedOn.Format(time.RFC3339), w.Type, w.Message, w.Data)
+}
+next, err := abayClient.GetWarnings(ctx, abay.GetWarningsOptions{Type: abay.WarningSlowQuery, Limit: 20, After: warnings[len(warnings)-1].ID})
+```
+
+Every type is written except `WarningStartRetry` and `WarningJobIndexes`, which describe a start and would repeat on every restart. The write runs right after `OnWarning`, on abay's own pool, never in your transaction, and gives up after 5 seconds. A failed or timed-out write goes to `OnError` (op `persist warning`) and never fails the code that warned. `WarningHandlerOverrun` and `WarningJobNotSettled` can fire on every batch, so a queue's first one is written at once, the rest are counted, and one row an hour carries `count`, `since`, `until` and up to 10 `jobs` while they continue; `Stop` writes the count so far. Each supervise pass deletes the warnings older than `WarningRetentionDays` (default 365). `GetWarnings` reads the table whether or not this client writes to it. On the test database a write takes 0.04 to 0.14 ms, and on a table of 100,000 warnings (65 MB) `GetWarnings` takes 0.1 to 0.6 ms for 20 rows of any page and 3 to 7 ms for the default 1,000.
 
 ## Benchmark
 

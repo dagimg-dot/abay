@@ -69,6 +69,15 @@ type Client struct {
 
 	// rt is the live runtime while started, nil otherwise. Data methods load it once per call.
 	rt atomic.Pointer[runtime]
+
+	// warnings is the warning sink of the runtime being started, running or stopped, from before
+	// its components start until they have all stopped; nil without Config.PersistWarnings. warn
+	// writes through it.
+	warnings atomic.Pointer[warningSink]
+
+	// tallyWindow overrides overrunWindow and writeTimeout warningWriteTimeout; tests shrink them.
+	tallyWindow  time.Duration
+	writeTimeout time.Duration
 }
 
 // startCall is one Start in flight, shared by concurrent Start calls.
@@ -94,6 +103,10 @@ type runtime struct {
 
 	// running are the components started so far, in start order.
 	running []component
+
+	// warnings writes this runtime's warnings to the warning table; nil without
+	// Config.PersistWarnings.
+	warnings *warningSink
 }
 
 // db returns override when the caller passed one, else the client's pool. Every data method that
@@ -295,6 +308,20 @@ func (c *Client) startOnce(ctx context.Context, attempt int) (err error) {
 		return fmt.Errorf("abay: %w", err)
 	}
 
+	// warning.ts: with persistWarnings every component's warnings are written from the moment it
+	// starts. The schema, and so the warning table, is in place by now.
+	if c.cfg.persistWarnings {
+		window, timeout := c.tallyWindow, c.writeTimeout
+		if window == 0 {
+			window = overrunWindow
+		}
+		if timeout == 0 {
+			timeout = warningWriteTimeout
+		}
+		rt.warnings = newWarningSink(c, rt, window, timeout)
+		c.warnings.Store(rt.warnings)
+	}
+
 	if err := c.loadQueueCache(ctx, rt); err != nil {
 		return fmt.Errorf("abay: load queue cache: %w", err)
 	}
@@ -426,6 +453,12 @@ func (c *Client) shutdown(ctx context.Context, rt *runtime) error {
 	if rt == nil {
 		return nil
 	}
+	// manager.ts stop(): overruns are no longer tallied once the stop begins, and the tallies are
+	// written, with every write in flight, once the components have stopped and before the pool
+	// closes.
+	if rt.warnings != nil {
+		rt.warnings.beginStop()
+	}
 	var errs []error
 	for i := len(rt.running) - 1; i >= 0; i-- {
 		if err := rt.running[i].stop(ctx); err != nil {
@@ -433,6 +466,10 @@ func (c *Client) shutdown(ctx context.Context, rt *runtime) error {
 		}
 	}
 	rt.running = nil
+	if rt.warnings != nil {
+		rt.warnings.flush()
+		c.warnings.CompareAndSwap(rt.warnings, nil)
+	}
 	rt.cancel()
 	if rt.ownsPool {
 		rt.pool.Close()
@@ -458,8 +495,18 @@ func (c *Client) reportError(err error) {
 	c.cfg.onError(err)
 }
 
-// warn hands a warning to Config.OnWarning.
+// warn hands a warning to Config.OnWarning and then, with Config.PersistWarnings, writes it to the
+// warning table (warning.ts emitAndPersistWarning). Every warning abay emits passes through here.
+// A write never fails or panics the caller; a failed one goes to OnError.
 func (c *Client) warn(w Warning) {
+	c.emitWarning(w)
+	if s := c.warnings.Load(); s != nil {
+		s.persist(w)
+	}
+}
+
+// emitWarning hands a warning to Config.OnWarning.
+func (c *Client) emitWarning(w Warning) {
 	if c.cfg.onWarning == nil {
 		return
 	}

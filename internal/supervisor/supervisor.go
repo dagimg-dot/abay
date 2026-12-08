@@ -41,13 +41,14 @@
 //  6. Unless NoMonitorVacuum: defer the next aggregate with plans.SetMonitorBackoff when this
 //     pass's aggregates pinned the horizon too long, emitting WarningMonitorBackoff (lines
 //     684-740), and compare the job tables' dead rows with the previous pass's to emit
-//     WarningXminHorizon or WarningAutovacuumDisabled (lines 742-1033). With PersistQueueStats,
-//     drop the queue_stats partitions past QueueStatRetentionDays
-//     (plans.DropOldQueueStatsPartitions, lines 325-338). Then the instance registry, whether or
-//     not this instance registers: delete the rows quiet for plans.InstanceRetentionDays
-//     (plans.DeleteOldInstances) and keep the newest plans.InstanceDeadKept dead rows
-//     (plans.TrimDeadInstances) (#maintainInstances, lines 308-317, 420-422). Warning retention is
-//     not built yet.
+//     WarningXminHorizon or WarningAutovacuumDisabled (lines 742-1033). With PersistWarnings,
+//     delete the warnings older than WarningRetentionDays (plans.DeleteOldWarnings,
+//     #maintainWarnings, lines 299-306). With PersistQueueStats, drop the queue_stats partitions
+//     past QueueStatRetentionDays (plans.DropOldQueueStatsPartitions, lines 325-338). Then the
+//     instance registry, whether or not this instance registers: delete the rows quiet for
+//     plans.InstanceRetentionDays (plans.DeleteOldInstances) and keep the newest
+//     plans.InstanceDeadKept dead rows (plans.TrimDeadInstances) (#maintainInstances, lines
+//     308-317, 420-422).
 //  7. Reindex (lines 423-426, 1054-1144), last because a rebuild is DDL that can take seconds. A
 //     pass that may rebuild claims version.reindex_on (plans.TrySetReindexTime) once per
 //     ReindexInterval across instances; one that only checks limits itself to once per
@@ -118,6 +119,11 @@ const (
 	// its bound, POLICY.MAX_RETENTION_DAYS (attorney.ts:10, 872-879).
 	DefaultQueueStatRetentionDays = 7
 	MaxQueueStatRetentionDays     = 365
+
+	// DefaultWarningRetentionDays is warningRetentionDays' default and MaxWarningRetentionDays its
+	// bound, POLICY.MAX_RETENTION_DAYS (attorney.ts:10, 598-604).
+	DefaultWarningRetentionDays = plans.MaxWarningRetentionDays
+	MaxWarningRetentionDays     = plans.MaxWarningRetentionDays
 
 	// DefaultSlowQuery is warningSlowQuerySeconds' default (boss.ts:17, 196). A supervise statement
 	// that takes longer emits WarningSlowQuery.
@@ -191,6 +197,13 @@ type Config struct {
 	// QueueStatRetentionDays is how many days of queue_stats partitions the pass keeps before today
 	// (queueStatRetentionDays). Default DefaultQueueStatRetentionDays, 1 to MaxQueueStatRetentionDays.
 	QueueStatRetentionDays int
+	// PersistWarnings deletes, at the pass's tail, the rows of the warning table older than
+	// WarningRetentionDays (persistWarnings, #maintainWarnings). Default false: the table is left
+	// alone. The Supervisor writes no warning rows itself; its caller does, from OnWarning.
+	PersistWarnings bool
+	// WarningRetentionDays is how many days of warnings the pass keeps (warningRetentionDays).
+	// Default DefaultWarningRetentionDays, 1 to MaxWarningRetentionDays.
+	WarningRetentionDays int
 
 	// NoIndexRebuild turns off the rebuild of bloated job indexes at the pass's tail (pg-boss's
 	// reindex: false). The density check still runs, at most once per ReindexInterval on this
@@ -279,6 +292,8 @@ type settings struct {
 	noMonitorVacuum     bool
 	persistQueueStats   bool
 	queueStatRetention  int
+	persistWarnings     bool
+	warningRetention    int
 	noIndexRebuild      bool
 	reindex             ReindexOptions
 	reindexInterval     time.Duration
@@ -342,6 +357,8 @@ func New(cfg Config) (*Supervisor, error) {
 		noMonitorVacuum:     cfg.NoMonitorVacuum,
 		persistQueueStats:   cfg.PersistQueueStats,
 		queueStatRetention:  orDefault(cfg.QueueStatRetentionDays, DefaultQueueStatRetentionDays),
+		persistWarnings:     cfg.PersistWarnings,
+		warningRetention:    orDefault(cfg.WarningRetentionDays, DefaultWarningRetentionDays),
 		noIndexRebuild:      cfg.NoIndexRebuild,
 		reindex:             cfg.Reindex,
 		reindexInterval:     orDefault(cfg.ReindexInterval, DefaultReindexInterval),
@@ -387,6 +404,9 @@ func New(cfg Config) (*Supervisor, error) {
 	}
 	if s.queueStatRetention < 1 || s.queueStatRetention > MaxQueueStatRetentionDays {
 		errs = append(errs, fmt.Errorf("supervisor: QueueStatRetentionDays must be between 1 and %d, got %d", MaxQueueStatRetentionDays, s.queueStatRetention))
+	}
+	if s.warningRetention < 1 || s.warningRetention > MaxWarningRetentionDays {
+		errs = append(errs, fmt.Errorf("supervisor: WarningRetentionDays must be between 1 and %d, got %d", MaxWarningRetentionDays, s.warningRetention))
 	}
 	if err := s.reindex.Validate(); err != nil {
 		errs = append(errs, fmt.Errorf("supervisor: Reindex: %w", err))

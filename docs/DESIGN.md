@@ -36,7 +36,7 @@ Why start from pg-boss's layout and SQL instead of a new design:
 - pg-boss's issue tracker and release notes stay useful as a source of bugs to check for and fixes to port, even with no compatibility promise.
 
 Costs, accepted:
-- abay carries tables it does not use yet (`bam`, `warning`). They cost nothing at rest. The `instance` table is used by the instance registry since M6c.
+- abay carries a table it does not use yet (`bam`). It costs nothing at rest. The `instance` table is used by the instance registry since M6c, and the `warning` table by warning persistence since M6c.
 - Some of them can be dropped now that abay owns the schema (`bam` is the first candidate). That is done in a numbered migration, not ad hoc.
 
 Schema versions and migrations:
@@ -86,7 +86,7 @@ The API is idiomatic Go, not a transliteration. Semantics, defaults, limits and 
 - Optional settings where "unset" differs from the zero value are pointers, with a helper `abay.Ptr(v)`.
 - `Send` returns `(id string, err error)`. An empty id with a nil error means the job was dropped by a policy or throttle, which is pg-boss's `null`.
 - Payloads go in as any JSON-marshalable value and come out as `json.RawMessage` with `job.Unmarshal(&v)`.
-- Errors and warnings go to hooks on `Config` (`OnError`, `OnWarning`). A missing hook never crashes a loop.
+- Errors and warnings go to hooks on `Config` (`OnError`, `OnWarning`). A missing hook never crashes a loop. With `Config.PersistWarnings` the warnings are also written to the `warning` table (see "Warning table").
 - Sentinel errors for conditions callers branch on, for example `ErrQueueNotFound`.
 
 Rules taken from pg-boss's issue tracker (`docs/research/pgboss-issues.md`), where abay is stricter than pg-boss 12.41.0 on purpose:
@@ -296,7 +296,7 @@ A started client runs its components in this order: queue cache, listener, super
 | M5e | Flows: `Flow` with parents in the call or existing, the flow resolver with its interval claim, `ResolveFlow`, `GetDependencies` and `GetDependents`, release within milliseconds through hints and NOTIFY (see "Flows" below) | done |
 | M6a | Statistics cache and warnings: the monitor's count into the queue row under the stats try-lock, the monitor backoff, `GetQueueStats` from the cache, the backlog, paused-queue, backoff, xmin-horizon and autovacuum-disabled warnings (see "Queue statistics and monitor warnings" below) | done |
 | M6b | Statistics history: `queue_stats` rows per count with their partitions and retention, the throughput counters (deltas, latency histograms, `ReadyOldestSeconds`) and the late-count true-up, history options on `GetQueueStats` (see "Queue statistics history" below) | done |
-| M6c | Operations: instance registry, warnings table, RRULE, rebuild of bloated job indexes | rebuild of bloated job indexes and instance registry done (see "Index rebuild" and "Instance registry" below); warnings table and RRULE planned |
+| M6c | Operations: instance registry, warnings table, RRULE, rebuild of bloated job indexes | rebuild of bloated job indexes, instance registry and warnings table done (see "Index rebuild", "Instance registry" and "Warning table" below); RRULE planned |
 
 ### Runtime fixes that the SQL does not carry
 
@@ -447,7 +447,7 @@ abay changes and additions:
 - `QueueOptions.WarningQueueSize` must be between 0 and the column's maximum (`ErrInvalidArgument`). pg-boss does not check it.
 - `Config.MonitorVacuum` (default true) turns off the backoff and the vacuum check together. pg-boss has `__test__` switches only.
 - A holding backend counts as this instance's own (`self` in the data) when its `application_name` is not empty and equals that of the pass's connection. Since M6c it also counts when both carry the `abay:` names of registered instances, as pg-boss matches its own pool names (see "Instance registry").
-- No `persistWarnings`: warnings go to `OnWarning` only, until the warnings table (M6c).
+- `persistWarnings` arrived with the warning table in M6c: these warnings are written there too (see "Warning table").
 - `GetQueueStats` returns a one-element slice, so the history (M6b) can return several snapshots from the same call, and `QueueStatsOptions` is a struct, so the history options join it without breaking callers. `CapturedOn` is `monitor_on`.
 - `GetQueue` and `GetQueues` read the row, so they return the counts as last written. The queue cache's entries carry the counts as of their load and are not used for reading them.
 
@@ -528,7 +528,7 @@ abay changes and additions:
 - `go_version` holds `runtime.Version()` and `version` the abay module version from the build information, `(devel)` when none is recorded.
 - `metrics` holds the Go runtime's figures, not Node's: CPU cores used since the previous heartbeat (getrusage, on Linux, macOS and FreeBSD), the CPU limit (`GOMAXPROCS`, which follows a container's CPU quota since Go 1.25), the resident set size (`/proc/self/statm`, Linux), heap bytes in use, the `GOMEMLIMIT` limit, goroutines, and the p99 and worst scheduling latency since the previous heartbeat (`/sched/latencies:seconds`, Go's counterpart of event loop delay). Not ported: the cgroup reads of `nurse.ts` (`cgroup`, `cpuThrottled`, `memoryUsed`, `memoryLimit`) and event loop utilization.
 - The pool counts are recorded for a caller's `Pool` too, since abay can read any `*pgxpool.Pool`. pg-boss records null for a pool it did not create. `pool_waiting` is always null: pgxpool does not count waiting acquires.
-- `config` records the `Config` fields that are neither connection settings nor hooks, by their lowerCamelCase names, durations in seconds with a `Seconds` suffix, through an allowlist as in pg-boss. `adapter` is `abay` or `caller`, `poolMaxConns` the pool's size, `startAttempt` the attempt the registration came from when it was not the first. `persist_warnings` is false until the warnings table exists.
+- `config` records the `Config` fields that are neither connection settings nor hooks, by their lowerCamelCase names, durations in seconds with a `Seconds` suffix, through an allowlist as in pg-boss. `adapter` is `abay` or `caller`, `poolMaxConns` the pool's size, `startAttempt` the attempt the registration came from when it was not the first. `persist_warnings` is `Config.PersistWarnings`, and `config` carries `persistWarnings` and `warningRetentionDays`, as pg-boss records them.
 - A worker entry records the options `Work` was given (`pollingIntervalSeconds` only when set), its batch size, the jobs its workers hold, and the latest fetch, end of a batch and failed fetch of its workers. Times are UTC with milliseconds, as JavaScript's `toISOString` writes them.
 - Registry statements have a 30 s timeout, and the stop mark 5 s, so `Stop` with an ended context still marks the row. pg-boss sets none.
 - `Stop` cancels a heartbeat in flight once its context ends. pg-boss waits for it.
@@ -540,6 +540,36 @@ abay changes and additions:
 Measured on the test database (PostgreSQL 18.7 in Docker, tmpfs, three runs of medians of 51 and 21 calls), a client with one `Work` call of four workers:
 - Taking the metrics and building the parameters: 30 to 55 µs. One heartbeat, including that: 0.12 to 0.29 ms. A registration (the upsert, the crash count, its recount read and the prune): 0.5 to 1.0 ms.
 - `GetInstances` with one row: 0.11 to 0.21 ms. With 1,000 rows: 18 to 30 ms, of which the query is 5.5 to 6.6 ms and the rest decoding the JSON columns. A row with one worker entry takes about 1.3 kB; 1,000 rows took 1.7 MB with the primary key.
+
+### Warning table (M6c)
+
+Ported from pg-boss 12.41.0:
+- The write (`warning.ts` `emitAndPersistWarning`, `persistWarning`; `plans.ts` `insertWarning`). Every warning abay emits goes through `Client.warn`. It hands the warning to `OnWarning` first, then, with `Config.PersistWarnings`, inserts `(type, message, data, created_on)` with `data` as JSON and `created_on` from `job_now()`. The write runs in the goroutine that warned and returns before the code that warned goes on, as pg-boss awaits it: a supervise, scheduler or listener step waits for its row. It runs on the client's pool under the runtime's context, never on a caller's `DB` or under a caller's context.
+- The failure (`persistWarning`). A failed write goes to `OnError` as an `*OpError` with op `persist warning`, the type in the message and the queue when the data names one. It never reaches `OnWarning`, and the insert runs outside the supervisor's slow-query timer, so a failed or slow write cannot warn again.
+- What is written (`events.md` "Warning Types" and "Startup and configuration warnings"). `slow_query`, `queue_backlog`, `queue_paused`, `clock_skew`, `invalid_schedule`, `monitor_backoff`, `xmin_horizon`, `autovacuum_disabled`, `index_bloat` and `listen_notify_unavailable` are written once each, as pg-boss writes them, with no rate limit beyond the once-per-episode rules their sources already have. `start_retry` is emitted only, as pg-boss's startup warnings are. A type `persistenceOf` does not list is never written, and a test fails when a `Warning*` constant is missing from it.
+- The handler overrun tally (`manager.ts` `#recordOverrun`, `#closeOverrunWindow`, `#writeOverrun`, `#flushOverruns`, `HANDLER_OVERRUN_WINDOW_MS`, `HANDLER_OVERRUN_SAMPLE_JOBS`). The first `handler_overrun` of a queue is written at once, in its own goroutine, as a row with `count` 1 and equal `since` and `until`, and opens a one-hour window. Overruns in the window are counted, with the largest `expireInSeconds` and the newest 10 job ids. The window's end writes one row with the count, if there is one, and opens the next window. A window that counted none ends the tally, so the next overrun is written at once again. Once `Stop` begins nothing more is counted. Once every component has stopped, and before the pool closes, `Stop` writes each window's count and waits for the writes in flight. The count row's message is pg-boss's, reworded for contexts.
+- `Client.GetWarnings` (`index.ts` `getWarnings`, `plans.ts` `getWarnings`, `warningExists`): newest first in `(created_on, id)` order, the type filter, the limit 1 to 100000 (default 1000), `After` a warning id read back to its row's `created_on`. An empty page after an id whose row is gone is an error (`ErrInvalidArgument`), as pg-boss asserts. It returns `ErrNotStarted` before `Start`.
+- Retention (`boss.ts` `#maintainWarnings`, `plans.ts` `deleteOldWarnings`). With `PersistWarnings`, every pass of every instance deletes the rows created more than `WarningRetentionDays` before `job_now()`, with no claim. It runs after the vacuum check and before the queue_stats retention and the instance registry, in pg-boss's order.
+- Validation (`attorney.ts` `validateWarningConfig`): `WarningRetentionDays` an integer from 1 to 365 (`POLICY.MAX_RETENTION_DAYS`), default 365. `PersistWarnings` defaults to false.
+- Schema: the `warning` table and `warning_i1 (created_on DESC)` were in schema version 1, as pg-boss has them. This changed no DDL and no manifest.
+
+abay changes and additions:
+- `job_indexes` (abay's own) is not written: `Start` emits it, so it would repeat on every restart.
+- `worker_queue_deleted` (abay's own) is written once per worker that stops on it.
+- `job_not_settled` (abay's own) can fire on every batch, so it is tallied as `handler_overrun` is, per queue and op. Its rows carry `type`, `instance`, `queue`, `op`, `count`, `since`, `until` and up to 10 `jobs`.
+- `listen_notify_unavailable` is written for a lost connection too, not only for a failed start: both are failures the database or the network caused. abay has no case of a backend without LISTEN, which pg-boss emits only.
+- A failed retention is reported (op `supervise: warning retention`) and the pass goes on. In pg-boss it rejects the pass, which skips the queue_stats retention, the instance registry and the reindex.
+- Each write is bounded by 5 s (`warningWriteTimeout`), the pool acquire included, so a hung database holds the code that warned for at most that long. Several warnings fire exactly when the database is unhealthy: a lost LISTEN connection, a slow query, a monitor backoff. A timed-out write is reported once to `OnError`; one cut short by `Stop` is not reported. pg-boss sets no bound.
+- No warning is delivered while a lock is held. The scheduler finds broken rows while it holds the lock that serializes its schedule reads (`loadMu`), so it queues their `invalid_schedule` warnings and emits them once the lock is released. pg-boss emits them in place; its event loop holds no lock.
+- `Stop` waits at most 5 s for the writes in flight, whatever its context. pg-boss waits without a bound.
+- The retention days are a bind parameter. pg-boss interpolates them.
+- `GetWarnings` decodes `data` into `map[string]any`, so numbers come back as `float64` and times as RFC 3339 strings. A `Type` of `""` means every type, where pg-boss rejects an empty string.
+- Not ported: `getWarningsCount`, which no public pg-boss method runs.
+
+Measured on the test database (PostgreSQL 18.7 in Docker, tmpfs, three runs), with 100,000 warnings over a year (60% `slow_query` with 330 characters of SQL in the data, 65 MB with the index), after `VACUUM ANALYZE`:
+- A write through `Client.warn`, median of 51: 0.04 to 0.14 ms.
+- `GetWarnings`, median of 21: 20 rows 0.11 to 0.13 ms; 20 rows after the 50,000th 0.20 to 0.46 ms; 20 rows of a type that is 10% of the table 0.17 to 0.56 ms; the default 1,000 rows 3.1 to 6.9 ms, of which the query is 1.5 to 3.7 ms and the rest decoding the JSON. A type with no rows walks the whole index: 20 ms.
+- The retention with nothing to delete: 0.12 to 0.28 ms. Deleting a day's rows (about 270): 0.5 to 1.9 ms.
 
 ### What wakes a worker (M2)
 

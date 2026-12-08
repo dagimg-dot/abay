@@ -90,6 +90,21 @@ type Config struct {
 	// (DefaultWarningQueueSize); at least 1. pg-boss calls it warningQueueSize.
 	WarningQueueSize int
 
+	// PersistWarnings also writes warnings to the schema's warning table, which
+	// Client.GetWarnings reads. Default false (pg-boss's persistWarnings). Every Warning* type is
+	// written except WarningStartRetry and WarningJobIndexes, which describe this client's start
+	// and would repeat on every restart. The first WarningHandlerOverrun or WarningJobNotSettled
+	// of a queue is written at once; the rest are counted into one row an hour while they continue
+	// (see Client.GetWarnings). Each write gives up after 5s. A failed write goes to OnError and
+	// never fails the code that warned.
+	// With it set, each supervise pass also deletes the warnings older than WarningRetentionDays.
+	PersistWarnings bool
+
+	// WarningRetentionDays is how many days of warnings the supervise pass keeps when
+	// PersistWarnings is set. Default 365 (DefaultWarningRetentionDays); 1 to 365. pg-boss calls it
+	// warningRetentionDays.
+	WarningRetentionDays int
+
 	// MonitorVacuum checks, on each supervise pass, that vacuum keeps up with the job tables, and
 	// backs off the statistics count when it pinned the transaction horizon too long. It emits
 	// WarningXminHorizon, WarningAutovacuumDisabled and WarningMonitorBackoff. Default true. When
@@ -204,6 +219,8 @@ const (
 	DefaultWarningQueueSize     = supervisor.DefaultWarningQueueSize
 	// DefaultQueueStatRetentionDays is Config.QueueStatRetentionDays' default.
 	DefaultQueueStatRetentionDays = supervisor.DefaultQueueStatRetentionDays
+	// DefaultWarningRetentionDays is Config.WarningRetentionDays' default (attorney.ts:604).
+	DefaultWarningRetentionDays = supervisor.DefaultWarningRetentionDays
 	// DefaultReindexInterval is Config.ReindexInterval's default.
 	DefaultReindexInterval = supervisor.DefaultReindexInterval
 	// DefaultInstanceHeartbeat is Config.InstanceHeartbeat's default (attorney.ts:567).
@@ -223,6 +240,7 @@ const (
 	minFlowInterval         = resolver.MinInterval
 	maxFlowInterval         = resolver.MaxInterval
 	maxQueueStatRetention   = supervisor.MaxQueueStatRetentionDays
+	maxWarningRetention     = supervisor.MaxWarningRetentionDays
 )
 
 // settings is a Config with its defaults applied.
@@ -242,6 +260,8 @@ type settings struct {
 	maintenanceInterval    time.Duration
 	slowQueryWarning       time.Duration
 	warningQueueSize       int
+	persistWarnings        bool
+	warningRetentionDays   int
 	monitorVacuum          bool
 	persistQueueStats      bool
 	queueStatRetentionDays int
@@ -296,6 +316,7 @@ func (cfg Config) resolve() (settings, error) {
 		listenNotify:           boolOr(cfg.ListenNotify, true),
 		monitorVacuum:          boolOr(cfg.MonitorVacuum, true),
 		persistQueueStats:      cfg.PersistQueueStats,
+		persistWarnings:        cfg.PersistWarnings,
 		reindex:                boolOr(cfg.Reindex, true),
 		reindexOptions:         cfg.ReindexOptions,
 		registerInstance:       boolOr(cfg.RegisterInstance, true),
@@ -351,6 +372,16 @@ func (cfg Config) resolve() (settings, error) {
 		errs = append(errs, fmt.Errorf("%w: WarningQueueSize must be at least 1, got %d", ErrInvalidConfig, cfg.WarningQueueSize))
 	default:
 		s.warningQueueSize = cfg.WarningQueueSize
+	}
+	// pg-boss asserts an integer from 1 to POLICY.MAX_RETENTION_DAYS and defaults to the maximum
+	// (attorney.ts:598-604); 0 here selects the default.
+	switch {
+	case cfg.WarningRetentionDays == 0:
+		s.warningRetentionDays = DefaultWarningRetentionDays
+	case cfg.WarningRetentionDays < 1 || cfg.WarningRetentionDays > maxWarningRetention:
+		errs = append(errs, fmt.Errorf("%w: WarningRetentionDays must be between 1 and %d, got %d", ErrInvalidConfig, maxWarningRetention, cfg.WarningRetentionDays))
+	default:
+		s.warningRetentionDays = cfg.WarningRetentionDays
 	}
 	// pg-boss asserts an integer from 1 to POLICY.MAX_RETENTION_DAYS (attorney.ts:872-879); 0
 	// here selects the default.

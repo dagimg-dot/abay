@@ -86,8 +86,7 @@ type Instance struct {
 	ApplicationName string
 	// Heartbeat is its Config.InstanceHeartbeat.
 	Heartbeat time.Duration
-	// Supervise, Schedule, Migrate and PersistQueueStats are its Config settings. PersistWarnings
-	// is always false until abay has a warnings table.
+	// Supervise, Schedule, Migrate, PersistQueueStats and PersistWarnings are its Config settings.
 	Supervise         bool
 	Schedule          bool
 	Migrate           bool
@@ -543,7 +542,7 @@ func (r *registration) values() ([]any, error) {
 		cfg.schedule,
 		cfg.migrate,
 		cfg.persistQueueStats,
-		false, // persist_warnings: abay has no warnings table yet
+		cfg.persistWarnings,
 		int(st.MaxConns()),
 		int(st.TotalConns()),
 		int(st.IdleConns()),
@@ -575,6 +574,8 @@ func (c *Client) recordedConfig(rt *runtime, attempt int) map[string]any {
 		"listenNotify":                cfg.listenNotify,
 		"monitorVacuum":               cfg.monitorVacuum,
 		"persistQueueStats":           cfg.persistQueueStats,
+		"persistWarnings":             cfg.persistWarnings,
+		"warningRetentionDays":        cfg.warningRetentionDays,
 		"queueStatRetentionDays":      cfg.queueStatRetentionDays,
 		"reindex":                     cfg.reindex,
 		"warningQueueSize":            cfg.warningQueueSize,

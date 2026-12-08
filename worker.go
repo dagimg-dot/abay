@@ -60,12 +60,14 @@ const (
 	// WarningHandlerOverrun is emitted when a handler is still running after its timeout: its jobs
 	// were failed and its context cancelled, and the worker fetches nothing until it returns or the
 	// worker is stopped (pg-boss handler_overrun, #555). Data holds "instance" (Client.InstanceID),
-	// "queue", "worker", "jobs" ([]string) and "expireInSeconds".
+	// "queue", "worker", "jobs" ([]string) and "expireInSeconds". With Config.PersistWarnings, a
+	// queue's first is written at once and the rest are counted into one row an hour.
 	WarningHandlerOverrun = "handler_overrun"
 
 	// WarningJobNotSettled is emitted when a worker's Complete or Fail settled fewer jobs than it
 	// held: they expired or were claimed again while the handler ran, so the newer attempt was left
 	// alone. Data holds "queue", "worker", "op" and "jobs" ([]string). pg-boss has no such warning.
+	// With Config.PersistWarnings it is written as WarningHandlerOverrun is, per queue and op.
 	WarningJobNotSettled = "job_not_settled"
 
 	// WarningWorkerQueueDeleted is emitted when a worker stops because its queue no longer exists.

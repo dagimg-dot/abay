@@ -53,6 +53,13 @@
 // or went quiet after a crash. Client.InstanceID is this client's id; on a pool abay opens, its
 // connections carry it in application_name as "abay:" and the id's first 8 characters.
 //
+// # Warnings
+//
+// Config.OnWarning receives every warning, as a Warning with one of the Warning* types. With
+// Config.PersistWarnings, the warnings are also written to the schema's warning table, which
+// Client.GetWarnings reads newest first, and each supervise pass deletes the rows older than
+// Config.WarningRetentionDays.
+//
 // # Scheduling
 //
 // Schedule stores a cron schedule that sends a job to a queue at each occurrence of a 5- or

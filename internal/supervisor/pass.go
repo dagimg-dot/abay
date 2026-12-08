@@ -35,6 +35,7 @@ const (
 	opInsertStats     = "insert queue stats"
 	opTrueUpStats     = "true up queue stats"
 	opStatsRetention  = "queue stats retention"
+	opWarnRetention   = "warning retention"
 	opDeleteInstances = "delete old instances"
 	opTrimInstances   = "trim dead instances"
 )
@@ -120,8 +121,7 @@ func (s *Supervisor) pass(ctx context.Context, names []string, opts PassOptions,
 	}
 
 	// boss.ts:410-422: the backoff right after the aggregates it measures, the vacuum check, then
-	// queue_stats retention and the instance registry. Warning retention (boss.ts:420) is not built
-	// yet.
+	// warning retention, queue_stats retention and the instance registry.
 	s.applyMonitorBackoff(ctx, report)
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -129,6 +129,12 @@ func (s *Supervisor) pass(ctx context.Context, names []string, opts PassOptions,
 	s.checkVacuum(ctx, report)
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if s.cfg.persistWarnings {
+		s.maintainWarnings(ctx, report)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 	}
 	if s.cfg.persistQueueStats {
 		s.dropOldPartitions(ctx, report)
@@ -532,6 +538,21 @@ func (s *Supervisor) walk(ctx context.Context, op, table, name, lock string,
 		after = *b.cursor
 	}
 	return false, ctx.Err()
+}
+
+// maintainWarnings deletes the warnings older than WarningRetentionDays (#maintainWarnings,
+// boss.ts:299-306). Every pass of every instance with PersistWarnings runs it, without a claim, as
+// in pg-boss. A failure is reported and the pass goes on; in pg-boss it rejects the pass.
+func (s *Supervisor) maintainWarnings(ctx context.Context, report func(error)) {
+	sql := plans.DeleteOldWarnings(s.cfg.schema)
+	args := []any{s.cfg.warningRetention}
+	err := s.timed(ctx, opWarnRetention, "", nil, sql, args, func() error {
+		_, err := s.cfg.pool.Exec(ctx, sql, args...)
+		return err
+	})
+	if err != nil {
+		s.fail(ctx, report, opWarnRetention, "", nil, err)
+	}
 }
 
 // maintainInstances deletes the registry rows whose heartbeat has not moved for
