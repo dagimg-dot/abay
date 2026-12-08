@@ -843,4 +843,4 @@ abay's design and SQL are derived from [pg-boss](https://github.com/timgit/pg-bo
 
 ## License
 
-License: to be decided by the author.
+abay is released under the MIT license. See [`LICENSE`](LICENSE). The pg-boss notice for the derived schema and SQL is in [`NOTICE`](NOTICE).
