@@ -486,18 +486,28 @@ func (w *worker) process(jobs []*Job) {
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+	timedOut := func() error { return fmt.Errorf("handler execution exceeded %s", timeout) }
+	// returned is the error a handler returned. The handler's deadline and timer expire at the same
+	// moment, and the deadline, set first, can win: a handler that returns ctx.Err() then reaches
+	// done before timer.C fires. Its jobs are failed with the timeout message all the same.
+	returned := func(err error) error {
+		if err != nil && errors.Is(context.Cause(hctx), ErrHandlerTimeout) {
+			return timedOut()
+		}
+		return err
+	}
 	var herr error
 	finished := false
 	select {
 	case herr = <-done:
-		finished = true
+		herr, finished = returned(herr), true
 	case <-timer.C:
-		herr = fmt.Errorf("handler execution exceeded %s", timeout)
+		herr = timedOut()
 		cancel(ErrHandlerTimeout)
 	case <-w.gen.grace:
 		select {
 		case herr = <-done:
-			finished = true
+			herr, finished = returned(herr), true
 		default:
 			// Stop's grace is over: fail what is held before cancelling, so the handler's own
 			// completion finds nothing to settle, then wait for the handler to see its
