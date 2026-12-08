@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/dagimg-dot/abay/internal/schema"
+	"github.com/dagimg-dot/abay/internal/testdb"
 )
 
 var allPolicies = []Policy{PolicyStandard, PolicyShort, PolicySingleton, PolicyStately, PolicyExclusive, PolicyKeyStrictFIFO}
@@ -352,11 +353,11 @@ func TestResumeNotifies(t *testing.T) {
 	mustCreate(t, c, "quiet", QueueOptions{})
 	mustCreate(t, c, "loud", QueueOptions{Notify: true})
 
-	conn, err := c.rt.Load().pool.Acquire(ctx)
+	conn, err := pgx.Connect(ctx, testdb.ListenOrURL())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Release()
+	defer conn.Close(context.Background())
 	var channel string
 	if err := conn.QueryRow(ctx, `SELECT `+schema.NotifyChannelSQL(c.Schema())).Scan(&channel); err != nil {
 		t.Fatal(err)
@@ -364,7 +365,6 @@ func TestResumeNotifies(t *testing.T) {
 	if _, err := conn.Exec(ctx, `LISTEN `+pgx.Identifier{channel}.Sanitize()); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = conn.Exec(context.Background(), `UNLISTEN *`) }()
 
 	for _, name := range []string{"quiet", "loud"} {
 		if err := c.PauseQueue(ctx, name); err != nil {
@@ -374,7 +374,7 @@ func TestResumeNotifies(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	n, err := conn.Conn().WaitForNotification(ctx)
+	n, err := conn.WaitForNotification(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +383,7 @@ func TestResumeNotifies(t *testing.T) {
 	}
 	short, cancelShort := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer cancelShort()
-	if n, err := conn.Conn().WaitForNotification(short); err == nil {
+	if n, err := conn.WaitForNotification(short); err == nil {
 		t.Errorf("unexpected second notification %q", n.Payload)
 	}
 }

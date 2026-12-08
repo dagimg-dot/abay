@@ -795,6 +795,26 @@ A crashed process never marks its row stopped: `Live` turns false once it has mi
 
 **Monitoring.** Use `GetQueueStats` or `GetQueue` for counts, `GetInstances` for the running clients, `FindJobs`, `GetJob`, or SQL on the job table to inspect jobs, `OnError` and `OnWarning` to see background trouble, and `GetWarnings` for past warnings when `PersistWarnings` is set (see [Errors and warnings](#errors-and-warnings)).
 
+### PgBouncer
+
+abay's full test suite ran behind PgBouncer 1.26.1 in each pool mode (see [`docs/DESIGN.md`](docs/DESIGN.md), "PgBouncer").
+
+| Pool mode | Works | Settings |
+|---|---|---|
+| Session | Yes | None. |
+| Transaction | Yes, with settings | `ListenConnString` that reaches the database directly, or `ListenNotify: abay.Ptr(false)`. `default_query_exec_mode=cache_describe` in the connection string when `max_prepared_statements` is 0 or PgBouncer is older than 1.21. |
+| Statement | No | None works. abay runs multi-statement transactions, which statement mode refuses, so `Start` fails with `transaction blocks not allowed in statement pooling mode`. |
+
+abay keeps no session state on its pool. Its timeouts are `SET LOCAL`, its advisory locks are transaction-scoped, and `Leader` holds a lease row rather than a session lock. `REINDEX INDEX CONCURRENTLY` runs as a single statement outside a transaction, which both session and transaction mode allow. In session mode each client connection holds a server connection, so `default_pool_size` must cover every client's `pool_max_conns` plus one LISTEN connection per client.
+
+In transaction mode:
+
+- **LISTEN.** Set `ListenConnString` to the same database reached directly, or through a session-mode pool. Without it, LISTEN through the pooler succeeds but no notification arrives. The listener's check can still pass, so workers on notify queues poll only every `NotifyPollingInterval`: measured pickups took 8 to 27 seconds instead of 2 to 8 ms with a direct LISTEN connection. `ListenNotify: abay.Ptr(false)` is the other choice, and workers then poll every `PollingInterval`.
+- **Prepared statements.** pgx prepares and caches named statements by default. PgBouncer 1.21 and later keeps them working in transaction mode while `max_prepared_statements` is above 0 (200 by default in 1.26.1). With `max_prepared_statements = 0` they fail with `prepared statement ... already exists` (SQLSTATE 42P05). Then set `default_query_exec_mode=cache_describe` in the connection string, which uses unnamed statements. Avoid `exec` and `simple_protocol`: with them, a warning write whose context had timed out still committed in about half of abay's test runs, on a direct connection too.
+- **Statements that fail to parse.** With named statements, a statement the server rejects while parsing (a missing table, a missing privilege) breaks it on that connection. Its next run there fails with `FATAL: prepared statement name is already in use` (SQLSTATE 08P01), and pgx closes the connection. `cache_describe` avoids this.
+- **application_name.** PgBouncer sets each client's `application_name` on the server connection for each transaction, so the registry records the right name. An idle server connection keeps the name of its last client in `pg_stat_activity`, so joining `GetInstances` to `pg_stat_activity` by name is approximate.
+- **Your own session settings.** A session-level setting, such as `SET ROLE` in an `AfterConnect` hook, stays on the server connection and reaches other clients. PgBouncer also refuses startup parameters it does not track, such as `default_transaction_isolation` in the URL; set those on the role with `ALTER ROLE ... SET` instead.
+
 ## Configuration reference
 
 Exactly one of `ConnString` and `Pool` must be set. Every other field is optional, and its zero value selects the default. A field set out of range makes `New` fail with an error wrapping `ErrInvalidConfig`.
@@ -941,6 +961,22 @@ go test -race ./...
 ```
 
 Tests connect to `ABAY_TEST_DATABASE_URL`, by default `postgres://abay:abay@127.0.0.1:5466/abay?sslmode=disable`. Each test creates a schema with a random name and drops it afterwards, so tests run in parallel and leave nothing behind. Tests skip when the database is unreachable; the examples cannot skip, so they fail. Benchmarks run only when asked for: `go test -run '^$' -bench . -benchtime 3s .`
+
+To run the suite through PgBouncer, start one in front of the test database and point the tests at it. `ABAY_TEST_LISTEN_URL` sends the tests' LISTEN connections, and the test clients' `ListenConnString`, to the database directly:
+
+```sh
+docker run -d --name abay_pgbouncer --network host \
+  -e DATABASE_URL=postgres://abay:abay@127.0.0.1:5466/abay \
+  -e LISTEN_ADDR=127.0.0.1 -e LISTEN_PORT=6466 -e POOL_MODE=transaction \
+  -e AUTH_TYPE=scram-sha-256 -e MAX_CLIENT_CONN=2000 -e DEFAULT_POOL_SIZE=80 \
+  edoburu/pgbouncer:latest
+ABAY_TEST_DATABASE_URL='postgres://abay:abay@127.0.0.1:6466/abay?sslmode=disable' \
+ABAY_TEST_LISTEN_URL='postgres://abay:abay@127.0.0.1:5466/abay?sslmode=disable' \
+  go test -race -count=1 -skip '^TestReindexNonOwnerReports$' ./...
+docker rm -f abay_pgbouncer
+```
+
+Host networking needs Linux. Outside session mode, skip `TestReindexNonOwnerReports`: its `SET ROLE` would stay on PgBouncer's server connections and reach other tests. A few tests fail behind PgBouncer because they assume a direct connection; [`docs/DESIGN.md`](docs/DESIGN.md) lists them under "PgBouncer".
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `go test -race ./...` against PostgreSQL 13, 14, 15, 16, 17 and 18, one job per version. It also checks `gofmt`, `go vet` and `go mod tidy`. On macOS and Windows, where GitHub runs no database, it builds, vets and runs the tests that need none. The database tests skip there, and the root package runs only its `Test` functions, since its examples need a database.
 

@@ -52,15 +52,16 @@ func smallPoolURL() string {
 }
 
 // testConfig returns a Config on a fresh throwaway schema with the background supervisor,
-// scheduler and flow resolver off.
+// scheduler and flow resolver off. ListenConnString is ABAY_TEST_LISTEN_URL, empty unless set.
 func testConfig(t *testing.T) Config {
 	t.Helper()
 	return Config{
-		ConnString:   smallPoolURL(),
-		Schema:       testdb.Schema(t),
-		Supervise:    Ptr(false),
-		Schedule:     Ptr(false),
-		ResolveFlows: Ptr(false),
+		ConnString:       smallPoolURL(),
+		ListenConnString: testdb.ListenURL(),
+		Schema:           testdb.Schema(t),
+		Supervise:        Ptr(false),
+		Schedule:         Ptr(false),
+		ResolveFlows:     Ptr(false),
 	}
 }
 

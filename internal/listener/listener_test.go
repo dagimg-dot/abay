@@ -172,6 +172,15 @@ func setup(t *testing.T) (*pgxpool.Pool, *pgx.ConnConfig) {
 	if err := pool.Ping(ctx); err != nil {
 		t.Fatalf("ping: %v", err)
 	}
+	// The listener connects to ABAY_TEST_LISTEN_URL when it is set: the database itself, while the
+	// pool goes through a pooler that cannot hold LISTEN.
+	if u := testdb.ListenURL(); u != "" {
+		cc, err := pgx.ParseConfig(u)
+		if err != nil {
+			t.Fatalf("parse %s: %v", testdb.EnvListenURL, err)
+		}
+		return pool, cc
+	}
 	return pool, pool.Config().ConnConfig
 }
 

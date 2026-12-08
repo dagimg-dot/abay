@@ -399,7 +399,7 @@ func TestSendNotify(t *testing.T) {
 	mustCreate(t, c, "loud", QueueOptions{Notify: true})
 	mustCreate(t, c, "quiet", QueueOptions{})
 
-	conn, err := pgx.Connect(bg, testdb.URL())
+	conn, err := pgx.Connect(bg, testdb.ListenOrURL())
 	if err != nil {
 		t.Fatal(err)
 	}

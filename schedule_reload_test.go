@@ -195,7 +195,7 @@ func TestScheduleRemoteChangeWithoutListenAtNextClaim(t *testing.T) {
 // waits up to d for the next notification's payload.
 func listenSchema(t *testing.T, c *Client) func(d time.Duration) (string, bool) {
 	t.Helper()
-	conn, err := pgx.Connect(bg, testdb.URL())
+	conn, err := pgx.Connect(bg, testdb.ListenOrURL())
 	if err != nil {
 		t.Fatal(err)
 	}

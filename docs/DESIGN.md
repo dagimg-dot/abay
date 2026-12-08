@@ -669,6 +669,51 @@ A wake-up only makes the worker fetch sooner. It never carries the job, so a dup
 
 Flows had a second source of delay: the resolver that releases the next step runs on an interval claim (5 seconds by default in pg-boss). Decided in M5e: the claim stays as pg-boss has it, and a completed parent starts a pass at once through a hint that never touches the claim (see "Flows"). A child released that way started 1 to 14 ms after its parent's completion in this project's tests, and a five-step chain ran in 28 to 78 ms.
 
+### PgBouncer
+
+abay was tested behind PgBouncer 1.26.1 (image `edoburu/pgbouncer`) in front of the PostgreSQL 18.7 test database, in each pool mode. Each row below is one run of `go test -race -count=1 -v ./...` with `ABAY_TEST_DATABASE_URL` pointing at PgBouncer. Counts are `--- PASS` and `--- FAIL` lines: top-level tests first, then every level with subtests and the parents of failed subtests. The same command on a direct connection passed 598 top-level tests (923 at every level) and failed 2 timing tests, which passed when rerun alone.
+
+What abay relies on, read from the code:
+- LISTEN on a dedicated connection (`internal/listener`). It is the only session feature abay uses.
+- Advisory locks: only `pg_advisory_xact_lock` and `pg_try_advisory_xact_lock`. No session lock exists, and `Leader` holds a lease row.
+- Timeouts: `SET LOCAL` inside the transaction (`pgdb`). No session `SET`, no temporary objects, no explicit `PREPARE`.
+- `application_name`: a startup parameter on a pool abay opens, read back with `current_setting`.
+- `REINDEX INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY`: one statement each, outside a transaction.
+- `pg_backend_pid()`: only in the xmin holder query, to leave out its own backend. A statement runs on one server connection in every mode, so it stays right.
+- pgx: abay sets no query exec mode, so pgx's default applies (`QueryExecModeCacheStatement`, named prepared statements).
+
+| Mode | Settings | Top-level pass / fail | Every level pass / fail |
+|---|---|---|---|
+| Session | Defaults (first run) | 596 / 4 | 921 / 4 |
+| Session | Defaults, final code | 598 / 5 | 919 / 9 |
+| Transaction | pgx defaults, `max_prepared_statements` 200, no listen URL, all tests | 468 / 132 | 734 / 183 |
+| Transaction | The same, `TestReindexNonOwnerReports` skipped | 559 / 40 | 867 / 57 |
+| Transaction | pgx defaults, `max_prepared_statements` 0 | 153 / 428 | 313 / 582 |
+| Transaction | `exec`, `max_prepared_statements` 0, no listen URL | 555 / 44 | 860 / 64 |
+| Transaction | pgx defaults, `max_prepared_statements` 200, `ListenConnString` direct | 598 / 4 | 923 / 4 |
+| Transaction | `cache_describe`, `max_prepared_statements` 0, `ListenConnString` direct | 598 / 4 | 923 / 4 |
+| Transaction | `exec`, `max_prepared_statements` 0, `ListenConnString` direct | 596 / 6 | 920 / 7 |
+| Statement | pgx defaults, `ListenConnString` direct | 170 / 414 | 330 / 568 |
+
+Every transaction and statement row after the first skips `TestReindexNonOwnerReports`. "Listen URL" is `ABAY_TEST_LISTEN_URL` (below).
+
+Failures by cause, with the verdict:
+- **LISTEN in transaction mode: configured.** LISTEN through the pooler succeeds, and no notification ever reaches the client. A probe saw the same server connection, still listening, deliver nothing while its client was idle. The listener's `pg_listening_channels()` check passes while it lands on a server connection that ran LISTEN. In a 2-minute run it failed once at 10 s, emitted `WarningListenNotifyUnavailable` once, resubscribed and passed from then on. The client then counts as listening, so workers on notify queues poll every `NotifyPollingInterval`. Measured with default worker settings and four jobs sent by another client: pickups after 8.0, 27.0, 23.0 and 19.0 s. With `ListenNotify` off they took 1.0 s each, and with a direct LISTEN connection 2 to 8 ms. LISTEN, abay's own or a test's, caused 32 top-level failures in the second transaction run, every listener test included. The fix is the new `Config.ListenConnString` (below) or `ListenNotify` off. pg-boss documents the same limit and has no listen URL. Its remedy is a `db` adapter whose `listen` opens its own connection. An end-to-end probe at subscribe (a NOTIFY from the pool, awaited on the listener) could detect the silent case. It was not built.
+- **Named prepared statements with `max_prepared_statements` 0: configured.** Statements fail with `prepared statement "stmtcache_..." already exists` (42P05, 544 times) or `does not exist` (26000). `default_query_exec_mode=cache_describe` in the connection string passes the suite.
+- **A statement that fails to parse, with named statements: configured.** PgBouncer 1.26.1 keeps the client's statement name registered after the server rejected the Parse. The statement's next run on that connection fails with `FATAL: prepared statement name is already in use` (08P01), and pgx closes the connection. A probe ran a query on a missing table three times on one connection: 42P01, then the FATAL, then `conn closed`. Directly, and with `cache_describe`, `describe_exec`, `exec` or `simple_protocol` through PgBouncer, it got 42P01 three times. `TestSQLAPIPermissions` hits it, since it repeats calls that fail with 42501 at parse time.
+- **`exec` and `simple_protocol`: avoided.** `TestWarningWriteTimeout/locked_table` expects a warning write that timed out behind a table lock to leave no row. On a direct connection it failed 6 of 10 times with `exec`, 5 of 10 with `simple_protocol`, and 0 of 10 with `cache_describe` and `describe_exec`. It passed in every run with pgx's default mode. A minimal probe (one INSERT waiting on an `ACCESS EXCLUSIVE` lock with a 500 ms context, on a connection or a pool) committed 0 of 5 in every mode, so the cause is not found. The README recommends `cache_describe` for this reason.
+- **Statement mode: unsupported.** `Start` fails with `FATAL: transaction blocks not allowed in statement pooling mode` (08P01, 548 times), since the schema install and most operations run multi-statement transactions.
+- **Session `SET ROLE` in a test: test harness.** `TestReindexNonOwnerReports` runs `SET ROLE` in its pool's `AfterConnect`. Outside session mode the role stays on PgBouncer's server connections and reaches other clients, the other test binaries included. The first transaction run failed 132 top-level tests with `permission denied` (42501), and its `DROP ROLE` cleanup failed, leaving a role and 22 schemas that were dropped by hand. The harness skips the test outside session mode.
+- **Direct-connection assumptions of the tests: test harness.** `PgConn().PID()` is PgBouncer's key, not the backend's pid (`TestReconnectAfterTerminate`, `TestUpsertCallerTransaction`). In transaction mode an idle server connection carries its last client's `application_name`, so terminating backends by name finds none (`TestWorkReconnectWake`, `TestInstanceWarningData`, `TestFlowReleaseOnReconnect`, `TestWarningSourcesPersist/listen_notify_unavailable`, and sometimes `TestConnectionsTerminated`). A server connection outlives its client (`TestStopDuringReindex` waits for the backend to exit; `TestXminHorizonWarning/pinned` and `TestXminHorizonUnreadableSources/none` wait for table statistics flushed when a connection closes). PgBouncer refuses the startup parameter `default_transaction_isolation` (`TestUpsertSerializationFailure`).
+- **Timing flakes: not PgBouncer.** `TestLeaderSlowFunctionSkipsTicks` and `TestStopCancelsBlockedClaim` also failed on the direct run. In the final session run `TestUpdateWakesWorkers/local` (2.0 s against a 1 s bound) and `TestUpsertWakesWorkers/deferred` (2.5 s against 2 s) failed, and both passed 3 of 3 when rerun alone through session mode.
+- **One `FATAL: invalid server parameter` (08P01): not explained.** PgBouncer sent it during `Start` in `TestFailRetryDelays`, once in eight transaction runs. Ten reruns of that test beside `TestReleaseQueueDeletionTime`, which connects with other `DateStyle` and `TimeZone` settings, passed.
+
+Code change: `Config.ListenConnString string`, an abay addition. When set, `New` parses it with `pgx.ParseConfig` (a bad string is `ErrInvalidConfig`), and the notifier opens the LISTEN connection from it instead of the pool's settings. Without an `application_name` of its own, it takes the pool's: abay's `abay:` name, or a `Pool`'s own name. Empty, the default, leaves the direct-connection path as it was. Tests: `TestListenConnStringName` (the naming, including a caller's `Pool`), `TestListenConnString` (the listener's backend carries the string's name, and a NOTIFY from another client wakes a worker in milliseconds), `TestListenConnStringUnreachable` (the pool works, the listener warns, and workers keep `PollingInterval`), and a bad string in `TestNewValidatesConfig`. With the notifier made to ignore the field, the two integration tests fail. Behind PgBouncer every test client got it through `ABAY_TEST_LISTEN_URL`, in the rows marked `ListenConnString` direct.
+
+Test harness change: `internal/testdb` reads `ABAY_TEST_LISTEN_URL` (`ListenURL`, `ListenOrURL`). `testConfig` passes it as `ListenConnString`, empty unless set. The tests that LISTEN on a connection of their own open it from `ListenOrURL`, and so does the listener package's `setup`. `TestResumeNotifies` now listens on its own connection rather than one borrowed from the client's pool.
+
+The harness started PgBouncer with host networking, `listen_addr` 127.0.0.1, `auth_type` scram-sha-256 (so the entrypoint stores the plain password PgBouncer needs to log in to a SCRAM server), `max_client_conn` 2000 and `default_pool_size` 80. Host networking reaches the database on 127.0.0.1:5466 without a Docker network. A host gateway address cannot reach it, since compose.yaml publishes the port on 127.0.0.1 only. PgBouncer is not in CI: its harness failures would need a skip list.
+
 ### Positioning and documentation duties
 
 - abay is for durable work at low to moderate volume, with the job written in the same transaction as the business data. It is not a replacement for a broker under sustained high throughput. pg-boss publishes no throughput figures, so abay must measure its own (a benchmark in the repository) before the README states any number.
