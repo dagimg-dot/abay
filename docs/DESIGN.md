@@ -503,7 +503,7 @@ abay changes and additions:
 - `Force` with `Reindex` false is refused (`ErrInvalidArgument`). pg-boss cannot express it.
 - Every threshold, the schema literal and the table list are bind parameters. Only the quoted index names are interpolated, into the DDL.
 - A failed claim, check, forced list or leftover read is reported, and the pass ends normally. A failed rebuild is reported as an error (op `reindex`) as well as named in the warning. pg-boss only warns about it. A manual pass returns these errors.
-- Stop cancels a rebuild in flight. PostgreSQL then leaves an invalid `_ccnew` stub, which the next rebuild drops.
+- Stop cancels a rebuild in flight and returns at once. pgx sends the server a cancel request as it closes the connection, so the REINDEX stops on the server too. PostgreSQL then leaves an invalid `_ccnew` stub, which the next rebuild drops. While a rebuild still runs, the leftover sweep of another instance skips its table, so that pass does not wait behind the rebuild's lock. `TestStopDuringReindex` checks each of these with the rebuild stalled behind a transaction that holds `ROW EXCLUSIVE` on the table.
 - `entries`, `bytes` and `pages` in the warning data are `int64`. pg-boss casts them to float8 because node-postgres returns int8 as text.
 - Not ported: `noReindex` for CockroachDB and YugabyteDB, since abay runs on PostgreSQL only, and `noIndexProgressView`, since the progress view always exists there.
 - Permissions are handled as pg-boss does: an index the role does not own is never a target, so it never issues a REINDEX it would be refused. Since PostgreSQL 17 a role with the `MAINTAIN` privilege could rebuild an index it does not own; the check treats it as not owned.
