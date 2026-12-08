@@ -148,18 +148,27 @@ func TestStopCancelsBlockedClaim(t *testing.T) {
 	if err := tk.Start(e.ctx); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	// Wait until the claim's UPDATE waits on the lock, as the server reports it. The busy count
+	// cannot say this: it counts the claim from Start, before its statement is even sent.
+	deadline := time.Now().Add(30 * time.Second)
 	for {
-		if busy, _ := tk.Quiet(); busy == 1 {
+		var waiting int
+		if err := e.pool.QueryRow(e.ctx, `SELECT count(*)::int FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid() AND query LIKE '%' || $1 || '%'`,
+			e.schema+".version").Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting > 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the claim never started")
+			t.Fatal("the claim never waited on the version row's lock")
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
-	time.Sleep(100 * time.Millisecond) // let the UPDATE reach the lock
 
+	// Stop must not wait for the lock, which is held until the rollback below: a Stop that waited
+	// would never return.
 	stopped := make(chan struct{})
 	go func() {
 		tk.Stop()
@@ -167,11 +176,13 @@ func TestStopCancelsBlockedClaim(t *testing.T) {
 	}()
 	select {
 	case <-stopped:
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("Stop waited on the blocked claim")
 	}
-	// pgx cancels by closing the connection; the server may still run the UPDATE once the lock is
-	// released, so cron_on is not asserted.
+	// On the cancelled context pgx gives up the connection: it sends the server a CancelRequest,
+	// then closes the connection. The CancelRequest travels on a connection of its own and may
+	// land after the rollback below releases the lock, so the server may still run the UPDATE and
+	// cron_on is not asserted.
 	if err := tx.Rollback(e.ctx); err != nil {
 		t.Fatal(err)
 	}

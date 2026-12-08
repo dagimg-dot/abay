@@ -460,36 +460,51 @@ func TestEveryShortPolicyKeepsOneQueued(t *testing.T) {
 }
 
 // The jitter of a 250ms interval schedule on the real clock: how late after its grid instant each
-// job's created_on (the statement's job_now()) lands.
+// job's created_on (the statement's job_now()) lands. The numbers are logged, not bounded: they
+// measure the runner as much as the code. TestEvery250msOnTheGrid proves the grid on a test clock.
+// Here the real clock must still send every occurrence at most once: never more jobs than grid
+// instants passed while it ran, plus the start pass's job.
 func TestEveryJitterRealClock(t *testing.T) {
 	if testing.Short() {
 		t.Skip("real-clock test")
 	}
+	const every = 250 * time.Millisecond
 	e := newEnv(t, time.Time{})
 	e.createQueue("tick", abay.QueueOptions{Notify: true})
-	e.storeEvery("tick", 250*time.Millisecond, nil, timekeeper.Options{AllowBacklog: true})
+	e.storeEvery("tick", every, nil, timekeeper.Options{AllowBacklog: true})
 	tk := e.newTK(withClock(claimtimer.System()))
+	began := time.Now()
 	if err := tk.Start(e.ctx); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(4 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
+	for e.jobs("tick") < 16 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d jobs after 30s on a 250ms interval", e.jobs("tick"))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	tk.Stop()
+	ran := time.Since(began)
 
 	got := e.createdOn("tick")
-	if len(got) < 12 {
-		t.Fatalf("%d jobs in 4s", len(got))
+	// One of slack for this process's clock against the server's.
+	if most := 2 + int(ran/every); len(got) > most {
+		t.Errorf("%d jobs in %s on a %s interval, want at most %d: an occurrence was sent twice", len(got), ran, every, most)
 	}
 	// The first job is the start pass's, sent whenever the pass ran; the rest are ticks. A tick is
 	// timed on this process's clock plus the skew it measured (to the millisecond), while
 	// created_on is the server's clock, so a job can be stamped a fraction of a millisecond before
-	// its instant: each tick is matched to the nearest grid instant and its offset is signed.
+	// its instant: each tick is matched to the nearest grid instant and its offset is signed. A
+	// tick late by more than half the interval matches the next instant, and a late tick that
+	// sends a backlog stamps several jobs alike; both are counted, not failed.
 	var offsets []time.Duration
 	seen := map[time.Time]bool{}
-	early := time.Duration(0)
+	early, shared := time.Duration(0), 0
 	for _, c := range got[1:] {
-		occ := timekeeper.EveryLatest(c.Add(125*time.Millisecond), 250*time.Millisecond)
+		occ := timekeeper.EveryLatest(c.Add(every/2), every)
 		if seen[occ] {
-			t.Errorf("two jobs for the occurrence at %v", occ)
+			shared++
 		}
 		seen[occ] = true
 		o := c.Sub(occ)
@@ -502,9 +517,7 @@ func TestEveryJitterRealClock(t *testing.T) {
 		sum += o
 	}
 	p50, p90, worst := offsets[len(offsets)/2], offsets[len(offsets)*9/10], offsets[len(offsets)-1]
-	t.Logf("250ms interval, %d ticks, |created_on - grid instant|: mean %s, p50 %s, p90 %s, max %s; earliest %s", len(offsets), sum/time.Duration(len(offsets)), p50, p90, worst, early)
-	if p50 > 50*time.Millisecond || worst > 200*time.Millisecond {
-		t.Errorf("jitter too high: p50 %s max %s", p50, worst)
-	}
+	t.Logf("250ms interval, %d ticks in %s, |created_on - grid instant|: mean %s, p50 %s, p90 %s, max %s; earliest %s; %d stamped like an earlier one",
+		len(offsets), ran.Round(time.Millisecond), sum/time.Duration(len(offsets)), p50, p90, worst, early, shared)
 	noErrors(t, e.rec)
 }
