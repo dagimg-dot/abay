@@ -1,0 +1,8 @@
+{
+  "name": "abay-compat",
+  "private": true,
+  "description": "pg-boss 12.41.0, pinned, for abay's side-by-side tests (compat_test.go)",
+  "dependencies": {
+    "pg-boss": "12.41.0"
+  }
+}
