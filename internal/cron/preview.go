@@ -41,17 +41,40 @@ func (s *Schedule) Preview(from time.Time, count int) ([]time.Time, error) {
 	if count < 1 || count > PreviewMaxCount {
 		return nil, fmt.Errorf("count must be an integer between 1 and %d", PreviewMaxCount)
 	}
-	walkStart := from.Unix()
+	next := s.Walk(from)
 	out := make([]time.Time, 0, count)
-	for x := walkStart + 1; len(out) < count; {
-		u, ok := s.previewNext(x, x+searchHorizon, walkStart)
+	for len(out) < count {
+		t, ok := next()
 		if !ok {
 			break
 		}
-		out = append(out, time.Unix(u, 0).UTC())
-		x = u + 1
+		out = append(out, t)
 	}
 	return out, nil
+}
+
+// Walk returns the walk Preview lists, one occurrence per call, strictly after from and oldest
+// first, as pg-boss's previewSchedule takes them from one cron-parser interval. The bool is false
+// once no occurrence is left within about 400 years, and on every call after that. The DST rules
+// of Preview are judged against from, the start of the walk, so on the night the clocks change a
+// page that starts at the last occurrence of the page before can differ from one longer walk, as
+// it can in pg-boss.
+func (s *Schedule) Walk(from time.Time) func() (time.Time, bool) {
+	walkStart := from.Unix()
+	x := walkStart + 1
+	done := false
+	return func() (time.Time, bool) {
+		if done {
+			return time.Time{}, false
+		}
+		u, ok := s.previewNext(x, x+searchHorizon, walkStart)
+		if !ok {
+			done = true
+			return time.Time{}, false
+		}
+		x = u + 1
+		return time.Unix(u, 0).UTC(), true
+	}
 }
 
 // previewNext returns the earliest instant in [x, limit) that the cron-parser walk begun at

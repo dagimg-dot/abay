@@ -43,7 +43,13 @@
 //
 // # Not ported
 //
-// The rolling-upgrade bridge to pg-boss's send-it queue, the kind relabel of rows written by older
-// pg-boss releases (dueOccurrences reading a row the other way when its kind disagrees with its
-// expression), and previewSchedule's database default are not needed in a Go-only deployment.
+// The rolling-upgrade bridge to pg-boss's send-it queue and the kind relabel of rows written by
+// older pg-boss releases (dueOccurrences reading a row the other way when its kind disagrees with
+// its expression) are not needed in a Go-only deployment.
+//
+// # Preview
+//
+// Preview and PreviewEvery list a schedule's next occurrences without the database, for the root
+// package's PreviewSchedule (pg-boss previewSchedule). Timekeeper.Now is the default reference
+// point, the database time the pass evaluates against.
 package timekeeper

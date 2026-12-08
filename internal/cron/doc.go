@@ -5,10 +5,10 @@
 // in the schedule's time zone (timekeeper.ts cronMatches). This package reproduces that: parsing
 // (Parse, the cron-parser dialect pg-boss accepts), zones (LoadLocation), the per-instant rule
 // with pg-boss's DST handling (Schedule.Matches), the occurrence queries built on it (Next, Prev,
-// Latest, Between, Due, FirstInMinute), previewSchedule's listing (Preview), and the pure part of
-// a pass (Pass, State, PlanMinute, PlanSecond, MissedOccurrence). MinuteSend and MissedRange are
-// the part of a pass that a cron expression and an RRULE share; the timekeeper feeds them a rule's
-// occurrences from package rrule. Nothing here touches the database.
+// Latest, Between, Due, FirstInMinute), previewSchedule's listing (Preview, Walk), and the pure
+// part of a pass (Pass, State, PlanMinute, PlanSecond, MissedOccurrence). MinuteSend and
+// MissedRange are the part of a pass that a cron expression and an RRULE share; the timekeeper
+// feeds them a rule's occurrences from package rrule. Nothing here touches the database.
 //
 // # Instants and bounds
 //
@@ -32,7 +32,8 @@
 //     01:30 twice. The rule is the same for half-hour changes (Australia/Lord_Howe) and two-hour
 //     changes (Antarctica/Troll).
 //
-// Preview alone follows cron-parser's walk instead, which differs on those nights; see its doc.
+// Preview and Walk alone follow cron-parser's walk instead, which differs on those nights; see
+// Preview.
 //
 // # The pass
 //

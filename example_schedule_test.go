@@ -53,6 +53,46 @@ func ExampleClient_Schedule() {
 	// digest/weekday-morning: "0 7 * * 1-5" in Europe/Berlin, missed: once
 }
 
+// PreviewSchedule lists the next occurrences of a cron expression or an RRULE without storing
+// anything or reading the database, so it works before Start. Passing the last occurrence back as
+// From lists the next page.
+func ExampleClient_PreviewSchedule() {
+	abayClient, err := abay.New(abay.Config{ConnString: "postgres://localhost/app"})
+	if err != nil {
+		log.Fatal(err)
+	}
+	from := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+
+	// 03:00 Chicago time. March 8 is the first day of daylight saving time there.
+	daily, err := abayClient.PreviewSchedule("0 3 * * *", abay.PreviewScheduleOptions{
+		TimeZone: "America/Chicago",
+		From:     from.AddDate(0, 0, 6),
+		Count:    3,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	// 17:00 on the last Friday of each month, Chicago time.
+	monthly, err := abayClient.PreviewSchedule("FREQ=MONTHLY;BYDAY=-1FR;BYHOUR=17", abay.PreviewScheduleOptions{
+		TimeZone: "America/Chicago",
+		From:     from,
+		Count:    2,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, t := range append(daily, monthly...) {
+		fmt.Println(t.Format(time.RFC3339))
+	}
+
+	// Output:
+	// 2026-03-07T09:00:00Z
+	// 2026-03-08T08:00:00Z
+	// 2026-03-09T08:00:00Z
+	// 2026-03-27T22:00:00Z
+	// 2026-04-24T22:00:00Z
+}
+
 // Schedule also takes an RFC 5545 recurrence rule, for calendars cron cannot express: here 17:00
 // on the last weekday of every month, New York time. GetSchedules reports it as an RRULE.
 func ExampleClient_Schedule_rrule() {

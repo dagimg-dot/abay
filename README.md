@@ -414,6 +414,28 @@ err = abayClient.ScheduleEvery(ctx, "dispatch.tick", 250*time.Millisecond, nil, 
 - The queue must not have `PolicyStandard` unless you set `AllowBacklog`. With `PolicyShort`, if handling a tick takes longer than the interval, the next tick is dropped instead of queued behind it.
 - Missed ticks are always skipped. After a pause or a handoff of the claim (up to `CronMonitorInterval`), the schedule resumes from the current occurrence and never sends a backlog.
 
+### Previewing a schedule
+
+`PreviewSchedule` lists the next occurrences of a cron expression or an RRULE, as pg-boss's `previewSchedule` does. It stores nothing and reads no database, so it works before `Start`.
+
+```go
+upcoming, err := abayClient.PreviewSchedule("0 7 * * 1-5", abay.PreviewScheduleOptions{
+	TimeZone: "Europe/Berlin", // default UTC
+	Count:    3,               // default 5, at most abay.PreviewScheduleMaxCount (1000)
+})
+
+// A stored schedule, from what GetSchedules reports.
+s := schedules[0]
+upcoming, err = abayClient.PreviewSchedule(s.Cron, abay.PreviewScheduleOptions{TimeZone: s.TimeZone})
+```
+
+- Occurrences are strictly after `From`, oldest first, in UTC. Pass the last one back as `From` for the next page.
+- `From` defaults to database time as the client's scheduler reads it: this process's clock plus the skew the scheduler measured. Only a client started with `Config.Schedule` measures the skew. On any other client, and before `Start`, the default is this process's clock. Set `From` when the reference point must be exact.
+- The expression and zone are checked as `Schedule` checks them, with the same messages (`ErrInvalidArgument`), so anything it lists can be stored. A finite rule lists what is left of it, possibly nothing.
+- A walk that would take more than a second returns an error. Ask for fewer and page with `From`.
+- The list describes the expression, not the delivery. A minute-precision schedule sends at most one job per UTC minute, at or shortly after its occurrence. A 6-field expression or a rule that names several instants in one minute lists each of them. Cron expressions are listed as pg-boss lists them, which differs from what is sent on the nights the clocks change. In New York, when they go back, a run such as `*/30 0-3 * * *` is listed in the first copy of the repeated hour only, and sent in both. When they go forward, `30 2 * * *` is listed at 03:30, and nothing is sent.
+- `PreviewScheduleEvery` lists an interval schedule's ticks: the multiples of the interval since the Unix epoch (abay addition).
+
 ### Leader
 
 `Leader` runs a function in process, every interval, on whichever started client holds a named lease. It creates no jobs.

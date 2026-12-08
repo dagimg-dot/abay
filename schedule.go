@@ -257,6 +257,97 @@ func (c *Client) Unschedule(ctx context.Context, queue string, opts UnscheduleOp
 	return c.scheduleWritten(opts.DB, scheduleError("unschedule", queue, err))
 }
 
+// PreviewScheduleMaxCount is the most occurrences one PreviewSchedule or PreviewScheduleEvery call
+// lists, pg-boss PREVIEW_MAX_COUNT (exported there as previewScheduleMaxCount). Page past it by
+// passing the last occurrence back as PreviewScheduleOptions.From.
+const PreviewScheduleMaxCount = timekeeper.PreviewMaxCount
+
+// PreviewScheduleOptions configures PreviewSchedule and PreviewScheduleEvery (pg-boss
+// PreviewScheduleOptions). The zero value lists five occurrences after the scheduler's reading of
+// the database clock, in UTC.
+type PreviewScheduleOptions struct {
+	// TimeZone is the zone a cron expression or an RRULE is read in, as ScheduleOptions.TimeZone
+	// has it. Default UTC. The TimeZone GetSchedules reports can be passed straight in. An RRULE
+	// whose DTSTART names a TZID is read in that zone instead. Not for PreviewScheduleEvery.
+	TimeZone string
+	// From is the reference point. Every occurrence listed is strictly after it, so passing the
+	// last occurrence of one page back in lists the next page. The zero value is database time as
+	// this client's scheduler reads it: this process's clock plus the skew the scheduler measured,
+	// the reading the scheduler's pass evaluates against. The skew is measured only by a client
+	// started with Config.Schedule. On any other client, and before Start or after Stop, it is zero
+	// and the default is this process's clock. Set From when the reference point must be exact.
+	From time.Time
+	// Count is how many occurrences to list, 1 to PreviewScheduleMaxCount. The zero value lists 5.
+	// A finite RRULE lists fewer once it runs out, and none once its last occurrence has passed.
+	Count int
+}
+
+// resolve applies the defaults of From and Count.
+func (o PreviewScheduleOptions) resolve(c *Client) (time.Time, int) {
+	from, count := o.From, o.Count
+	if from.IsZero() {
+		from = c.scheduler.now()
+	}
+	if count == 0 {
+		count = timekeeper.PreviewDefaultCount
+	}
+	return from, count
+}
+
+// PreviewSchedule lists the next occurrences of cron, oldest first, without storing anything:
+// pg-boss previewSchedule. cron is a cron expression or an RRULE, told apart as Schedule tells them
+// apart, so a stored schedule can be previewed from the Cron and TimeZone GetSchedules reports,
+// whatever its Kind. The expression and opts.TimeZone are validated as Schedule validates them, so
+// anything PreviewSchedule lists can also be stored. Like pg-boss's, it is pure computation: it
+// reads no database and works before Start (see PreviewScheduleOptions.From for its default
+// reference point).
+//
+// The list describes the expression, not the delivery. A minute-precision schedule is evaluated
+// at each scheduler pass (Config.CronMonitorInterval), so a job lands at or shortly after each
+// listed time, and it sends at most one job per UTC minute: a 6-field expression or an RRULE that
+// names several instants in one minute lists each of them, and the schedule sends one job for
+// that minute. With PrecisionSecond a 6-field cron schedule sends every listed instant.
+//
+// A cron expression is listed as pg-boss's cron-parser walks it, which differs from what the
+// scheduler sends on the nights the clocks change. When they go back, an expression that keeps the
+// repeated hour (it names every hour, or several minutes across several hours, pg-boss
+// keepsRepeatedHour) sends at both copies of a repeated local time, where the list can show only
+// the first: `*/30 0-3 * * *` in New York lists 05:30Z then 07:00Z on 2026-11-01, and sends at
+// 06:00Z and 06:30Z as well. When they go forward, a time of day in the skipped hour can be listed
+// an hour later, where nothing is sent: `30 2 * * *` lists 03:30 EDT on 2026-03-08 in New York.
+// An RRULE is listed and sent as RFC 5545 reads it.
+//
+// An invalid expression, zone or count returns an error wrapping ErrInvalidArgument, the
+// expression judged before the count. A walk still short of the count after one second returns an
+// error saying how far it got (pg-boss PREVIEW_TIME_BUDGET_MS): ask for fewer and page with From.
+func (c *Client) PreviewSchedule(cron string, opts PreviewScheduleOptions) ([]time.Time, error) {
+	from, count := opts.resolve(c)
+	out, err := timekeeper.Preview(cron, opts.TimeZone, from, count, time.Now)
+	if err != nil {
+		return nil, scheduleError("preview schedule", "", err)
+	}
+	return out, nil
+}
+
+// PreviewScheduleEvery lists the next occurrences of an interval schedule, as ScheduleEvery would
+// store it: the multiples of every since the Unix epoch, strictly after opts.From and oldest
+// first. every is validated as ScheduleEvery validates it, and opts.TimeZone must be "", since the
+// grid is zone-free. Count and From are as for PreviewSchedule. The scheduler sends each listed
+// instant while a client holds its lease, and skips the ones that pass while none does. A stored
+// interval schedule is previewed from the Every GetSchedules reports. abay addition: pg-boss has no
+// interval schedules.
+func (c *Client) PreviewScheduleEvery(every time.Duration, opts PreviewScheduleOptions) ([]time.Time, error) {
+	if opts.TimeZone != "" {
+		return nil, invalidArg("an interval schedule takes no time zone: its occurrences are multiples of the interval since the Unix epoch")
+	}
+	from, count := opts.resolve(c)
+	out, err := timekeeper.PreviewEvery(every, from, count)
+	if err != nil {
+		return nil, scheduleError("preview schedule", "", err)
+	}
+	return out, nil
+}
+
 // scheduleWritten passes err through and, after a successful write on the client's own pool, asks
 // this client's scheduler to read its schedules again, as a local send wakes local workers. A write
 // in a caller's transaction relies on the NOTIFY the statement sends at commit.
@@ -527,6 +618,18 @@ func (s *scheduleComponent) reload() {
 	if tk != nil {
 		tk.Reload()
 	}
+}
+
+// now is database time as the scheduler reads it (timekeeper.Timekeeper.Now), and this process's
+// clock while the client is not started.
+func (s *scheduleComponent) now() time.Time {
+	s.mu.Lock()
+	tk := s.tk
+	s.mu.Unlock()
+	if tk == nil {
+		return time.Now()
+	}
+	return tk.Now()
 }
 
 // stop stops the scheduler: it disarms the claim timer and the lease's ticks, cancels a pass or

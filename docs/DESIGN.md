@@ -600,7 +600,7 @@ abay changes and additions:
 - An `RDATE` `PERIOD` stands for its start.
 - `Store` reads `job_now()` for the spent check, one extra round trip for a rule. pg-boss uses its cached database time.
 - `ErrNotSupported` is no longer returned by any call. It stays exported so code that checks for it still compiles. The internal `timekeeper.ErrNotSupported` is gone. `StoreEvery`'s message for a precision now says "cron and RRULE schedules only".
-- Not ported: `previewSchedule`, which abay does not have for either format, and the kind relabel (`dueOccurrences` reading a row the other way when its kind disagrees with its expression), which only rows written by older pg-boss releases need.
+- Not ported: the kind relabel (`dueOccurrences` reading a row the other way when its kind disagrees with its expression), which only rows written by older pg-boss releases need. `previewSchedule` came later; see Schedule preview.
 
 Measured with `go test -bench` in `internal/rrule` (Go 1.27.4, an 8-core arm64 laptop, three runs of 300 ms each; ranges are the three results). The rules are a daily one, weekdays at two times, the last Friday of the month, the last weekday by `BYSETPOS`, `BYWEEKNO=20`, every 15 seconds, every second of the first of the month, a calendar entry with `EXDATE` and `RDATE`, and a daily `COUNT=1000`:
 - `Next`, the read storing a rule makes: 0.09 to 1.0 µs for every rule but `BYWEEKNO`, which takes 29 to 35 µs because each candidate year is built day by day.
@@ -609,6 +609,28 @@ Measured with `go test -bench` in `internal/rrule` (Go 1.27.4, an 8-core arm64 l
 - Parsing and binding a rule, which a pass does for each rule row: 5 to 59 µs, most of it loading the zone.
 - The first read of a `COUNT` rule, which walks from `DTSTART`: 38 to 54 µs for a daily `COUNT=1000`, 3.8 to 4.0 ms for a per-second `COUNT=100000`.
 - Not measured: a pass over many rule rows on the database, and the extra round trip `Store` makes.
+
+### Schedule preview
+
+Ported from pg-boss 12.41.0 (`timekeeper.ts` `previewSchedule`, `occurrenceWalker`, `databaseTime`; `rrule.ts` `rruleWalker`; `types.ts` `PreviewScheduleOptions`), as `Client.PreviewSchedule` over `timekeeper.Preview`:
+- The options: `TimeZone` (`tz`), `From` (`from`) and `Count` (`count`). The result is `[]time.Time` in UTC, oldest first, each strictly after `From`.
+- The bounds: 5 occurrences by default (`PREVIEW_DEFAULT_COUNT`), at most 1000 (`PREVIEW_MAX_COUNT`, exported as `PreviewScheduleMaxCount`, as pg-boss exports `previewScheduleMaxCount`), and a one-second budget (`PREVIEW_TIME_BUDGET_MS`). A walk still short of its count after a second returns an error naming how far it got. It is not `ErrInvalidArgument`, as pg-boss's is not an assert.
+- The format test and the validation are `Store`'s: `rrule.IsRule`, then `rrule.Validate` for a rule, or `cron.New` for a cron expression, the expression before the zone and both before the count. The messages are the ones `Schedule` returns, which a test checks for seven expressions. An empty zone is UTC.
+- The walks. A cron expression is cron-parser's walk (`cron.Schedule.Walk`, shared with the existing `cron.Schedule.Preview`), including its readings of DST changes. A rule is built once and asked for the occurrence after the last one handed back.
+- A finite rule lists what is left of it, possibly nothing. Only `Schedule` refuses a spent rule.
+- The default `From`: database time as the scheduler reads it, this process's clock plus the skew the scheduler measured (`timekeeper.Timekeeper.Now`). The skew is measured only by a client started with `Config.Schedule`, so on any other client, and before `Start` or after `Stop`, the default is this process's clock. `PreviewSchedule` needs no `Start` and reads no database.
+- Tests: every case of `test/scheduleReadTest.ts`'s three `previewSchedule` blocks that applies, with its name, in `schedule_preview_test.go` and, for the budget, `internal/timekeeper/preview_test.go`. Three have no Go form: an invalid `Date`, a fractional count and a non-string expression or zone. Count 0 is the default in Go, where pg-boss refuses it, so the low case is -1.
+
+What it lists against what the pass sends, as pg-boss documents it ("The result describes the expression, not the delivery", and the `keepsRepeatedHour` note on runs). `TestPreviewAgreesWithSends` runs the pass on the `job_now()` test clock and compares the jobs' occurrences with the preview:
+- Away from DST changes they agree, for cron expressions and rules at minute precision, and for a 6-field expression at second precision.
+- At minute precision a 6-field expression lists every occurrence, and the pass sends one job per UTC minute, filed under the minute's first occurrence. A rule is always sent by the minute.
+- When the clocks go back, an expression that keeps the repeated hour sends at both copies of it. cron-parser's walk lists both only when the expression names every hour, so `*/30 0-3 * * *` in New York lists 05:30Z then 07:00Z on 2026-11-01 and sends 06:00Z and 06:30Z as well. An hourly rule lists and sends both.
+- When the clocks go forward, cron-parser lists a skipped time of day an hour later, `30 2 * * *` at 03:30 EDT on 2026-03-08 in New York, and the pass sends nothing that night. A rule drops it in both.
+
+abay additions:
+- `PreviewScheduleEvery` lists an interval schedule's ticks: the multiples of the interval since the Unix epoch, after `From`. The interval is checked as `ScheduleEvery` checks it, and a `TimeZone` is refused. The lease holder sends each listed tick, and skips the ones that pass while no client holds the lease.
+- The budget's clock is a parameter of `timekeeper.Preview`, so its test moves a fake clock, as pg-boss's mocks `Date.now`.
+- Measured with the real clock, 1000 occurrences of `0 0 29 2 *` take 13 to 68 ms, `0 0 1 1 *` 4 to 11 ms and `FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29` 18 to 38 ms, under the race detector. pg-boss's comment puts the first at about 6 seconds, so the budget only matters for a pathological rule.
 
 ### What wakes a worker (M2)
 
