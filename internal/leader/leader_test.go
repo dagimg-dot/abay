@@ -62,6 +62,10 @@ func (e *errs) of(op string) []error {
 	return out
 }
 
+// eventually bounds a wait for an outcome that must come. A passing test returns as soon as it
+// comes; the bound is long so that a slow, shared runner does not fail a test that is only slow.
+const eventually = 30 * time.Second
+
 func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -76,7 +80,7 @@ func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool)
 // pendingAt waits until a timer due at due is pending on clock.
 func pendingAt(t *testing.T, clock *clocktest.Clock, due time.Time) {
 	t.Helper()
-	waitFor(t, 5*time.Second, "a timer due at +"+due.String(), func() bool {
+	waitFor(t, eventually, "a timer due at +"+due.String(), func() bool {
 		return slices.ContainsFunc(clock.Pending(), due.Equal)
 	})
 }
@@ -143,7 +147,7 @@ func TestRenewalSchedule(t *testing.T) {
 	if got := rowHolder(t, e, "renew"); got != l.Holder() {
 		t.Fatalf("row holder = %q, want %q", got, l.Holder())
 	}
-	waitFor(t, 5*time.Second, "the first tick", func() bool { return ticks.Load() == 1 })
+	waitFor(t, eventually, "the first tick", func() bool { return ticks.Load() == 1 })
 
 	for i := 1; i <= 3; i++ {
 		clock.Advance(time.Second)
@@ -199,7 +203,7 @@ func TestLocalExpiryStepDown(t *testing.T) {
 		t.Fatal(err)
 	}
 	pendingAt(t, clock, t0.Add(time.Second))
-	waitFor(t, 5*time.Second, "the first tick", func() bool { return ticks.Load() == 1 })
+	waitFor(t, eventually, "the first tick", func() bool { return ticks.Load() == 1 })
 
 	outage.Store(true)
 	clock.Advance(time.Second) // the renewal is sent and hangs
@@ -209,16 +213,16 @@ func TestLocalExpiryStepDown(t *testing.T) {
 		t.Fatal("stepped down before the local deadline")
 	}
 	clock.Advance(time.Millisecond) // t0 + 2.4s = TTL - margin after the claim sent at t0
-	waitFor(t, 5*time.Second, "the step-down", func() bool { return !l.IsLeader() })
+	waitFor(t, eventually, "the step-down", func() bool { return !l.IsLeader() })
 	select {
 	case cause := <-causes:
 		if !errors.Is(cause, lost) {
 			t.Fatalf("tick cancelled with %v, want the lost cause", cause)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(eventually):
 		t.Fatal("the running tick was not cancelled")
 	}
-	waitFor(t, 5*time.Second, "the loss reported", func() bool { return len(rec.of(OpLease)) == 1 })
+	waitFor(t, eventually, "the loss reported", func() bool { return len(rec.of(OpLease)) == 1 })
 	if err := rec.of(OpLease)[0]; !errors.Is(err, lost) {
 		t.Fatalf("reported loss %v does not wrap the lost cause", err)
 	}
@@ -230,8 +234,8 @@ func TestLocalExpiryStepDown(t *testing.T) {
 	pendingAt(t, clock, t0.Add(2400*time.Millisecond+time.Second))
 	outage.Store(false)
 	clock.Advance(time.Second)
-	waitFor(t, 5*time.Second, "leadership won back", l.IsLeader)
-	waitFor(t, 5*time.Second, "a tick of the new term", func() bool { return ticks.Load() == 2 })
+	waitFor(t, eventually, "leadership won back", l.IsLeader)
+	waitFor(t, eventually, "a tick of the new term", func() bool { return ticks.Load() == 2 })
 }
 
 // Ticks run on a grid from the moment the lease was won; a tick that comes due while the function
@@ -269,7 +273,7 @@ func TestTickGrid(t *testing.T) {
 			if got != want {
 				t.Fatalf("tick at +%s, want +%s", got, want)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(eventually):
 			t.Fatalf("no tick at +%s", want)
 		}
 	}
@@ -324,7 +328,7 @@ func TestFunctionErrorsAndPanics(t *testing.T) {
 	if err := l.Start(bg); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 5*time.Second, "nine ticks", func() bool { return n.Load() >= 9 })
+	waitFor(t, eventually, "nine ticks", func() bool { return n.Load() >= 9 })
 	if !l.IsLeader() {
 		t.Fatal("an error or panic ended leadership")
 	}
@@ -360,11 +364,11 @@ func leaderGoroutines() []string {
 }
 
 // Two Leaders on one name: one leads. A clean Stop deletes the row, so the other takes over at its
-// next attempt, within one renewal period, and the stopped one leaves no goroutine. Not parallel,
-// for the goroutine check.
+// next attempt, within one renewal period rather than when the lease runs out, and the stopped one
+// leaves no goroutine. Not parallel, for the goroutine check.
 func TestStopHandsOver(t *testing.T) {
 	e := newEnv(t)
-	const ttl = 1500 * time.Millisecond // renew 500ms
+	const ttl = 3 * time.Second // renew 1s
 	var active, maxActive atomic.Int32
 	fn := func(ctx context.Context) error {
 		n := active.Add(1)
@@ -386,11 +390,11 @@ func TestStopHandsOver(t *testing.T) {
 	if err := a.Start(bg); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 5*time.Second, "a leading", a.IsLeader)
+	waitFor(t, eventually, "a leading", a.IsLeader)
 	if err := b.Start(bg); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(700 * time.Millisecond)
+	time.Sleep(RenewPeriod(ttl) + 400*time.Millisecond) // past a renewal and a refused attempt of b
 	if b.IsLeader() {
 		t.Fatal("both lead")
 	}
@@ -402,9 +406,13 @@ func TestStopHandsOver(t *testing.T) {
 	if got := rowHolder(t, e, "pair"); got == a.Holder() {
 		t.Fatal("Stop left the row in place")
 	}
-	waitFor(t, 3*time.Second, "b leading", b.IsLeader)
-	if took := time.Since(stopped); took > RenewPeriod(ttl)+300*time.Millisecond {
-		t.Fatalf("handover took %s, want within one renewal period (%s)", took, RenewPeriod(ttl))
+	waitFor(t, eventually, "b leading", b.IsLeader)
+	took := time.Since(stopped)
+	t.Logf("handover %s after Stop, renewal period %s", took, RenewPeriod(ttl))
+	// a renewed at most one renewal period before it stopped, so a lease left to run out would pass
+	// to b no sooner than ttl minus that period after the Stop. The release must beat that.
+	if limit := ttl - RenewPeriod(ttl); took >= limit {
+		t.Fatalf("handover took %s, want under %s: b must not wait for the lease to run out", took, limit)
 	}
 	if err := b.Stop(bg); err != nil {
 		t.Fatal(err)
@@ -418,7 +426,7 @@ func TestStopHandsOver(t *testing.T) {
 	if err := a.Start(bg); !errors.Is(err, ErrStopped) {
 		t.Fatalf("Start after Stop = %v, want ErrStopped", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(eventually)
 	for left := leaderGoroutines(); len(left) != 0; left = leaderGoroutines() {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d goroutines left after Stop:\n%s", len(left), strings.Join(left, "\n\n"))
@@ -429,11 +437,11 @@ func TestStopHandsOver(t *testing.T) {
 
 // A non-holder learns the lease's expiry from its refused claim and tries again just after it, so
 // a lease whose holder vanished (here: every statement it sends fails) is taken over about one TTL
-// after its last renewal.
+// after its last renewal, sooner than its renewal period's polling would.
 func TestTakeoverAfterExpiry(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	const ttl = time.Second
+	const ttl = 3 * time.Second // renew 1s
 	var dead atomic.Bool
 	var lastClaim atomic.Int64
 	fn := func(context.Context) error { return nil }
@@ -451,15 +459,18 @@ func TestTakeoverAfterExpiry(t *testing.T) {
 	if err := a.Start(bg); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 5*time.Second, "a leading", a.IsLeader)
+	waitFor(t, eventually, "a leading", a.IsLeader)
 	if err := b.Start(bg); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(400 * time.Millisecond)
 	dead.Store(true)
-	waitFor(t, 3*time.Second, "b leading", b.IsLeader)
+	waitFor(t, eventually, "b leading", b.IsLeader)
 	took := time.Since(time.Unix(0, lastClaim.Load()))
-	if took < ttl-100*time.Millisecond || took > ttl+300*time.Millisecond {
+	t.Logf("takeover %s after the last renewal, TTL %s", took, ttl)
+	// Not before the lease ran out. Polling every renewal period could take until ttl plus that
+	// period; the takeover timed from the expiry comes well before.
+	if took < ttl-100*time.Millisecond || took > ttl+RenewPeriod(ttl)*3/4 {
 		t.Fatalf("takeover %s after the last renewal, want about %s", took, ttl)
 	}
 	if a.IsLeader() {

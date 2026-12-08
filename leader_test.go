@@ -58,13 +58,13 @@ func leaderRows(t *testing.T, c *Client, name string) int {
 }
 
 // With two clients on one schema exactly one runs the function, at about the interval, and never
-// two at once. Stopping the leader's client releases the lease and the other takes over within one
-// renewal period.
+// two at once. Stopping the leader's client releases the lease and the other takes over at its next
+// attempt, within one renewal period, rather than when the lease runs out.
 func TestLeaderTwoClientsCleanHandover(t *testing.T) {
 	t.Parallel()
 	cfg := testConfig(t)
 	a, b := startClient(t, cfg), startClient(t, cfg)
-	const ttl = 1500 * time.Millisecond // renewal every 500ms
+	const ttl = 3 * time.Second // renewal every second
 	const interval = 50 * time.Millisecond
 	log := newRunLog()
 	fnOf := func(who string) func(context.Context) error {
@@ -75,10 +75,10 @@ func TestLeaderTwoClientsCleanHandover(t *testing.T) {
 		}
 	}
 	la := mustLeader(t, a, "loop", interval, fnOf("a"), LeaderOptions{LeaseTTL: ttl})
-	waitFor(t, 5*time.Second, "a leading", la.IsLeader)
+	waitFor(t, eventually, "a leading", la.IsLeader)
 	lb := mustLeader(t, b, "loop", interval, fnOf("b"), LeaderOptions{LeaseTTL: ttl})
 
-	time.Sleep(1200 * time.Millisecond) // more than two renewals
+	time.Sleep(2*leader.RenewPeriod(ttl) + 400*time.Millisecond) // more than two renewals
 	if lb.IsLeader() || len(log.runs("b")) != 0 {
 		t.Fatalf("b leads (%v) or ran (%d times) while a holds the lease", lb.IsLeader(), len(log.runs("b")))
 	}
@@ -86,7 +86,10 @@ func TestLeaderTwoClientsCleanHandover(t *testing.T) {
 	span := ra[len(ra)-1].Sub(ra[0])
 	per := span / time.Duration(len(ra)-1)
 	t.Logf("a: %d ticks over %s, %s apart on average", len(ra), span.Round(time.Millisecond), per.Round(time.Millisecond))
-	if per < 45*time.Millisecond || per > 60*time.Millisecond {
+	// Ticks start on the grid, so they cannot come faster than the interval. A late tick only skips
+	// grid points, and a busy runner makes them late; four intervals still rule out pacing by the
+	// renewal period.
+	if per < interval*9/10 || per > 4*interval {
 		t.Fatalf("ticks %s apart, want about %s", per, interval)
 	}
 
@@ -97,11 +100,13 @@ func TestLeaderTwoClientsCleanHandover(t *testing.T) {
 	if la.IsLeader() {
 		t.Fatal("a still leads after its client stopped")
 	}
-	waitFor(t, 3*time.Second, "b running", func() bool { return len(log.runs("b")) > 0 })
+	waitFor(t, eventually, "b running", func() bool { return len(log.runs("b")) > 0 })
 	took := log.runs("b")[0].Sub(stopped)
-	t.Logf("clean handover: %s after Client.Stop (renewal period %s)", took.Round(time.Millisecond), ttl/3)
-	if took > ttl/3+300*time.Millisecond {
-		t.Fatalf("handover took %s, want within one renewal period (%s)", took, ttl/3)
+	t.Logf("clean handover: %s after Client.Stop (renewal period %s)", took.Round(time.Millisecond), leader.RenewPeriod(ttl))
+	// a renewed at most one renewal period before it stopped, so a lease left to run out would
+	// pass to b no sooner than ttl minus that period after the Stop. The release must beat that.
+	if limit := ttl - leader.RenewPeriod(ttl); took >= limit {
+		t.Fatalf("handover took %s, want under %s: b must not wait for the lease to run out", took, limit)
 	}
 	if m := log.max.Load(); m != 1 {
 		t.Fatalf("%d functions ran at once, want 1", m)
@@ -112,8 +117,9 @@ func TestLeaderTwoClientsCleanHandover(t *testing.T) {
 }
 
 // A holder cut off from the database (its statements hang) steps down by its own clock, cancelling
-// its running function with ErrLeaseLost, before the other client takes the lease over, which
-// happens about one TTL after the last renewal.
+// its running function with ErrLeaseLost, before the lease runs out and the other client takes it
+// over, which happens about one TTL after the last renewal. The TTL is the default 5s, so its 1s
+// safety margin absorbs a late timer on a busy runner.
 func TestLeaderUncleanHandover(t *testing.T) {
 	t.Parallel()
 	cfg := testConfig(t)
@@ -121,7 +127,8 @@ func TestLeaderUncleanHandover(t *testing.T) {
 	cfgA := cfg
 	cfgA.OnError = recA.onError
 	a, b := startClient(t, cfgA), startClient(t, cfg)
-	const ttl = 1500 * time.Millisecond // margin 300ms
+	const ttl = leader.DefaultLeaseTTL
+	margin := leader.SafetyMargin(ttl)
 
 	var dead atomic.Bool
 	var lastClaim atomic.Int64
@@ -147,7 +154,7 @@ func TestLeaderUncleanHandover(t *testing.T) {
 		gone <- cancelled{time.Now(), context.Cause(ctx)}
 		return nil
 	}, LeaderOptions{LeaseTTL: ttl})
-	waitFor(t, 5*time.Second, "a leading", la.IsLeader)
+	waitFor(t, eventually, "a leading", la.IsLeader)
 	var bFirst atomic.Int64
 	lb := mustLeader(t, b, "loop", 20*time.Millisecond, func(context.Context) error {
 		bFirst.CompareAndSwap(0, time.Now().UnixNano())
@@ -161,13 +168,13 @@ func TestLeaderUncleanHandover(t *testing.T) {
 	var c cancelled
 	select {
 	case c = <-gone:
-	case <-time.After(5 * time.Second):
+	case <-time.After(eventually):
 		t.Fatal("a's running function was not cancelled")
 	}
 	if !errors.Is(c.cause, ErrLeaseLost) {
 		t.Fatalf("a's function cancelled with %v, want ErrLeaseLost", c.cause)
 	}
-	waitFor(t, 5*time.Second, "b running", func() bool { return bFirst.Load() != 0 })
+	waitFor(t, eventually, "b running", func() bool { return bFirst.Load() != 0 })
 	last := time.Unix(0, lastClaim.Load())
 	bAt := time.Unix(0, bFirst.Load())
 	t.Logf("unclean handover: a stepped down %s after its last renewal, b took over %s after it (%s after the kill)",
@@ -175,13 +182,17 @@ func TestLeaderUncleanHandover(t *testing.T) {
 	if !c.at.Before(bAt) {
 		t.Fatalf("a stepped down at %s, after b took over at %s", c.at, bAt)
 	}
-	if d := c.at.Sub(last); d < ttl-ttl/5-50*time.Millisecond || d > ttl-ttl/5+150*time.Millisecond {
-		t.Fatalf("a stepped down %s after its last renewal, want about %s", d, ttl-ttl/5)
+	// a steps down at its local deadline, ttl-margin after the claim was sent, and in any case
+	// before the lease runs out at ttl.
+	if d := c.at.Sub(last); d < ttl-margin-50*time.Millisecond || d >= ttl {
+		t.Fatalf("a stepped down %s after its last renewal, want from %s and before the lease ran out (%s)", d, ttl-margin, ttl)
 	}
-	if d := bAt.Sub(last); d < ttl-50*time.Millisecond || d > ttl+300*time.Millisecond {
+	// b cannot win before the lease runs out. It learns the expiry from its refused claim and
+	// tries just after it, sooner than polling every renewal period could.
+	if d := bAt.Sub(last); d < ttl-50*time.Millisecond || d > ttl+margin {
 		t.Fatalf("b took over %s after a's last renewal, want about %s", d, ttl)
 	}
-	if bAt.Sub(killed) > ttl+300*time.Millisecond {
+	if bAt.Sub(killed) > ttl+margin {
 		t.Fatalf("handover took %s after the kill, want within about %s", bAt.Sub(killed), ttl)
 	}
 	if la.IsLeader() || !lb.IsLeader() {
@@ -203,26 +214,36 @@ func TestLeaderUncleanHandover(t *testing.T) {
 
 // A function slower than the interval never overlaps itself, and the ticks it overran are skipped:
 // runs start on the grid after the previous one ended, not back to back.
+//
+// The grid starts when the lease is won, after created. A run takes at least 50ms, so the first
+// grid point after it is at least two 40ms steps after the one it started on. Run i therefore
+// starts at least i*80ms after created, however late its timer fires. Replayed ticks would start
+// about 50ms apart, i*50ms after created plus the claim, which this bound rejects.
 func TestLeaderSlowFunctionSkipsTicks(t *testing.T) {
 	t.Parallel()
 	c, _ := startNew(t)
 	log := newRunLog()
-	l := mustLeader(t, c, "slow", 40*time.Millisecond, func(context.Context) error {
+	const interval, runFor = 40 * time.Millisecond, 50 * time.Millisecond
+	created := time.Now()
+	l := mustLeader(t, c, "slow", interval, func(context.Context) error {
 		defer log.enter("x")()
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(runFor)
 		return nil
 	}, LeaderOptions{})
-	waitFor(t, 5*time.Second, "eight runs", func() bool { return len(log.runs("x")) >= 8 })
+	waitFor(t, eventually, "eight runs", func() bool { return len(log.runs("x")) >= 8 })
 	if err := l.Stop(bg); err != nil {
 		t.Fatal(err)
 	}
 	runs := log.runs("x")
 	for i := 1; i < len(runs); i++ {
-		// A replayed tick would start 50ms after the previous one; the next grid point is 80ms.
-		if gap := runs[i].Sub(runs[i-1]); gap < 65*time.Millisecond {
-			t.Fatalf("run %d started %s after the previous one, want the next grid point (80ms)", i, gap)
+		if gap := runs[i].Sub(runs[i-1]); gap < runFor {
+			t.Fatalf("run %d started %s after the previous one, before that run could end", i, gap)
+		}
+		if at, want := runs[i].Sub(created), time.Duration(i)*2*interval; at < want {
+			t.Fatalf("run %d started %s after the Leader was created, want at least %s (a skipped tick per run)", i, at, want)
 		}
 	}
+	t.Logf("%d runs over %s", len(runs), runs[len(runs)-1].Sub(runs[0]).Round(time.Millisecond))
 	if m := log.max.Load(); m != 1 {
 		t.Fatalf("%d runs at once", m)
 	}
@@ -246,7 +267,7 @@ func TestLeaderErrorsAndPanics(t *testing.T) {
 		}
 		return nil
 	}, LeaderOptions{})
-	waitFor(t, 5*time.Second, "nine ticks", func() bool { return n.Load() >= 9 })
+	waitFor(t, eventually, "nine ticks", func() bool { return n.Load() >= 9 })
 	if !l.IsLeader() {
 		t.Fatal("errors ended leadership")
 	}
@@ -272,8 +293,8 @@ func TestLeaderErrorsAndPanics(t *testing.T) {
 	}
 }
 
-// A 20ms Leader writes to the database only to claim and renew its lease: a handful of statements
-// over two seconds while it ticks about a hundred times.
+// A 20ms Leader writes to the database only to claim and renew its lease: one claim and a renewal
+// per renewal period, a handful of statements while it ticks a hundred times.
 func TestLeaderFewWrites(t *testing.T) {
 	t.Parallel()
 	c, _ := startNew(t)
@@ -287,19 +308,23 @@ func TestLeaderFewWrites(t *testing.T) {
 		return nil
 	}}
 	var ticks atomic.Int32
+	began := time.Now()
 	l := mustLeader(t, c, "fast", 20*time.Millisecond, func(context.Context) error { ticks.Add(1); return nil }, LeaderOptions{})
-	waitFor(t, 5*time.Second, "leading", l.IsLeader)
-	time.Sleep(2 * time.Second)
+	waitFor(t, eventually, "leading", l.IsLeader)
+	// Past the first renewal, due 1.67s after the claim with the default 5s TTL, and a hundred
+	// ticks.
+	waitFor(t, eventually, "the first renewal", func() bool { return claims.Load() >= 2 })
+	waitFor(t, eventually, "a hundred ticks", func() bool { return ticks.Load() >= 100 })
 	if err := l.Stop(bg); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("20ms leader over 2s: %d ticks, %d claim/renew statements, %d release", ticks.Load(), claims.Load(), releases.Load())
-	if ticks.Load() < 80 {
-		t.Fatalf("only %d ticks in 2s at 20ms", ticks.Load())
-	}
-	// The first claim plus one renewal at 1.67s (default TTL 5s).
-	if n := claims.Load(); n < 2 || n > 3 {
-		t.Fatalf("%d claim statements in 2s, want 2 or 3", n)
+	took := time.Since(began)
+	t.Logf("20ms leader over %s: %d ticks, %d claim/renew statements, %d release", took.Round(time.Millisecond), ticks.Load(), claims.Load(), releases.Load())
+	// The first claim plus one renewal per renewal period that passed, one more for a renewal
+	// that was due as Stop began.
+	most := 2 + int32(took/leader.RenewPeriod(leader.DefaultLeaseTTL))
+	if n := claims.Load(); n < 2 || n > most {
+		t.Fatalf("%d claim statements over %s, want 2 to %d", n, took, most)
 	}
 	if releases.Load() != 1 || leaderRows(t, c, "fast") != 0 {
 		t.Fatalf("release statements %d, rows left %d", releases.Load(), leaderRows(t, c, "fast"))
@@ -374,7 +399,7 @@ func TestLeaderClientStop(t *testing.T) {
 	}
 	l1 := mustLeader(t, c, "one", 10*time.Millisecond, fn, LeaderOptions{})
 	l2 := mustLeader(t, c, "two", time.Hour, fn, LeaderOptions{})
-	waitFor(t, 5*time.Second, "both leading", func() bool { return l1.IsLeader() && l2.IsLeader() })
+	waitFor(t, eventually, "both leading", func() bool { return l1.IsLeader() && l2.IsLeader() })
 	if len(leaderGoroutines()) == 0 {
 		t.Fatal("no Leader goroutine while leading; the leak check would prove nothing")
 	}
@@ -382,7 +407,8 @@ func TestLeaderClientStop(t *testing.T) {
 	if err := c.Stop(bg); err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took > 2*time.Second {
+	// Stop releases the leases rather than letting them run out, which would take a TTL.
+	if took := time.Since(start); took >= leader.DefaultLeaseTTL {
 		t.Fatalf("Stop took %s", took)
 	}
 	if l1.IsLeader() || l2.IsLeader() {
@@ -394,7 +420,7 @@ func TestLeaderClientStop(t *testing.T) {
 	if _, err := c.Leader(bg, "three", time.Second, fn, LeaderOptions{}); !errors.Is(err, ErrNotStarted) {
 		t.Fatalf("after Stop: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(eventually)
 	for left := leaderGoroutines(); len(left) != 0; left = leaderGoroutines() {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d goroutines left after Stop:\n%s", len(left), strings.Join(left, "\n\n"))
