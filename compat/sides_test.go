@@ -120,42 +120,40 @@ func bossErrorKind(e *jsError) string {
 
 func errResult(kind string) map[string]any { return map[string]any{"error": kind} }
 
-// equateRefusals makes two refusals of an op with a malformed id compare equal. abay checks every id
-// is a uuid in Go, before it looks the queue up, and refuses a malformed one with ErrInvalidArgument
-// (as docs/DESIGN.md says for Redrive's ids); pg-boss looks the queue up first and then lets
-// PostgreSQL reject the id (SQLSTATE 22P02). Both refuse the call. pg-boss's update compares the
-// id with each row of the queue's table (job.id = (data->>'id')::uuid), so on a table with no rows
-// the cast never runs and the call updates nothing; that compares equal to abay's refusal too.
-// TODO: undocumented for the settle and read calls; reported for a decision.
+// equateRefusals checks each side's own answer to an op with a malformed id and makes them compare
+// equal. abay checks every id is a uuid in Go, before it looks the queue up, and refuses a malformed
+// one with ErrInvalidArgument. pg-boss looks the queue up first and then lets PostgreSQL reject the
+// id (SQLSTATE 22P02). pg-boss's update compares the id with each row of the queue's table
+// (job.id = (data->>'id')::uuid), so on a table with no rows the cast never runs and the call
+// updates nothing. docs/DESIGN.md ("Side-by-side tests against pg-boss") keeps abay's answer as an
+// intentional difference. Any other answer on either side is left as it is and diverges.
 func equateRefusals(op Op, a, b any) (any, any) {
 	if !slices.Contains(op.Targets, badID) {
 		return a, b
 	}
-	refusal := func(v any) bool {
+	abayRefused := func(v any) bool {
 		m, ok := v.(map[string]any)
-		if !ok {
-			return false
-		}
-		switch m["error"] {
-		case "invalid argument", "queue not found", "sqlstate 22P02":
-			return true
-		}
-		return false
+		return ok && m["error"] == "invalid argument"
+	}
+	bossRefused := func(v any) bool {
+		m, ok := v.(map[string]any)
+		return ok && (m["error"] == "queue not found" || m["error"] == "sqlstate 22P02")
 	}
 	updatedNothing := func(v any) bool {
 		m, ok := v.(map[string]any)
 		return ok && op.Kind == opUpdate && m["error"] == nil && fmt.Sprint(m["updated"]) == "0"
 	}
-	if refusal(a) && (refusal(b) || updatedNothing(b)) {
+	if abayRefused(a) && (bossRefused(b) || updatedNothing(b)) {
 		return errResult("refused: malformed id"), errResult("refused: malformed id")
 	}
 	return a, b
 }
 
-// equateSuperviseUnknown makes supervise of a queue that does not exist compare equal. abay's
-// Supervise refuses it with ErrQueueNotFound, as its doc comment says; pg-boss's supervise(name)
-// reads no queue for the name and runs a pass over nothing.
-// TODO: documented on Client.Supervise but not in docs/DESIGN.md; reported for a decision.
+// equateSuperviseUnknown checks each side's own answer to supervise of a queue that does not exist
+// and makes them compare equal. abay's Supervise refuses it with ErrQueueNotFound, as its doc
+// comment says; pg-boss's supervise(name) reads no queue for the name and runs a pass over nothing.
+// docs/DESIGN.md ("Side-by-side tests against pg-boss") keeps abay's answer as an intentional
+// difference. Any other pair of answers is left as it is and diverges.
 func equateSuperviseUnknown(op Op, a, b any) (any, any) {
 	if op.Kind != opSupervise || op.Queue == "" {
 		return a, b
