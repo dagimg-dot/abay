@@ -469,6 +469,9 @@ func (c *Client) Insert(ctx context.Context, name string, jobs []JobInsert, opts
 	return c.insertJobs(ctx, rt, rt.db(opts.DB), q, recs)
 }
 
+// insertAttempts bounds how often an insert on abay's own pool runs again after a deadlock.
+const insertAttempts = 3
+
 // insertJobs runs plans.InsertJobs for recs on db and returns the inserted ids.
 func (c *Client) insertJobs(ctx context.Context, rt *runtime, db DB, q *Queue, recs []jobRecord) ([]string, error) {
 	body, err := json.Marshal(recs)
@@ -476,10 +479,19 @@ func (c *Client) insertJobs(ctx context.Context, rt *runtime, db DB, q *Queue, r
 		return nil, err
 	}
 	sql := plans.InsertJobs(c.cfg.schema, plans.InsertJobsOptions{Table: q.Table, Notify: q.Notify})
-	rows, err := db.Query(ctx, sql, string(body), q.Name)
 	var ids []string
-	if err == nil {
-		ids, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	for attempt := 1; ; attempt++ {
+		var rows pgx.Rows
+		rows, err = db.Query(ctx, sql, string(body), q.Name)
+		if err == nil {
+			ids, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		}
+		// Jobs of several keys wait on the uncommitted entries other writers made in a policy's
+		// unique index, so two writers taking the same keys in opposite orders deadlock. On abay's
+		// own pool the aborted statement inserted nothing and runs again, as Flow does.
+		if err == nil || db != DB(rt.pool) || pgdb.SQLState(err) != pgdb.CodeDeadlockDetected || attempt == insertAttempts {
+			break
+		}
 	}
 	if err != nil {
 		return nil, c.insertError(ctx, rt, q.Name, err)

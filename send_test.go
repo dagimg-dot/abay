@@ -344,6 +344,54 @@ func TestInsert(t *testing.T) {
 	}
 }
 
+// An Insert on abay's own pool that deadlocks with another transaction over a policy's unique index
+// runs again: two writers that take the same keys in opposite orders wait on each other's
+// uncommitted entries, PostgreSQL aborts one, and the aborted Insert had inserted nothing.
+func TestInsertDeadlockRunsAgain(t *testing.T) {
+	t.Parallel()
+	c := jobsClient(t, QueueOptions{Policy: PolicyShort})
+	tx, err := testdb.Pool(t, 1).Begin(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(bg) }()
+	if _, err := c.Send(bg, "q", nil, SendOptions{SingletonKey: "k2", DB: tx}); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		ids []string
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ids, err := c.Insert(bg, "q", []JobInsert{{SingletonKey: "k1"}, {SingletonKey: "k2"}}, InsertOptions{})
+		done <- result{ids, err}
+	}()
+	// The Insert holds k1 and waits for k2. Taking k1 here closes the cycle; the Insert waited
+	// first, so its deadlock check runs first and aborts it.
+	waitFor(t, eventually, "the Insert waiting on k2", func() bool {
+		return queryInt(t, c, `SELECT count(*)::int FROM pg_stat_activity WHERE wait_event_type = 'Lock'
+			AND query LIKE '%' || $1 || '%'`, c.Schema()+".") > 0
+	})
+	if _, err := c.Send(bg, "q", nil, SendOptions{SingletonKey: "k1", DB: tx}); err != nil {
+		t.Fatalf("Send in the transaction: %v", err)
+	}
+	if err := tx.Commit(bg); err != nil {
+		t.Fatal(err)
+	}
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("Insert: %v", r.err)
+	}
+	// Run again after the transaction committed, the Insert finds both keys queued already.
+	if len(r.ids) != 0 {
+		t.Fatalf("Insert inserted %v, want nothing", r.ids)
+	}
+	if n := queryInt(t, c, `SELECT count(*)::int FROM `+c.Schema()+`.job WHERE name = 'q'`); n != 2 {
+		t.Fatalf("%d jobs, want the transaction's 2", n)
+	}
+}
+
 // A job sent in a caller's transaction exists only if that transaction commits, and abay issues no
 // BEGIN or COMMIT of its own on it.
 func TestSendInCallerTransaction(t *testing.T) {
