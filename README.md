@@ -34,7 +34,7 @@ abay is pre-release. See [Status](#status).
 ## Requirements and install
 
 - Go 1.25 or later.
-- PostgreSQL 13 or later is the design target. The test suite runs on PostgreSQL 18 only, so older versions are untested.
+- PostgreSQL 13 to 18. The test suite passes on each of them, and CI runs it on each.
 - No PostgreSQL extension is needed, so managed services such as Amazon RDS work.
 - The only dependency is [pgx v5](https://github.com/jackc/pgx).
 
@@ -832,6 +832,8 @@ go test -race ./...
 ```
 
 Tests connect to `ABAY_TEST_DATABASE_URL`, by default `postgres://abay:abay@127.0.0.1:5466/abay?sslmode=disable`. Each test creates a schema with a random name and drops it afterwards, so tests run in parallel and leave nothing behind. Tests skip when the database is unreachable; the examples cannot skip, so they fail. Benchmarks run only when asked for: `go test -run '^$' -bench . -benchtime 3s .`
+
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `go test -race ./...` against PostgreSQL 13, 14, 15, 16, 17 and 18, one job per version. It also checks `gofmt`, `go vet` and `go mod tidy`.
 
 The public package is in the repository root with its tests beside it, and everything else is under `internal/` (SQL builders, schema install, supervisor, scheduler, leader, listener). Design decisions are in [`docs/DESIGN.md`](docs/DESIGN.md).
 

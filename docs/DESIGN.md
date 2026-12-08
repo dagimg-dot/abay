@@ -123,6 +123,8 @@ res, err := abayClient.Complete(ctx, "email", jobs, output)   // fenced to the f
 - Integration tests connect to `ABAY_TEST_DATABASE_URL`, default `postgres://abay:abay@127.0.0.1:5466/abay?sslmode=disable` (the local `abay_testdb` container).
 - Each test gets its own schema with a random name and drops it afterwards, so tests run in parallel and leave nothing behind.
 - The installed schema is compared against abay's manifest (`internal/schema/testdata/schema.json`, which began as a copy of pg-boss's): tables, columns, constraints, index definitions, function bodies, enum order.
+- The suite passes with the race detector on PostgreSQL 13.23, 14.25, 15.20, 16.16, 17.12 and 18.7 (the `postgres` Alpine images). No code change was needed for the older versions.
+- CI (`.github/workflows/ci.yml`) runs the suite with the race detector on the current Alpine image of each major version from 13 to 18, one job per version, with the data directory on tmpfs. A lint job checks `gofmt`, `go vet` and `go mod tidy`.
 - Behaviour tests follow pg-boss's test suite (`.reference/pg-boss/test/*Test.ts`) as the specification for edge cases.
 - No mocks of the database.
 

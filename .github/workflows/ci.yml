@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the run it replaces.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      # -diff prints what tidy would change and exits non-zero, without writing go.mod or go.sum.
+      - name: go mod tidy
+        run: go mod tidy -diff
+
+  test:
+    name: test (PostgreSQL ${{ matrix.postgres }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [13, 14, 15, 16, 17, 18]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}-alpine
+        env:
+          POSTGRES_USER: abay
+          POSTGRES_PASSWORD: abay
+          POSTGRES_DB: abay
+        ports:
+          - "5432:5432"
+        # pg_isready checks over TCP. During initdb the image runs a server that listens only on
+        # its socket, so a socket check would pass too early.
+        # The data directory is on tmpfs. Images for 18 keep it in /var/lib/postgresql/18/docker.
+        # Older images keep it in /var/lib/postgresql/data, which is also their volume, so the
+        # tmpfs goes on that exact path.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U abay -d abay"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+          --tmpfs ${{ matrix.postgres >= 18 && '/var/lib/postgresql' || '/var/lib/postgresql/data' }}
+    env:
+      ABAY_TEST_DATABASE_URL: postgres://abay:abay@127.0.0.1:5432/abay?sslmode=disable
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # The tests skip when the database is unreachable, so fail here instead of passing green.
+      # It also logs the exact server version the floating image tag resolved to.
+      - name: check database
+        run: psql "$ABAY_TEST_DATABASE_URL" -tAc 'SELECT version()'
+
+      - name: go test
+        run: go test -race -count=1 ./...
