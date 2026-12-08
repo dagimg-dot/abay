@@ -477,6 +477,7 @@ abay changes and additions:
 - `Percentile` reports false, instead of throwing, for a `p` outside 1 to 100.
 - Not ported: the unpartitioned shape's `deleteOldQueueStats` and `queue_stats_i2`, since abay installs only the partitioned shape. The `DeltaWindowOptions` test seams: the tests move `job_now()` instead.
 - Partition upkeep and retention run on every pass of every instance with persistence, as in pg-boss. Both are idempotent and read only the catalog unless a partition is missing or due to go. The snapshot and the true-up run under the per-queue monitor claim.
+- Instances whose passes cross UTC midnight together create the same partition and drop the same old one at the same moment. The partition block takes the `ACCESS EXCLUSIVE` lock on `queue_stats` before its `CREATE TABLE IF NOT EXISTS`, and the retention block drops with `IF EXISTS`, so neither fails. Without the lock the second create fails with SQLSTATE 42P07, `IF NOT EXISTS` or not. `TestHistoryInstancesAcrossMidnight` runs four instances through four midnights, with an unbounded reader of `queue_stats` alongside: no pass fails, each count leaves one snapshot, and the partitions are exactly the ones retention keeps.
 
 Measured on the test database (PostgreSQL 18.7 in Docker, tmpfs):
 - The count of two queues in `job_common` holding 101,000 jobs (the M6a workload), with every job created and 41,000 finished in the window, a heavy case: 11 ms without throughput, 38 ms with it (median of 11).
