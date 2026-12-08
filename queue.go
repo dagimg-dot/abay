@@ -107,9 +107,9 @@ type QueueOptions struct {
 	// Default 0, heartbeats off; otherwise at least 10s.
 	Heartbeat time.Duration
 
-	// WarningQueueSize is stored on the queue as the backlog above which a queue-size warning is
-	// meant to be emitted. That warning belongs to the monitoring statistics, which are not
-	// implemented yet, so no warning is emitted today. Default 0.
+	// WarningQueueSize is the number of queued (created and retry) jobs above which a monitor pass
+	// emits WarningQueueBacklog for this queue. Default 0, which applies Config.WarningQueueSize
+	// (10000 unless set). Must be at least 0.
 	WarningQueueSize int
 
 	// Notify makes sends to this queue NOTIFY listening workers so they fetch at once. Default
@@ -133,7 +133,9 @@ type UpdateQueueOptions struct {
 	DeleteAfter        *time.Duration
 	Heartbeat          *time.Duration
 	// ClearHeartbeat turns heartbeats off.
-	ClearHeartbeat   bool
+	ClearHeartbeat bool
+	// WarningQueueSize sets the backlog threshold of WarningQueueBacklog. 0 applies
+	// Config.WarningQueueSize.
 	WarningQueueSize *int
 	Notify           *bool
 	// DeadLetter names a new dead letter queue. It must not be this queue.
@@ -142,10 +144,18 @@ type UpdateQueueOptions struct {
 	ClearDeadLetter bool
 }
 
-// Queue is a queue's configuration and the statistics cached on its row. The monitoring statistics
-// are not implemented yet: the count, delta and histogram fields stay at their zero values, except
-// TotalCount, which the retention bookkeeping updates and which therefore counts only retained
-// completed and cancelled jobs.
+// Queue is a queue's configuration and the statistics cached on its row.
+//
+// The count fields are written by the supervisor's monitor pass, every Config.MonitorInterval while
+// some instance supervises, and by GetQueueStats when it recounts. They are zero until the queue is
+// first counted. A queued job is exactly one of deferred, blocked or ready, so QueuedCount is
+// DeferredCount plus BlockedCount plus ReadyCount. TotalCount is the live jobs the monitor counts
+// plus the completed and cancelled jobs the retention sweep counts as it walks the queue, and each
+// monitor pass adds the jobs that finished since. Bulk deletes take what they delete off it at once.
+//
+// The throughput fields (CreatedDelta, CompletedDelta, FailedDelta, DeltaSeconds, DeltaOn,
+// WaitBins, RunBins, ReadyOldestSeconds) are not counted yet: pg-boss counts them only with its
+// statistics history, which abay does not have. They stay zero or nil.
 type Queue struct {
 	Name          string
 	Policy        Policy
@@ -163,14 +173,14 @@ type Queue struct {
 	PausedOn      *time.Time
 	DeadLetter    string // "": none
 
-	WarningQueueSize int
-	DeferredCount    int
-	BlockedCount     int
-	QueuedCount      int
-	ReadyCount       int
+	WarningQueueSize int // 0: Config.WarningQueueSize applies
+	DeferredCount    int // queued, start time still ahead, not blocked
+	BlockedCount     int // queued, waiting on a flow parent
+	QueuedCount      int // created and retry
+	ReadyCount       int // queued and able to run now
 	ActiveCount      int
-	FailedCount      int
-	TotalCount       int
+	FailedCount      int // failed jobs still stored
+	TotalCount       int // every job stored
 	CreatedDelta     int
 	CompletedDelta   int
 	FailedDelta      int
@@ -181,7 +191,9 @@ type Queue struct {
 	WaitBins           []int
 	RunBins            []int
 	ReadyOldestSeconds *int
-	SingletonsActive   []string
+	// SingletonsActive is the singleton keys of the active jobs of a singleton or stately queue as
+	// of the last count, nil when there are none. It is informational: fetch never reads it.
+	SingletonsActive []string
 
 	// Table is the physical job table holding the queue's jobs: job_common, or the queue's own
 	// table when Partition is set.
@@ -229,6 +241,15 @@ const maxSeconds = time.Duration(math.MaxInt32) * time.Second
 func validQueueName(name string) error {
 	if err := schema.ValidateQueueName(name); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidArgument, err)
+	}
+	return nil
+}
+
+// warningQueueSize checks a queue's backlog threshold. pg-boss does not check it, and a negative
+// threshold would warn on every pass; abay refuses it.
+func warningQueueSize(n int) error {
+	if n < 0 || n > math.MaxInt32 {
+		return invalidArg("WarningQueueSize must be between 0 and %d, got %d", math.MaxInt32, n)
 	}
 	return nil
 }
@@ -311,6 +332,9 @@ func (o QueueOptions) createOptions(name string) (map[string]any, error) {
 		m["heartbeatSeconds"] = s
 	}
 	if o.WarningQueueSize != 0 {
+		if err := warningQueueSize(o.WarningQueueSize); err != nil {
+			return nil, err
+		}
 		m["warningQueueSize"] = o.WarningQueueSize
 	}
 	if o.Notify {
@@ -391,6 +415,9 @@ func (o UpdateQueueOptions) updateOptions(name string) (map[string]any, error) {
 		set("heartbeatSeconds", s)
 	}
 	if o.WarningQueueSize != nil {
+		if err := warningQueueSize(*o.WarningQueueSize); err != nil {
+			return nil, err
+		}
 		set("warningQueueSize", *o.WarningQueueSize)
 	}
 	if o.Notify != nil {
@@ -476,7 +503,9 @@ func (c *Client) UpdateQueue(ctx context.Context, name string, opts UpdateQueueO
 	return c.reloadQueue(ctx, rt, name)
 }
 
-// GetQueue returns a queue read from the database, or nil when it does not exist.
+// GetQueue returns a queue read from the database, or nil when it does not exist. It reads the
+// queue's row, not this client's queue cache, so its counts are the ones the last monitor pass or
+// GetQueueStats recount wrote.
 func (c *Client) GetQueue(ctx context.Context, name string) (*Queue, error) {
 	if err := validQueueName(name); err != nil {
 		return nil, err
@@ -488,8 +517,9 @@ func (c *Client) GetQueue(ctx context.Context, name string) (*Queue, error) {
 	return c.readQueue(ctx, rt.pool, name)
 }
 
-// GetQueues returns queues read from the database, sorted by name. Page through every queue by
-// passing the last name of each page as the next call's After.
+// GetQueues returns queues read from the database, sorted by name, with their counts as GetQueue
+// reads them. Page through every queue by passing the last name of each page as the next call's
+// After.
 func (c *Client) GetQueues(ctx context.Context, opts GetQueuesOptions) ([]*Queue, error) {
 	for _, n := range opts.Names {
 		if err := validQueueName(n); err != nil {

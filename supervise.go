@@ -11,10 +11,11 @@ import (
 )
 
 // Supervise runs one supervise pass now: over every queue when none are named, else over the named
-// queues only. The pass fails active jobs past their ExpireIn or whose heartbeat is late (they are
-// retried while they have retries left) and deletes jobs past their retention or DeleteAfter. It
-// works whether or not Config.Supervise runs the background pass, and does not move that pass's
-// timer.
+// queues only. The pass counts each queue's statistics into its row (see GetQueueStats), fails
+// active jobs past their ExpireIn or whose heartbeat is late (they are retried while they have
+// retries left), deletes jobs past their retention or DeleteAfter, and emits the queue and vacuum
+// warnings. It works whether or not Config.Supervise runs the background pass, and does not move
+// that pass's timer.
 //
 // The per-queue claims still apply, so a queue this or another instance monitored within
 // Config.MonitorInterval, or maintained within Config.MaintenanceInterval, is left alone by this
@@ -121,6 +122,8 @@ func (s *superviseComponent) start(c *Client, rt *runtime) error {
 		MonitorInterval:     c.cfg.monitorInterval,
 		MaintenanceInterval: c.cfg.maintenanceInterval,
 		SlowQuery:           c.cfg.slowQueryWarning,
+		WarningQueueSize:    c.cfg.warningQueueSize,
+		NoMonitorVacuum:     !c.cfg.monitorVacuum,
 		OnError: func(err error) {
 			if se := (*supervisor.Error)(nil); errors.As(err, &se) {
 				c.reportError(superviseOpError(se))

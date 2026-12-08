@@ -27,6 +27,10 @@ const (
 	opDependencies    = "dependency cleanup"
 	opReleaseMaintain = "release maintain claim"
 	opReduceRetained  = "reduce retained count"
+	opCacheStats      = "cache stats"
+	opMonitorBackoff  = "monitor backoff"
+	opJobTableGarbage = "job table garbage"
+	opXminHorizon     = "xmin horizon"
 )
 
 // queueRef is a queue the pass works on.
@@ -87,13 +91,27 @@ func (s *Supervisor) pass(ctx context.Context, names []string, anchor func(), re
 	}
 
 	// boss.ts:404-408: every claim of the pass is stamped, so the next background pass is measured
-	// from here. The tail that follows in pg-boss (boss.ts:410-426: monitor backoff, vacuum check,
-	// warning, queue_stats and instance retention, reindex) is milestone M6.
+	// from here.
 	if anchor != nil {
 		anchor()
 	}
 	if s.afterAnchor != nil {
 		s.afterAnchor(ctx)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	// boss.ts:410-418: the backoff right after the aggregates it measures, then the vacuum check.
+	// The rest of pg-boss's tail (boss.ts:420-426: warning, queue_stats and instance retention,
+	// reindex) is not built yet; the statistics history adds its queue_stats retention here.
+	s.applyMonitorBackoff(ctx, report)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.checkVacuum(ctx, report)
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	return nil
 }
@@ -149,24 +167,36 @@ func (s *Supervisor) readQueues(ctx context.Context, names []string) ([]queueRef
 	return queues, err
 }
 
-// monitor claims the queues of one chunk whose monitor interval has passed and fails their expired
-// and heartbeat-lost jobs (#monitor, boss.ts:429-538). The stats aggregate, the queue_backlog and
-// queue_paused warnings that pg-boss runs between the claim and the sweeps (boss.ts:442-520) are
-// milestone M6; expiry never depended on them.
+// monitorClaim is one row of the monitor claim: a queue this pass monitors.
+type monitorClaim struct {
+	name string
+	// refreshStats is false while version.monitor_backoff_on is in the future. Every row of one
+	// claim carries the same value.
+	refreshStats bool
+	pausedOn     *time.Time
+	// queuedCount is the count the previous stats pass wrote.
+	queuedCount int
+}
+
+// monitor claims the queues of one chunk whose monitor interval has passed, counts them unless the
+// monitor backoff is in force, emits the backlog and paused-queue warnings, and fails their expired
+// and heartbeat-lost jobs (#monitor, boss.ts:429-538). The backoff defers only the aggregate:
+// expiry and heartbeat failure are narrow indexed updates that pin nothing, so they run either way.
 func (s *Supervisor) monitor(ctx context.Context, table string, names []string, report func(error)) {
 	sql := plans.TrySetQueueMonitorTime(s.cfg.schema)
 	args := []any{names, s.cfg.monitorInterval.Seconds()}
-	var claimed []string
+	var rows []monitorClaim
 	err := s.timed(ctx, opMonitorClaim, table, names, sql, args, func() error {
-		rows, err := s.cfg.pool.Query(ctx, sql, args...)
+		res, err := s.cfg.pool.Query(ctx, sql, args...)
 		if err != nil {
 			return err
 		}
-		claimed, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (string, error) {
-			var name string
-			var refreshStats, pausedOn, queuedCount any // read by the M6 stats and warnings
-			err := row.Scan(&name, &refreshStats, &pausedOn, &queuedCount)
-			return name, err
+		rows, err = pgx.CollectRows(res, func(row pgx.CollectableRow) (monitorClaim, error) {
+			var c monitorClaim
+			var queued int32
+			err := row.Scan(&c.name, &c.refreshStats, &c.pausedOn, &queued)
+			c.queuedCount = int(queued)
+			return c, err
 		})
 		return err
 	})
@@ -174,10 +204,39 @@ func (s *Supervisor) monitor(ctx context.Context, table string, names []string, 
 		s.fail(ctx, report, opMonitorClaim, table, names, err)
 		return
 	}
-	if len(claimed) == 0 || ctx.Err() != nil {
+	if len(rows) == 0 || ctx.Err() != nil {
 		return
 	}
-	slices.Sort(claimed)
+	slices.SortFunc(rows, func(a, b monitorClaim) int { return cmp.Compare(a.name, b.name) })
+	claimed := make([]string, len(rows))
+	for i, r := range rows {
+		claimed[i] = r.name
+	}
+
+	// boss.ts:440-517: this pass's counts, by queue, when the aggregate ran. A failed aggregate is
+	// reported, and the paused-queue warning and the sweeps still run.
+	var counted map[string]int
+	if rows[0].refreshStats {
+		written, err := s.cacheStats(ctx, table, claimed)
+		if err != nil {
+			s.fail(ctx, report, opCacheStats, table, claimed, err)
+		} else {
+			counted = make(map[string]int, len(written))
+			for _, w := range written {
+				counted[w.name] = w.queuedCount
+			}
+			// Seam for the statistics history (M6b): insert one queue_stats row per queue of written,
+			// the queues this pass wrote counts for, and true up the late ones (boss.ts:476-497).
+			s.warnBacklog(written)
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	s.warnPaused(rows, counted)
+	if ctx.Err() != nil {
+		return
+	}
 
 	// boss.ts:526-536: timeouts, then heartbeats, each repeated while a batch comes back full.
 	if err := s.expire(ctx, opExpireTimeout, table, claimed, plans.LockFailJobsByTimeout(table), plans.FailJobsByTimeout(s.cfg.schema, table)); err != nil {

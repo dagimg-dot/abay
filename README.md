@@ -654,7 +654,7 @@ A retry with a delay sends no NOTIFY, because nothing can run yet: a worker woke
 
 ## Operations
 
-**Supervision.** The supervisor fails active jobs that ran past their `ExpireIn` or missed their heartbeat, so they are retried, and deletes jobs past their retention (`Retention`: how long a job may wait to start; `DeleteAfter`: how long a finished job is kept). It runs every `SuperviseInterval` in every started client unless `Supervise` is false, checks each queue at most every `MonitorInterval` for expiry and every `MaintenanceInterval` for retention, and deletes in batches, each in its own transaction. `abayClient.Supervise(ctx, queues...)` runs a pass on demand.
+**Supervision.** The supervisor counts each queue's jobs (see Queue statistics below), fails active jobs that ran past their `ExpireIn` or missed their heartbeat, so they are retried, and deletes jobs past their retention (`Retention`: how long a job may wait to start; `DeleteAfter`: how long a finished job is kept). It runs every `SuperviseInterval` in every started client unless `Supervise` is false, checks each queue at most every `MonitorInterval` for statistics and expiry and every `MaintenanceInterval` for retention, and deletes in batches, each in its own transaction. `abayClient.Supervise(ctx, queues...)` runs a pass on demand.
 
 **Several instances.** Every instance may run supervision and scheduling. They coordinate through claims in the database (a conditional update on a timestamp column), so no job is failed or deleted twice and each schedule occurrence is sent once. You can turn either off on some instances, for example short-lived ones, with `Supervise: abay.Ptr(false)` or `Schedule: abay.Ptr(false)`.
 
@@ -673,9 +673,21 @@ A retry with a delay sends no NOTIFY, because nothing can run yet: a worker woke
 
 Several instances starting at once are safe: the install and upgrades run under one advisory lock.
 
-**Dead rows.** Every claim, completion and delete leaves dead rows that autovacuum must clean up, as in any PostgreSQL queue. In an early version of the benchmark below, one fetch and complete at a time on the shared table fell from about 2,000 to 370 jobs a second when earlier runs had filled the same table and deleted their queues, leaving dead rows behind. Keep autovacuum able to keep up (no long-running transactions on the same database), consider `Partition` for a high-volume queue, and, because abay does not yet rebuild bloated job indexes itself, schedule `REINDEX INDEX CONCURRENTLY` on the job indexes if they grow.
+**Dead rows.** Every claim, completion and delete leaves dead rows that autovacuum must clean up, as in any PostgreSQL queue. In an early version of the benchmark below, one fetch and complete at a time on the shared table fell from about 2,000 to 370 jobs a second when earlier runs had filled the same table and deleted their queues, leaving dead rows behind. Keep autovacuum able to keep up (no long-running transactions on the same database), consider `Partition` for a high-volume queue, and, because abay does not yet rebuild bloated job indexes itself, schedule `REINDEX INDEX CONCURRENTLY` on the job indexes if they grow. The supervisor watches for this: on each pass it compares every job table's dead rows with its autovacuum budget, and warns with `WarningXminHorizon` when a vacuum ran but reclaimed nothing because something holds the transaction horizon back (it names the holder), or with `WarningAutovacuumDisabled` when a table with `autovacuum_enabled = false` keeps growing dead rows. `MonitorVacuum: abay.Ptr(false)` turns the check off.
 
-**Monitoring.** Queue statistics are not implemented yet. The count fields of `Queue` (`QueuedCount`, `ActiveCount` and the like) stay at zero, `TotalCount` counts only retained finished jobs, and `WarningQueueSize` emits no warning. Use `FindJobs`, `GetJob`, or SQL on the job table to inspect jobs, and `OnError` and `OnWarning` to see background trouble.
+**Queue statistics.** Each monitor pass, every `MonitorInterval` per queue, counts the queue's jobs and writes the counts to its row: `QueuedCount` (created and retry), split into `DeferredCount`, `BlockedCount` and `ReadyCount`, then `ActiveCount`, `FailedCount` and `TotalCount`. `GetQueue` and `GetQueues` return the counts the last count wrote. `GetQueueStats` returns them with the time they were taken, and counts the queue again first when they are older than an hour, or than the longer of `MonitorInterval` and `SuperviseInterval`:
+
+```go
+stats, err := abayClient.GetQueueStats(ctx, "emails", abay.QueueStatsOptions{})
+if err != nil {
+	return err
+}
+fmt.Println(stats[0].ReadyCount, "ready, counted at", stats[0].CapturedOn)
+```
+
+`Force: true` recounts counts older than a minute. Only one count runs at a time across all instances; a count that finds another running skips, and `GetQueueStats` then returns the cached counts. A count holds back vacuum while it scans, so when one takes longer than a tenth of `autovacuum_naptime`, counting pauses on every instance for between twice the naptime and an hour, and the supervisor emits `WarningMonitorBackoff`. Expiry and retention go on meanwhile. A queue with more queued jobs than its `WarningQueueSize` (default `Config.WarningQueueSize`, 10000) emits `WarningQueueBacklog`, and a paused queue that holds jobs emits `WarningQueuePaused`. The throughput fields of `Queue` (`CreatedDelta`, `WaitBins` and the like) are not counted yet, and no history of the counts is kept.
+
+**Monitoring.** Use `GetQueueStats` or `GetQueue` for counts, `FindJobs`, `GetJob`, or SQL on the job table to inspect jobs, and `OnError` and `OnWarning` to see background trouble.
 
 ## Configuration reference
 
@@ -689,13 +701,15 @@ Exactly one of `ConnString` and `Pool` must be set. Every other field is optiona
 | `Migrate` | `*bool` | true | Lets `Start` install a missing schema and upgrade an older one. When false, `Start` only checks the version. |
 | `CreateSchema` | `*bool` | true | Lets the install run `CREATE SCHEMA IF NOT EXISTS`. When false the schema must exist. |
 | `AllowSchemaCaseVariant` | `bool` | false | Installs even when a schema whose name differs only by case already holds abay. Otherwise `Start` fails with `ErrSchemaCaseVariant`. |
-| `Supervise` | `*bool` | true | Runs the supervisor (expiry, heartbeat failure, retention) in this process. |
+| `Supervise` | `*bool` | true | Runs the supervisor (queue statistics, expiry, heartbeat failure, retention) in this process. |
 | `Schedule` | `*bool` | true | Runs the scheduler (cron and interval schedules) in this process. |
 | `ResolveFlows` | `*bool` | true | Runs the flow resolver in this process: its interval pass, and a pass at once when a parent completes. `ResolveFlow` works either way. |
 | `SuperviseInterval` | `time.Duration` | 60s | How often the supervisor runs a pass. 1s to 24h. |
-| `MonitorInterval` | `time.Duration` | 60s | How often each queue is checked for expired and heartbeat-lost jobs. 1s to 24h. |
+| `MonitorInterval` | `time.Duration` | 60s | How often each queue's statistics are counted and its expired and heartbeat-lost jobs failed. 1s to 24h. |
 | `MaintenanceInterval` | `time.Duration` | 24h | How often each queue's retention is enforced. 1s to 24h. |
 | `SlowQueryWarning` | `time.Duration` | 30s | A supervisor statement slower than this emits `WarningSlowQuery`. At least 1s. |
+| `WarningQueueSize` | `int` | 10000 | A queue with more queued jobs than this emits `WarningQueueBacklog`, unless its `QueueOptions.WarningQueueSize` sets its own threshold. At least 1. |
+| `MonitorVacuum` | `*bool` | true | Checks on each supervise pass that vacuum keeps up with the job tables, and pauses statistics counts that hold vacuum back too long. When false, counts run every `MonitorInterval` whatever they cost. |
 | `QueueCacheInterval` | `time.Duration` | 60s | How often the in-memory queue cache is reloaded. 1s to 24h. |
 | `CronMonitorInterval` | `time.Duration` | 30s | How often each instance tries the scheduler's claim, and how long a won claim lasts. Whole seconds, 1s to 45s. |
 | `ClockMonitorInterval` | `time.Duration` | 10m | How often the scheduler compares this machine's clock with the database's. 1s to 10m. |
@@ -734,7 +748,15 @@ A handler's context is cancelled with one of these causes, read with `context.Ca
 
 `abay.IsTransient(err)` reports whether an error is a failure that clears up on its own: a lost or refused connection, a server shutdown, a deadlock or a serialization failure. Retrying the same call later is reasonable for those. Background errors reach `OnError` as `*abay.OpError`, which names the operation and the queue and has a `Transient` field; no background loop stops on an error.
 
-Warnings reach `OnWarning` as `abay.Warning` with a `Type`, a message and data. The types are the `Warning*` constants: `WarningStartRetry`, `WarningJobIndexes`, `WarningSlowQuery`, `WarningClockSkew`, `WarningInvalidSchedule`, `WarningHandlerOverrun`, `WarningJobNotSettled`, `WarningWorkerQueueDeleted` and `WarningListenNotifyUnavailable`.
+Warnings reach `OnWarning` as `abay.Warning` with a `Type`, a message and data. The types are the `Warning*` constants: `WarningStartRetry`, `WarningJobIndexes`, `WarningSlowQuery`, `WarningClockSkew`, `WarningInvalidSchedule`, `WarningHandlerOverrun`, `WarningJobNotSettled`, `WarningWorkerQueueDeleted`, `WarningListenNotifyUnavailable`, and the supervisor's monitor warnings below.
+
+| Warning | When | How often |
+|---|---|---|
+| `WarningQueueBacklog` | A count found more queued (created and retry) jobs than the queue's `WarningQueueSize`, or `Config.WarningQueueSize` when that is 0. | On every count while it lasts. |
+| `WarningQueuePaused` | A monitor pass found a paused queue that holds queued jobs. | At most once an hour per queue and client, and at once when the queue is paused again. |
+| `WarningMonitorBackoff` | A pass's counts took longer than a tenth of `autovacuum_naptime`, so counting pauses until `backoffUntil`. | Each time a pass sets the pause. |
+| `WarningXminHorizon` | A job table is over its autovacuum budget, a vacuum ran and reclaimed nothing, and something holds the transaction horizon back. The data names the holder. | Once until no table is over budget, then again. Once only, with `error` in the data, when the role can read none of the places a holder can be. |
+| `WarningAutovacuumDisabled` | A job table with `autovacuum_enabled = false` is over its autovacuum budget and its dead rows grew with no vacuum. | Once until no such table is over budget, then again. |
 
 ## Benchmark
 
@@ -768,7 +790,7 @@ What abay has that differs:
 - Schedules stored in the database, including interval schedules down to 100 ms, and `Leader` for in-process loops on one instance.
 - Wake-ups on local sends, NOTIFY and the next due time, so most jobs do not wait for a polling interval.
 
-What abay lacks: a web UI, RRULE schedules, queue statistics, any production track record, and more than one maintainer.
+What abay lacks: a web UI, RRULE schedules, a history of queue statistics, any production track record, and more than one maintainer.
 
 Other free options with features River keeps in Pro include [Workhorse](https://github.com/stablemates/workhorse) (Apache-2.0, PostgreSQL, workers in several languages, young), [DBOS Transact](https://github.com/dbos-inc/dbos-transact-golang) (MIT, durable workflows and queues on your PostgreSQL) and, if you already run Redis, [asynq](https://github.com/hibiken/asynq) (which cannot enqueue in a transaction with your SQL data).
 

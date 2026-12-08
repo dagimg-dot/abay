@@ -58,13 +58,24 @@ func TestRetention(t *testing.T) {
 			t.Fatalf("OnError got %v", errs)
 		}
 
-		// zeroOld finished before the watermark and stays; completedRecent finished after it.
-		var retained, total int
-		if err := e.pool.QueryRow(bg, `SELECT retained_count, total_count FROM `+e.schema+`.queue WHERE name = 'q'`).Scan(&retained, &total); err != nil {
-			t.Fatal(err)
+		// zeroOld finished before the watermark and stays; completedRecent finished after it. The
+		// monitor counted the live jobs before the sweep deleted queuedExpired and failedOld, so
+		// total_count adds its 2 queued, 1 active and 1 failed until the next monitor pass, as in
+		// pg-boss.
+		counts := func() (retained, total int) {
+			t.Helper()
+			if err := e.pool.QueryRow(bg, `SELECT retained_count, total_count FROM `+e.schema+`.queue WHERE name = 'q'`).Scan(&retained, &total); err != nil {
+				t.Fatal(err)
+			}
+			return retained, total
 		}
-		if retained != 1 || total != 2 {
-			t.Fatalf("retained_count %d, total_count %d; want 1 and 2", retained, total)
+		if retained, total := counts(); retained != 1 || total != 6 {
+			t.Fatalf("retained_count %d, total_count %d; want 1 and 6", retained, total)
+		}
+		e.dueMonitor("q")
+		supervise(t, s, "q")
+		if retained, total := counts(); retained != 1 || total != 4 {
+			t.Fatalf("after a monitor pass: retained_count %d, total_count %d; want 1 and 4 (queuedFresh, activeOld, zeroOld, completedRecent)", retained, total)
 		}
 		if e.claimed("maintain_on", "other") || e.claimed("monitor_claim_on", "other") {
 			t.Fatal("a pass for q and keep claimed other")

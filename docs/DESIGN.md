@@ -36,7 +36,7 @@ Why start from pg-boss's layout and SQL instead of a new design:
 - pg-boss's issue tracker and release notes stay useful as a source of bugs to check for and fixes to port, even with no compatibility promise.
 
 Costs, accepted:
-- abay carries tables and columns it does not use yet (`bam`, `warning`, `instance`, `queue_stats`, stats columns). They cost nothing at rest.
+- abay carries tables and columns it does not use yet (`bam`, `warning`, `instance`, `queue_stats`, and the queue's throughput columns such as `created_delta` and `wait_bins`). They cost nothing at rest.
 - Some of them can be dropped now that abay owns the schema (`bam` is the first candidate). That is done in a numbered migration, not ad hoc.
 
 Schema versions and migrations:
@@ -250,12 +250,12 @@ abay/
   send.go  update.go  fetch.go  settle.go
   redrive.go  pubsub.go  flow.go
   worker.go  worker_manager.go  worker_loop.go
-  schedule.go  leader.go  supervise.go
+  schedule.go  leader.go  supervise.go  stats.go
   internal/
     pgdb/                 DB interface, transaction helper, advisory-lock helper, error classification
     schema/               install SQL, versions and migrations, name validation
     plans/                SQL builders for every statement
-    supervisor/           monitor pass (expiry, heartbeat), maintain pass (retention)
+    supervisor/           monitor pass (statistics, expiry, heartbeat), maintain pass (retention), vacuum check
     cron/                 cron expression parser and per-instant matcher, DST rules
     timekeeper/           schedule pass: claim, due evaluation, sent_on compare-and-set send
     leader/               lease engine behind Client.Leader
@@ -291,7 +291,9 @@ A started client runs its components in this order: queue cache, listener, super
 | M5c | Pub/sub: `Subscribe`, `Unsubscribe`, `GetSubscriptions`, and `Publish` as one statement that sends to every subscribed queue, with the SQL function `publish` and wake-ups of the subscribed queues (see "Pub/sub" below) | done |
 | M5d | Update and upsert: `Update` and `Upsert` by id or by singleton key with `match`, the #942 update, insert, update-again loop, the SQL function `upsert`, wake-ups when an edit makes a job due (see "Update and upsert" below) | done |
 | M5e | Flows: `Flow` with parents in the call or existing, the flow resolver with its interval claim, `ResolveFlow`, `GetDependencies` and `GetDependents`, release within milliseconds through hints and NOTIFY (see "Flows" below) | done |
-| M6 | Operations: monitoring statistics, `queue_stats`, instance registry, warnings table, RRULE, second precision | planned |
+| M6a | Statistics cache and warnings: the monitor's count into the queue row under the stats try-lock, the monitor backoff, `GetQueueStats` from the cache, the backlog, paused-queue, backoff, xmin-horizon and autovacuum-disabled warnings (see "Queue statistics and monitor warnings" below) | done |
+| M6b | Statistics history: `queue_stats` rows per count with their partitions and retention, the throughput counters (deltas, latency histograms, `ReadyOldestSeconds`) and the late-count true-up, history options on `GetQueueStats` | planned |
+| M6c | Operations: instance registry, warnings table, RRULE, rebuild of bloated job indexes | planned |
 
 ### Runtime fixes that the SQL does not carry
 
@@ -318,7 +320,7 @@ About half of pg-boss's 2026 concurrency fixes live in its JavaScript, not its S
 | Wake local workers after an `Upsert` that inserted, or an `Update` or `Upsert` that left a job due now, on the client's own pool, and set their next-due timer when an edit defers a job (see "What wakes a worker") | abay | M5d |
 | Pass a completed flow parent on at once: a local hint from the complete on the client's own pool, and a NOTIFY `flows:resolve:<queue>` from the complete statement that hints every listening resolver, and a pass over every queue after each listener subscribe, a reconnect included. The interval claim stays as the backstop (see "Flows") | abay | M5e |
 | Wake local workers of each queue in which a resolver pass released a child, or set their next-due timer; the resolver's statement also sends NOTIFY (see "What wakes a worker") | abay | M5e |
-| Periodic rebuild of bloated job indexes. Until this lands, Go-only deployments should schedule `REINDEX INDEX CONCURRENTLY` on the job indexes themselves | #876 | M6 |
+| Periodic rebuild of bloated job indexes. Until this lands, Go-only deployments should schedule `REINDEX INDEX CONCURRENTLY` on the job indexes themselves | #876 | M6c |
 
 ### Group concurrency (M5a)
 
@@ -420,6 +422,35 @@ Known limits:
 - A `Flow` that locks existing parents can deadlock with a resolver pass that holds their children. PostgreSQL detects it: `Flow` on abay's own pool runs again, and the resolver reports the error through `OnError` and passes the parent on at its next pass.
 - A hinted pass skips a parent another transaction holds, for example an in-flight `Flow` that names it. That parent waits for the next pass, at worst one `FlowInterval`.
 - The listener starts before the resolver. When its first subscribe lands before the resolver runs, that subscribe's `HintAll` is ignored, and a parent completed in that window waits for a hint, the claim at `Start` or the interval pass.
+
+### Queue statistics and monitor warnings (M6a)
+
+Ported from pg-boss 12.41.0:
+- The count (`boss.ts` `#monitor`, `plans.ts` `cacheQueueStats` with throughput off; abay's `plans.CacheQueueStats`). The monitor claim (`trySetQueueMonitorTime`) stamps `monitor_claim_on` and returns each claimed queue with `refreshStats`, `pausedOn` and the previous `queued_count`. When `refreshStats` is set (no backoff in force), one statement per chunk counts the claimed queues and writes their gauges to their rows: `deferred_count`, `blocked_count`, `queued_count`, `ready_count`, `active_count`, `failed_count`, `total_count`, `singletons_active`, and `ready_history` (the 60 newest ready counts, newest first). Only this statement and the recount stamp `monitor_on`; the claim stamps only `monitor_claim_on`.
+- The try-lock (`tryAdvisoryLock` on `'queue-stats'`). The count runs under `pg_try_advisory_xact_lock`, shared by every instance. A statement that loses it scans nothing and its `released` CTE sets `monitor_claim_on` back to NULL, so the next pass of any instance counts those queues.
+- The retained count. `total_count` is the live jobs plus `retained_count`, and each count adds the jobs that finished since `retained_on` up to ten seconds ago, moving the watermark, so a finished job is added once (`deltaWindowEnd`, the retained CTEs). The retention sweep sets the retained count after a full walk and reduces it after a partial one (M3).
+- The monitor backoff (`#applyMonitorBackoff`, `setMonitorBackoff`). The pass adds up the seconds each count held the horizon (`pinSeconds`). When the total is over a tenth of `autovacuum_naptime`, `version.monitor_backoff_on` becomes a deadline `LEAST(GREATEST(2 * naptime, LEAST(elapsed, 600)), 3600)` seconds ahead, moved only outward, and the pass emits `WarningMonitorBackoff`. Until the deadline the claim returns `refreshStats` false on every instance; expiry and retention go on.
+- `GetQueueStats`, the cache path (`manager.ts` `getQueueStats`, `getQueueStatsCache`, `refreshQueueStats`). It reads the row, serves it when it is younger than its budget (`QUEUE_STATS_CACHE_TTL`, an hour, raised to `MonitorInterval` or `SuperviseInterval` when either is longer; a minute with `Force`), and otherwise recounts the queue under the same try-lock and writes the row back. Under the backoff it serves the cache when there is one. A queue never counted is counted without the lock. A recount that loses the lock serves the cache.
+- The backlog warning (`#monitor`, `WARNINGS.LARGE_QUEUE`). Every count that finds `queued_count` over the queue's `warning_queued`, or `Config.WarningQueueSize` (default 10000) when that is 0, emits `WarningQueueBacklog`. `Config.WarningQueueSize` must be at least 1 (`attorney.ts`), with 0 selecting the default.
+- The paused warning (`#warnPaused`). A claimed queue that is paused and holds queued jobs warns at most once an hour per queue and instance, and at once when `paused_on` changes. A resumed queue forgets its entry. Under the backoff it uses the claim's previous count.
+- The vacuum check (`#checkVacuum`, `getJobTableGarbage`, `#warnAutovacuumDisabled`, `#warnXminHorizon`, `getXminHorizon`, `#readXminHorizon`, `#narrowXminHorizonSources`, `#attributeXminHorizon`, `describeXminHolder`). Each pass reads every job table's live and dead rows from `pg_stat_user_tables` and its autovacuum budget (threshold plus scale factor times live rows, storage parameters first). A table over budget needs two observations. With autovacuum on, a vacuum that ran between them and left at least as many dead rows means the horizon is pinned, and a holder old enough to explain it must exist: `WarningXminHorizon`, naming the holder from backends, replication slots, standbys or prepared transactions. With autovacuum off, dead rows that grew with no vacuum mean nothing reclaims them: `WarningAutovacuumDisabled`. Each warns once per episode, which ends when no table of its kind is over budget. A role that cannot read some horizon sources is narrowed to the readable ones, named in later warnings; one that can read none warns once that the check is disabled and stops reading.
+- Pass order: per chunk the monitor (claim, count, backlog warnings, paused warnings, expiry sweeps) then maintain; then the anchor, the backoff, the vacuum check.
+- Schema version 1 already had every column (`monitor_claim_on`, `ready_history`, `blocked_count`, `version.monitor_backoff_on`) and index (`i14`, `i15`, `i16`) the count needs. M6a changed no DDL and no manifest.
+
+abay changes and additions:
+- A failed count is reported through `OnError`, and the paused warnings and expiry sweeps of its chunk still run. pg-boss rejects the pass. The same holds for the backoff, the garbage read and the horizon read: each failure stops only its own step.
+- Every value is a bind parameter, including the queue names and the lock name.
+- `WarningQueueBacklog` data carries `threshold`, the threshold applied, beside pg-boss's `warningQueueSize`, which is 0 when the queue has none of its own.
+- `QueueOptions.WarningQueueSize` must be between 0 and the column's maximum (`ErrInvalidArgument`). pg-boss does not check it.
+- `Config.MonitorVacuum` (default true) turns off the backoff and the vacuum check together. pg-boss has `__test__` switches only.
+- A holding backend counts as this instance's own (`self` in the data) when its `application_name` is not empty and equals that of the pass's connection. abay sets no `application_name`, so this needs one in the connection string. pg-boss also matches the names of its own pools.
+- No `persistWarnings`: warnings go to `OnWarning` only, until the warnings table (M6c).
+- `GetQueueStats` returns a one-element slice, so the history (M6b) can return several snapshots from the same call, and `QueueStatsOptions` is a struct, so the history options join it without breaking callers. `CapturedOn` is `monitor_on`.
+- `GetQueue` and `GetQueues` read the row, so they return the counts as last written. The queue cache's entries carry the counts as of their load and are not used for reading them.
+
+Not ported yet (M6b): the `queue_stats` insert after each count, its partitions and retention, the throughput counters and `readyOldestSeconds` (pg-boss computes them only when it persists history), and the true-up of queues counted late. The seam is in `internal/supervisor/pass.go` (`monitor`, after the count, with the queues the count wrote) and the pass's tail (after the vacuum check).
+
+Measured on the test database (PostgreSQL 18.7 in Docker, tmpfs), one chunk of two queues in `job_common` with 101,000 jobs (40,000 ready, 10,000 deferred, 10,000 active, 10,000 failed, 30,000 completed): the count takes 14 ms after a `VACUUM` (index-only scan on `job_common_i14`, no heap fetches) and 25 ms when the visibility map is not set. A whole pass over those queues takes 20 to 32 ms.
 
 ### What wakes a worker (M2)
 

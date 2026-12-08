@@ -155,7 +155,7 @@ func TestSuperviseHeartbeatMissed(t *testing.T) {
 	}
 	wantState(t, c, "q", id, JobActive) // heartbeat not missed yet
 
-	execSQL(t, c, `UPDATE `+c.Schema()+`.queue SET monitor_claim_on = NULL WHERE name = 'q'`)
+	execSQL(t, c, `UPDATE `+c.Schema()+`.queue SET monitor_claim_on = NULL, monitor_on = NULL WHERE name = 'q'`)
 	execSQL(t, c, `UPDATE `+c.Schema()+`.job SET heartbeat_on = heartbeat_on - interval '1 minute' WHERE id = $1`, id)
 	if err := c.Supervise(bg); err != nil {
 		t.Fatal(err)

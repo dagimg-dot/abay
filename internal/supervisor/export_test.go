@@ -1,6 +1,10 @@
 package supervisor
 
-import "context"
+import (
+	"context"
+
+	"github.com/dagimg-dot/abay/internal/plans"
+)
 
 // Operation names for tests that inject failures by operation.
 const (
@@ -14,6 +18,10 @@ const (
 	OpDependencies    = opDependencies
 	OpReleaseMaintain = opReleaseMaintain
 	OpReduceRetained  = opReduceRetained
+	OpCacheStats      = opCacheStats
+	OpMonitorBackoff  = opMonitorBackoff
+	OpJobTableGarbage = opJobTableGarbage
+	OpXminHorizon     = opXminHorizon
 )
 
 // SetBeforeStatement installs a hook that runs before every statement or batch transaction of a
@@ -29,3 +37,15 @@ func SetAfterAnchor(s *Supervisor, fn func(ctx context.Context)) { s.afterAnchor
 // WarnAlways makes every successful statement emit WarningSlowQuery (pg-boss's
 // __test__warn_slow_query).
 func WarnAlways(s *Supervisor) { s.warnAlways = true }
+
+// SetMonitorStatsSeconds makes every pass report seconds as the time its stats aggregates pinned
+// the horizon (pg-boss's __test__monitor_stats_seconds). Set it before the first pass.
+func SetMonitorStatsSeconds(s *Supervisor, seconds float64) { s.monitorStatsSeconds = &seconds }
+
+// SetBeforeXmin installs a hook that runs before each horizon read with the sources it reads. A
+// non-nil error fails that read. Set it before the first pass.
+func SetBeforeXmin(s *Supervisor, fn func(sources []plans.XminSource) error) { s.beforeXmin = fn }
+
+// SetAfterCacheStats installs a hook that runs after each stats aggregate that succeeded, with the
+// queues it wrote counts for (none when it lost the try-lock). Set it before the first pass.
+func SetAfterCacheStats(s *Supervisor, fn func(written []string)) { s.afterCacheStats = fn }

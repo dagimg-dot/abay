@@ -50,9 +50,10 @@ type Config struct {
 	// case already holds an abay install. Default false, which refuses with ErrSchemaCaseVariant.
 	AllowSchemaCaseVariant bool
 
-	// Supervise runs the background supervisor (expiry, heartbeat failure, retention) in this
-	// process. Default true. Instances coordinate through claims in the database, so it is safe
-	// to leave on everywhere; turn it off on instances that should not do this work.
+	// Supervise runs the background supervisor (queue statistics, expiry, heartbeat failure,
+	// retention) in this process. Default true. Instances coordinate through claims in the
+	// database, so it is safe to leave on everywhere; turn it off on instances that should not do
+	// this work.
 	Supervise *bool
 
 	// Schedule runs the scheduler (cron and interval schedules) in this process. Default true.
@@ -69,8 +70,10 @@ type Config struct {
 	// SuperviseInterval is how often the supervisor runs a pass. Default 60s; 1s to 24h.
 	SuperviseInterval time.Duration
 
-	// MonitorInterval is how often each queue is monitored for expired and heartbeat-lost jobs.
-	// Default 60s; 1s to 24h. A queue is monitored at most once per SuperviseInterval.
+	// MonitorInterval is how often each queue is monitored: its statistics are counted into its
+	// row (see Client.GetQueueStats) and its expired and heartbeat-lost jobs are failed. Default
+	// 60s; 1s to 24h. A queue is monitored at most once per SuperviseInterval, so the counts are as
+	// old as the longer of the two at most, while a supervising instance runs.
 	MonitorInterval time.Duration
 
 	// MaintenanceInterval is how often each queue's retention is enforced. Default 24h; 1s to 24h.
@@ -81,6 +84,17 @@ type Config struct {
 	// It applies to background and manual (Client.Supervise) passes. Default 30s
 	// (DefaultSlowQueryWarning); at least 1s. pg-boss calls it warningSlowQuerySeconds.
 	SlowQueryWarning time.Duration
+
+	// WarningQueueSize is the number of queued (created and retry) jobs above which a monitor pass
+	// emits WarningQueueBacklog for a queue whose QueueOptions.WarningQueueSize is 0. Default 10000
+	// (DefaultWarningQueueSize); at least 1. pg-boss calls it warningQueueSize.
+	WarningQueueSize int
+
+	// MonitorVacuum checks, on each supervise pass, that vacuum keeps up with the job tables, and
+	// backs off the statistics count when it pinned the transaction horizon too long. It emits
+	// WarningXminHorizon, WarningAutovacuumDisabled and WarningMonitorBackoff. Default true. When
+	// false, the counts run every MonitorInterval whatever they cost, and those warnings are off.
+	MonitorVacuum *bool
 
 	// QueueCacheInterval is how often the in-memory queue cache is reloaded from the database.
 	// Default 60s; 1s to 24h.
@@ -136,6 +150,7 @@ const (
 	DefaultClockMonitorInterval = timekeeper.DefaultClockMonitorInterval
 	DefaultSlowQueryWarning     = supervisor.DefaultSlowQuery
 	DefaultFlowInterval         = resolver.DefaultInterval
+	DefaultWarningQueueSize     = supervisor.DefaultWarningQueueSize
 
 	minSlowQueryWarning = supervisor.MinInterval
 
@@ -165,6 +180,8 @@ type settings struct {
 	monitorInterval        time.Duration
 	maintenanceInterval    time.Duration
 	slowQueryWarning       time.Duration
+	warningQueueSize       int
+	monitorVacuum          bool
 	queueCacheInterval     time.Duration
 	cronMonitorInterval    time.Duration
 	clockMonitorInterval   time.Duration
@@ -208,6 +225,7 @@ func (cfg Config) resolve() (settings, error) {
 		resolveFlows:           boolOr(cfg.ResolveFlows, true),
 		startAttempts:          cfg.StartAttempts,
 		listenNotify:           boolOr(cfg.ListenNotify, true),
+		monitorVacuum:          boolOr(cfg.MonitorVacuum, true),
 		onError:                cfg.OnError,
 		onWarning:              cfg.OnWarning,
 	}
@@ -250,6 +268,15 @@ func (cfg Config) resolve() (settings, error) {
 		errs = append(errs, fmt.Errorf("%w: SlowQueryWarning must be at least %s, got %s", ErrInvalidConfig, minSlowQueryWarning, cfg.SlowQueryWarning))
 	default:
 		s.slowQueryWarning = cfg.SlowQueryWarning
+	}
+	// pg-boss asserts warningQueueSize >= 1 (attorney.ts:592-593); 0 here selects the default.
+	switch {
+	case cfg.WarningQueueSize == 0:
+		s.warningQueueSize = DefaultWarningQueueSize
+	case cfg.WarningQueueSize < 1:
+		errs = append(errs, fmt.Errorf("%w: WarningQueueSize must be at least 1, got %d", ErrInvalidConfig, cfg.WarningQueueSize))
+	default:
+		s.warningQueueSize = cfg.WarningQueueSize
 	}
 	if s.queueCacheInterval, err = interval("QueueCacheInterval", cfg.QueueCacheInterval, DefaultQueueCacheInterval, time.Second, maxInterval); err != nil {
 		errs = append(errs, err)

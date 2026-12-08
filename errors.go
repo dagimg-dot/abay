@@ -7,6 +7,7 @@ import (
 
 	"github.com/dagimg-dot/abay/internal/pgdb"
 	"github.com/dagimg-dot/abay/internal/schema"
+	"github.com/dagimg-dot/abay/internal/supervisor"
 	"github.com/dagimg-dot/abay/internal/timekeeper"
 )
 
@@ -242,6 +243,45 @@ const (
 	// which is skipped until it is fixed, and once for a schedule whose jobs could not be sent
 	// until a send succeeds. Data holds "queue", "key", "cron" and "timezone".
 	WarningInvalidSchedule = timekeeper.WarningInvalidSchedule
+
+	// WarningQueueBacklog is emitted by a monitor pass that counted a queue holding more queued
+	// (created and retry) jobs than its threshold: QueueOptions.WarningQueueSize, or
+	// Config.WarningQueueSize when that is 0. It is emitted on every pass that counts the queue
+	// while it stays over. Data holds "name", "queuedCount", "warningQueueSize" (the queue's own
+	// setting), "pinSeconds" and "threshold" (the threshold applied).
+	WarningQueueBacklog = supervisor.WarningQueueBacklog
+
+	// WarningQueuePaused is emitted by a monitor pass for a paused queue that holds queued jobs,
+	// which no fetch returns until ResumeQueue. Each instance emits it at most once an hour per
+	// queue while the pause lasts; a new pause, or a new client, emits it again at once. Data holds
+	// "name", "pausedOn" (time.Time) and "queuedCount".
+	WarningQueuePaused = supervisor.WarningQueuePaused
+
+	// WarningMonitorBackoff is emitted when a supervise pass's statistics counts held the database's
+	// transaction horizon long enough to risk holding back autovacuum (more than a tenth of
+	// autovacuum_naptime), so the next count is deferred, for at least two naptimes. Cached counts
+	// are served meanwhile, by GetQueueStats with Force too. Expiry is not deferred. Data holds
+	// "elapsedSeconds", "naptimeSeconds", "backoffSeconds" (float64) and "backoffUntil"
+	// (time.Time). Off when Config.MonitorVacuum is false.
+	WarningMonitorBackoff = supervisor.WarningMonitorBackoff
+
+	// WarningXminHorizon is emitted when a vacuum ran on a job table holding more dead rows than
+	// PostgreSQL's own vacuum point and reclaimed none of them, and something holds the transaction
+	// horizon back: an open transaction, a replication slot, a standby with hot_standby_feedback or
+	// a prepared transaction. It needs two passes of evidence and is emitted once per episode. Data
+	// holds "source", "holder", "holderClass", "holderPid", "holderApplicationName",
+	// "holderUserName", "holderState", "holderTransactionSeconds", "self", "opaqueBackends",
+	// "transactions", "table", "liveTuples", "deadTuples", "budget", "vacuumAgeSeconds", "tables",
+	// "oldestTransactionSeconds" and "unreadableSources". It is also emitted once, with "type" and
+	// "error", when the role can read none of the horizon sources. Off when Config.MonitorVacuum is
+	// false.
+	WarningXminHorizon = supervisor.WarningXminHorizon
+
+	// WarningAutovacuumDisabled is emitted when a job table with autovacuum_enabled = false holds
+	// more dead rows than PostgreSQL's own vacuum point and they grew between two passes with no
+	// vacuum. It is emitted once per episode. Data holds "table", "tables", "liveTuples",
+	// "deadTuples", "budget" and "vacuumAgeSeconds". Off when Config.MonitorVacuum is false.
+	WarningAutovacuumDisabled = supervisor.WarningAutovacuumDisabled
 )
 
 // Warning is a condition worth an operator's attention that does not fail the call or loop that

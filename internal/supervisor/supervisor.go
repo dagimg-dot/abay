@@ -1,6 +1,7 @@
 // Package supervisor is abay's supervise loop, ported from Boss in pg-boss 12.41.0 (src/boss.ts):
-// the background pass that fails jobs which ran past their expiry or missed their heartbeat, and
-// deletes jobs past their retention.
+// the background pass that counts each queue's jobs into the statistics cached on its row, fails
+// jobs which ran past their expiry or missed their heartbeat, deletes jobs past their retention, and
+// warns about large and paused queues and about vacuum trouble.
 //
 // Every abay instance may run a Supervisor on the same schema. Work is shared through per-queue
 // interval claims: a pass stamps queue.monitor_claim_on and queue.maintain_on with a conditional
@@ -16,18 +17,30 @@
 //  1. Read the queues: every queue, or the ones a manual Supervise names (lines 285, 361-368).
 //  2. Group them by physical table (queue.table_name) and walk each group in chunks of 100 names
 //     (lines 379-402). For each chunk: monitor, then maintain.
-//  3. Monitor (lines 429-538): claim with plans.TrySetQueueMonitorTime, then for the claimed queues
-//     fail the jobs past expire_seconds (plans.FailJobsByTimeout) and then the jobs whose heartbeat
-//     is late (plans.FailJobsByHeartbeat), each batch under its advisory lock in its own
-//     transaction, repeating while a batch picks a full ExpiryBatchSize (lines 526-536, 574-584).
+//  3. Monitor (lines 429-538): claim with plans.TrySetQueueMonitorTime. Unless the monitor backoff
+//     is in force (version.monitor_backoff_on in the future), count the claimed queues and write
+//     their gauges to their rows with plans.CacheQueueStats, under a try-lock shared by every
+//     instance, and emit WarningQueueBacklog for each queue over its threshold (lines 442-517).
+//     Emit WarningQueuePaused for each paused queue that holds jobs (lines 519-572). Then fail the
+//     jobs past expire_seconds (plans.FailJobsByTimeout) and the jobs whose heartbeat is late
+//     (plans.FailJobsByHeartbeat), each batch under its advisory lock in its own transaction,
+//     repeating while a batch picks a full ExpiryBatchSize (lines 526-536, 574-584).
 //  4. Maintain (lines 586-654): claim with plans.TrySetQueueDeletionTime, then per claimed queue read
 //     job_now(), walk the retention sweep (plans.Deletion), record the retained count
 //     (plans.SetRetainedCount after a full walk, plans.ReduceRetainedCount after a partial one), and
 //     walk the dependency cleanup for both sides (plans.CleanupDependencies). Queues the pass
 //     claimed but did not finish are handed back with plans.ReleaseQueueDeletionTime.
 //  5. Anchor the timer (background pass only), once every claim of the pass has been stamped
-//     (lines 404-408). What pg-boss runs after that point (stats backoff, vacuum diagnosis, warning,
-//     queue_stats and instance retention, index rebuilds) belongs to milestone M6.
+//     (lines 404-408).
+//  6. Unless NoMonitorVacuum: defer the next aggregate with plans.SetMonitorBackoff when this
+//     pass's aggregates pinned the horizon too long, emitting WarningMonitorBackoff (lines
+//     684-740), and compare the job tables' dead rows with the previous pass's to emit
+//     WarningXminHorizon or WarningAutovacuumDisabled (lines 742-1033). The rest of pg-boss's tail
+//     (warning, queue_stats and instance retention, index rebuilds) is not built yet.
+//
+// The statistics cache keeps only the gauges. pg-boss counts the throughput fields (deltas, latency
+// histograms, readyOldestSeconds) in the same aggregate only with persistQueueStats, which also
+// writes the queue_stats history; they come with that history.
 //
 // # Differences from pg-boss
 //
@@ -41,6 +54,8 @@
 //     timeout.
 //   - Every value is a bind parameter, including the queue names, claim seconds, batch sizes and walk
 //     cursors pg-boss interpolates.
+//   - A failed stats aggregate is reported, and the paused-queue warning and the expiry sweeps of
+//     its chunk still run.
 package supervisor
 
 import (
@@ -107,9 +122,10 @@ type Config struct {
 	// SuperviseInterval is how often the background pass runs (superviseIntervalSeconds). Default
 	// DefaultSuperviseInterval, between MinInterval and MaxInterval.
 	SuperviseInterval time.Duration
-	// MonitorInterval is how often each queue's expiry and heartbeat sweeps run, claimed per queue
-	// on monitor_claim_on (monitorIntervalSeconds). Default DefaultMonitorInterval, between
-	// MinInterval and MaxInterval. A queue is monitored at most once per pass.
+	// MonitorInterval is how often each queue is counted and its expiry and heartbeat sweeps run,
+	// claimed per queue on monitor_claim_on (monitorIntervalSeconds). Default
+	// DefaultMonitorInterval, between MinInterval and MaxInterval. A queue is monitored at most once
+	// per pass, so passes are as far apart as the longer of this and SuperviseInterval.
 	MonitorInterval time.Duration
 	// MaintenanceInterval is how often each queue's retention sweep runs, claimed per queue on
 	// maintain_on (maintenanceIntervalSeconds). Default DefaultMaintenanceInterval, between
@@ -127,12 +143,22 @@ type Config struct {
 	// DEPENDENCY_CLEANUP_BATCH_SIZE, plans.ts:4293, 5391).
 	WalkBatchSize int
 
+	// WarningQueueSize is the queued job count above which a counted queue whose own
+	// warning_queued is 0 emits WarningQueueBacklog (warningQueueSize). Default
+	// DefaultWarningQueueSize, at least 1.
+	WarningQueueSize int
+	// NoMonitorVacuum turns off the monitor backoff and the vacuum check, and so
+	// WarningMonitorBackoff, WarningXminHorizon and WarningAutovacuumDisabled (pg-boss's
+	// monitorVacuum: false). Default false: both run.
+	NoMonitorVacuum bool
+
 	// OnError receives the errors of the background pass, each an *Error, and the errors of
 	// follow-up statements of a manual pass (the hand-back of a claim, a count update). Nil drops
 	// them. A panic in it is recovered.
 	OnError func(error)
-	// OnWarning receives warnings: kind (WarningSlowQuery), a message, and data. Nil drops them. A
-	// panic in it is recovered.
+	// OnWarning receives warnings: kind (WarningSlowQuery, WarningQueueBacklog, WarningQueuePaused,
+	// WarningMonitorBackoff, WarningXminHorizon, WarningAutovacuumDisabled), a message, and data.
+	// Nil drops them. A panic in it is recovered.
 	OnWarning func(kind, msg string, data map[string]any)
 	// OnExpired is called after a batch of an expiry or heartbeat sweep committed and failed at
 	// least one job, with the queues the sweep covered, so the caller can wake local workers for the
@@ -191,6 +217,8 @@ type settings struct {
 	slowQuery           time.Duration
 	expiryBatchSize     int
 	walkBatchSize       int
+	warningQueueSize    int
+	noMonitorVacuum     bool
 	onError             func(error)
 	onWarning           func(kind, msg string, data map[string]any)
 	onExpired           func(queues []string)
@@ -206,6 +234,10 @@ type Supervisor struct {
 	// it is held, a manual pass waits for it (boss.ts:274, 343-357).
 	sem chan struct{}
 
+	// vacuum is what the statistics part of the pass keeps between passes. Only the pass holding sem
+	// touches it.
+	vacuum vacuumState
+
 	mu       sync.Mutex
 	closed   bool
 	life     context.Context // cancelled by Stop; manual passes run under it
@@ -216,6 +248,13 @@ type Supervisor struct {
 	beforeStatement func(ctx context.Context, op, table string, queues []string) error
 	afterAnchor     func(ctx context.Context)
 	warnAlways      bool
+	// monitorStatsSeconds replaces the measured pin in applyMonitorBackoff
+	// (__test__monitor_stats_seconds).
+	monitorStatsSeconds *float64
+	// beforeXmin runs before each horizon read with its sources; a non-nil error fails the read.
+	beforeXmin func(sources []plans.XminSource) error
+	// afterCacheStats runs after each stats aggregate that succeeded, with the queues it wrote.
+	afterCacheStats func(written []string)
 }
 
 // New validates cfg and returns a stopped Supervisor. Supervise works at once; Start arms the
@@ -231,6 +270,8 @@ func New(cfg Config) (*Supervisor, error) {
 		slowQuery:           orDefault(cfg.SlowQuery, DefaultSlowQuery),
 		expiryBatchSize:     orDefault(cfg.ExpiryBatchSize, plans.ExpiryBatchSize),
 		walkBatchSize:       orDefault(cfg.WalkBatchSize, plans.DeletionBatchSize),
+		warningQueueSize:    orDefault(cfg.WarningQueueSize, DefaultWarningQueueSize),
+		noMonitorVacuum:     cfg.NoMonitorVacuum,
 		onError:             cfg.OnError,
 		onWarning:           cfg.OnWarning,
 		onExpired:           cfg.OnExpired,
@@ -266,11 +307,14 @@ func New(cfg Config) (*Supervisor, error) {
 	if s.walkBatchSize < 1 {
 		errs = append(errs, fmt.Errorf("supervisor: WalkBatchSize must be at least 1, got %d", s.walkBatchSize))
 	}
+	if s.warningQueueSize < 1 {
+		errs = append(errs, fmt.Errorf("supervisor: WarningQueueSize must be at least 1, got %d", s.warningQueueSize))
+	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
 
-	sup := &Supervisor{cfg: s, sem: make(chan struct{}, 1)}
+	sup := &Supervisor{cfg: s, sem: make(chan struct{}, 1), vacuum: newVacuumState()}
 	sup.life, sup.stopLife = context.WithCancel(context.Background())
 	// boss.ts:211-216: the timer runs the pass every SuperviseInterval, first one interval after
 	// Start, with no run at start.

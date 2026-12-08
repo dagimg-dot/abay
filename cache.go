@@ -8,6 +8,8 @@ import (
 // queueCache maps queue names to their rows as last read. Send, fetch and settle resolve a queue's
 // physical table, policy and notify flag through it instead of reading the queue table every call.
 // Entries are immutable: an update replaces the pointer, so a *Queue handed out stays consistent.
+// Their count fields are as old as the entry; GetQueue, GetQueues and GetQueueStats read the queue
+// table instead.
 type queueCache struct {
 	mu     sync.RWMutex
 	queues map[string]*Queue
