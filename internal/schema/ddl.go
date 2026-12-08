@@ -210,6 +210,9 @@ func createIndexJobDependencyParent() string {
 	return `CREATE INDEX IF NOT EXISTS job_dep_parent_idx ON ${schema}.job_dependency (parent_name, parent_id)`
 }
 
+// createTableInstance is the instance registry (createTableInstance, plans.ts:817-858): one row per
+// started Client, written by the client itself at Start and on each heartbeat (see
+// Client.GetInstances). go_version replaces pg-boss's node_version and holds runtime.Version().
 func createTableInstance() string {
 	return `
     CREATE TABLE ${schema}.instance (
@@ -218,7 +221,7 @@ func createTableInstance() string {
       host text NOT NULL,
       pid int NOT NULL,
       version text NOT NULL,
-      node_version text NOT NULL,
+      go_version text NOT NULL,
       application_name text,
       heartbeat_seconds int NOT NULL,
       supervise bool NOT NULL,

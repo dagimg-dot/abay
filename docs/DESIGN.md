@@ -36,11 +36,11 @@ Why start from pg-boss's layout and SQL instead of a new design:
 - pg-boss's issue tracker and release notes stay useful as a source of bugs to check for and fixes to port, even with no compatibility promise.
 
 Costs, accepted:
-- abay carries tables it does not use yet (`bam`, `warning`, `instance`). They cost nothing at rest.
+- abay carries tables it does not use yet (`bam`, `warning`). They cost nothing at rest. The `instance` table is used by the instance registry since M6c.
 - Some of them can be dropped now that abay owns the schema (`bam` is the first candidate). That is done in a numbered migration, not ad hoc.
 
 Schema versions and migrations:
-- abay numbers its own schema versions, starting at 1. Version 1 is the pg-boss 48 layout, `'every'` as a schedule kind, and the D7 functions.
+- abay numbers its own schema versions, starting at 1. Version 1 is the pg-boss 48 layout, `'every'` as a schedule kind, and the D7 functions, with `instance.go_version` where pg-boss has `node_version` (changed in M6c, before any release).
 - abay owns its migrations: `Start` installs on an empty database and upgrades an older abay schema step by step under the install advisory lock. A schema newer than the binary knows is refused with a clear error, because abay's own later versions are not guaranteed to be additive.
 - abay calls the functions installed in the database (`create_queue`, `delete_queue`, `job_now`) and never inlines their bodies, so a queue partition always gets the indexes of the installed version.
 - At start, abay warns about expected indexes that are missing or not yet valid.
@@ -253,6 +253,7 @@ abay/
   redrive.go  pubsub.go  flow.go
   worker.go  worker_manager.go  worker_loop.go
   schedule.go  leader.go  supervise.go  stats.go
+  registry.go  instance_metrics.go
   internal/
     pgdb/                 DB interface, transaction helper, advisory-lock helper, error classification
     schema/               install SQL, versions and migrations, name validation
@@ -276,7 +277,7 @@ Rules:
 - Anything that is not public API goes under `internal/`, so users cannot depend on it and it can change freely.
 - Tests sit beside the code they test.
 
-A started client runs its components in this order: queue cache, listener, supervisor, flow resolver, workers, scheduler, leaders. `Stop` stops them in reverse. The flow resolver stops after the workers, so a parent a draining worker completes is still passed on by this instance. `client.go` explains each step.
+A started client runs its components in this order: queue cache, listener, supervisor, flow resolver, workers, scheduler, leaders, and last the instance registry. `Stop` stops them in reverse, except the registry, which stops after them all, so a draining client reads as live until its workers are done. The flow resolver stops after the workers, so a parent a draining worker completes is still passed on by this instance. `client.go` explains each step.
 
 ## 4. Milestones
 
@@ -295,7 +296,7 @@ A started client runs its components in this order: queue cache, listener, super
 | M5e | Flows: `Flow` with parents in the call or existing, the flow resolver with its interval claim, `ResolveFlow`, `GetDependencies` and `GetDependents`, release within milliseconds through hints and NOTIFY (see "Flows" below) | done |
 | M6a | Statistics cache and warnings: the monitor's count into the queue row under the stats try-lock, the monitor backoff, `GetQueueStats` from the cache, the backlog, paused-queue, backoff, xmin-horizon and autovacuum-disabled warnings (see "Queue statistics and monitor warnings" below) | done |
 | M6b | Statistics history: `queue_stats` rows per count with their partitions and retention, the throughput counters (deltas, latency histograms, `ReadyOldestSeconds`) and the late-count true-up, history options on `GetQueueStats` (see "Queue statistics history" below) | done |
-| M6c | Operations: instance registry, warnings table, RRULE, rebuild of bloated job indexes | rebuild of bloated job indexes done (see "Index rebuild" below); instance registry, warnings table and RRULE planned |
+| M6c | Operations: instance registry, warnings table, RRULE, rebuild of bloated job indexes | rebuild of bloated job indexes and instance registry done (see "Index rebuild" and "Instance registry" below); warnings table and RRULE planned |
 
 ### Runtime fixes that the SQL does not carry
 
@@ -445,7 +446,7 @@ abay changes and additions:
 - `WarningQueueBacklog` data carries `threshold`, the threshold applied, beside pg-boss's `warningQueueSize`, which is 0 when the queue has none of its own.
 - `QueueOptions.WarningQueueSize` must be between 0 and the column's maximum (`ErrInvalidArgument`). pg-boss does not check it.
 - `Config.MonitorVacuum` (default true) turns off the backoff and the vacuum check together. pg-boss has `__test__` switches only.
-- A holding backend counts as this instance's own (`self` in the data) when its `application_name` is not empty and equals that of the pass's connection. abay sets no `application_name`, so this needs one in the connection string. pg-boss also matches the names of its own pools.
+- A holding backend counts as this instance's own (`self` in the data) when its `application_name` is not empty and equals that of the pass's connection. Since M6c it also counts when both carry the `abay:` names of registered instances, as pg-boss matches its own pool names (see "Instance registry").
 - No `persistWarnings`: warnings go to `OnWarning` only, until the warnings table (M6c).
 - `GetQueueStats` returns a one-element slice, so the history (M6b) can return several snapshots from the same call, and `QueueStatsOptions` is a struct, so the history options join it without breaking callers. `CapturedOn` is `monitor_on`.
 - `GetQueue` and `GetQueues` read the row, so they return the counts as last written. The queue cache's entries carry the counts as of their load and are not used for reading them.
@@ -508,6 +509,37 @@ Measured on the test database (PostgreSQL 18.7 in Docker, tmpfs), a schema with 
 - The check over every job table takes 0.43 ms, over `job_common` alone 0.32 ms. It reads only the catalog and `pg_stats`, never an index. With thresholds that let every index through the page and density gates, so the width estimate runs for all 252, it takes 30 ms.
 - The claim takes 0.04 ms, the leftover read 0.09 ms and the forced list of every job index 1.1 ms.
 - A drained backlog of 60,000 jobs on a queue's own table left its `_i11` at 4.1 MB and its primary key at 3.0 MB. `REINDEX INDEX CONCURRENTLY` of each of the three bloated indexes took 1.2 to 1.8 ms and left each at 8 kB. A rebuild of an index with live entries costs more: CONCURRENTLY scans the table twice and sorts the live entries.
+
+### Instance registry (M6c)
+
+Ported from pg-boss 12.41.0:
+- The registry (`registrar.ts` `Registrar`, abay's `registry` and `registration` in `registry.go`). Each started client writes its row at `Start` (`registerInstance`), after every other component has started, and returns `started_on`. Then it counts its crash restarts (`countCrashRestarts`, `crashRecountAt`) and prunes the dead rows of its name, or of its host when it has no name, down to the newest 20 (`pruneInstanceLives`, `INSTANCE_DEAD_KEPT_PER_NAME`). A heartbeat every `Config.InstanceHeartbeat` refreshes the pool counts, workers and metrics (`heartbeatInstance`). It is an upsert, so a row deleted while the process was paused comes back with the start it registered. A heartbeat registers again while no registration has succeeded. Beats never stack. A crash count that finds a row still live without a beat since this start counts again a second after that row would go quiet.
+- `Stop` (`registrar.ts` `stop`) ends the heartbeat after every other component has stopped, then marks the row stopped (`stopInstance`). Best effort and silent, as in pg-boss: a row that misses it goes quiet after three heartbeats, as a crashed one does.
+- A failed registration, heartbeat or crash count is reported through `OnError` (ops `register instance`, `instance heartbeat`, `count crash restarts`, `prune instance lives`) and the next beat tries again. It never stops the client.
+- The pass tail (`boss.ts` `#maintainInstances`). After the queue_stats retention and before the reindex, every pass deletes the rows whose heartbeat has not moved for 7 days (`deleteOldInstances`, `INSTANCE_RETENTION_DAYS`) and keeps the newest 1,000 dead rows (`trimDeadInstances`, `INSTANCE_DEAD_KEPT`), whether or not this client registers. The prunes rank before they lock and lock with `SKIP LOCKED`, so a registration and a pass cannot deadlock.
+- Live and dead (`INSTANCE_QUIET_BEATS`): a row is live while it is not stopped and its heartbeat is at most three of its own intervals old.
+- `Client.GetInstances` (`index.ts` and `registrar.ts` `getInstances`, `plans.ts` `getInstances`, `instanceExists`): every row in `(started_on, id)` order with `live`, the limit 1 to 100000 (default 1000), `After` an instance id. An empty page after an id whose row is gone is an error (`ErrInvalidArgument`), as pg-boss asserts.
+- The connection name (`index.ts` constructor). A client that registers names the connections of the pool it opens `abay:` and the first 8 characters of its id, unless the connection settings (the connection string or `PGAPPNAME`) name them. The registration records the session's `application_name`. The xmin check (`isPgBossName`, `isPgBossHolder`, `describeXminHolder`) treats a holder as abay's own when it carries this connection's name, or when both carry `abay:` names, and names it "another abay instance's connection" in the second case.
+- The instance id in warnings: `WarningHandlerOverrun` (`manager.ts`), `WarningListenNotifyUnavailable` (`notifier.ts`) and the `WarningXminHorizon` that says the check is disabled (`boss.ts` `#readXminHorizon`) carry `instance`.
+- Validation (`attorney.ts` `applyInstanceConfig`): `InstanceHeartbeat` in whole seconds from 1 to 3600, default 30.
+- Schema: the `instance` table was in schema version 1. Its `node_version` column became `go_version`, in the DDL and the manifest, the only DDL change of M6c. Every other column is pg-boss's.
+
+abay changes and additions:
+- `go_version` holds `runtime.Version()` and `version` the abay module version from the build information, `(devel)` when none is recorded.
+- `metrics` holds the Go runtime's figures, not Node's: CPU cores used since the previous heartbeat (getrusage, on Linux, macOS and FreeBSD), the CPU limit (`GOMAXPROCS`, which follows a container's CPU quota since Go 1.25), the resident set size (`/proc/self/statm`, Linux), heap bytes in use, the `GOMEMLIMIT` limit, goroutines, and the p99 and worst scheduling latency since the previous heartbeat (`/sched/latencies:seconds`, Go's counterpart of event loop delay). Not ported: the cgroup reads of `nurse.ts` (`cgroup`, `cpuThrottled`, `memoryUsed`, `memoryLimit`) and event loop utilization.
+- The pool counts are recorded for a caller's `Pool` too, since abay can read any `*pgxpool.Pool`. pg-boss records null for a pool it did not create. `pool_waiting` is always null: pgxpool does not count waiting acquires.
+- `config` records the `Config` fields that are neither connection settings nor hooks, by their lowerCamelCase names, durations in seconds with a `Seconds` suffix, through an allowlist as in pg-boss. `adapter` is `abay` or `caller`, `poolMaxConns` the pool's size, `startAttempt` the attempt the registration came from when it was not the first. `persist_warnings` is false until the warnings table exists.
+- A worker entry records the options `Work` was given (`pollingIntervalSeconds` only when set), its batch size, the jobs its workers hold, and the latest fetch, end of a batch and failed fetch of its workers. Times are UTC with milliseconds, as JavaScript's `toISOString` writes them.
+- Registry statements have a 30 s timeout, and the stop mark 5 s, so `Stop` with an ended context still marks the row. pg-boss sets none.
+- `Stop` cancels a heartbeat in flight once its context ends. pg-boss waits for it.
+- The two pass-tail statements run on their own: a failed delete is reported and the trim still runs. pg-boss skips the trim.
+- Every value is a bind parameter, including the retention days and the kept counts pg-boss interpolates.
+- An empty `InstanceName` means no name. pg-boss rejects an empty string.
+- abay gives no `application_name` to a client that does not register. pg-boss names it `pgboss`.
+
+Measured on the test database (PostgreSQL 18.7 in Docker, tmpfs, three runs of medians of 51 and 21 calls), a client with one `Work` call of four workers:
+- Taking the metrics and building the parameters: 30 to 55 µs. One heartbeat, including that: 0.12 to 0.29 ms. A registration (the upsert, the crash count, its recount read and the prune): 0.5 to 1.0 ms.
+- `GetInstances` with one row: 0.11 to 0.21 ms. With 1,000 rows: 18 to 30 ms, of which the query is 5.5 to 6.6 ms and the rest decoding the JSON columns. A row with one worker entry takes about 1.3 kB; 1,000 rows took 1.7 MB with the primary key.
 
 ### What wakes a worker (M2)
 

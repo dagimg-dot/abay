@@ -35,6 +35,8 @@ const (
 	opInsertStats     = "insert queue stats"
 	opTrueUpStats     = "true up queue stats"
 	opStatsRetention  = "queue stats retention"
+	opDeleteInstances = "delete old instances"
+	opTrimInstances   = "trim dead instances"
 )
 
 // queueRef is a queue the pass works on.
@@ -117,8 +119,9 @@ func (s *Supervisor) pass(ctx context.Context, names []string, opts PassOptions,
 		return ctx.Err()
 	}
 
-	// boss.ts:410-421: the backoff right after the aggregates it measures, the vacuum check, then
-	// queue_stats retention. Warning and instance retention (boss.ts:420-424) are not built yet.
+	// boss.ts:410-422: the backoff right after the aggregates it measures, the vacuum check, then
+	// queue_stats retention and the instance registry. Warning retention (boss.ts:420) is not built
+	// yet.
 	s.applyMonitorBackoff(ctx, report)
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -132,6 +135,10 @@ func (s *Supervisor) pass(ctx context.Context, names []string, opts PassOptions,
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+	}
+	s.maintainInstances(ctx, report)
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	// boss.ts:423-426: last in the pass, since a rebuild is DDL that can run for seconds and nothing
@@ -525,4 +532,32 @@ func (s *Supervisor) walk(ctx context.Context, op, table, name, lock string,
 		after = *b.cursor
 	}
 	return false, ctx.Err()
+}
+
+// maintainInstances deletes the registry rows whose heartbeat has not moved for
+// plans.InstanceRetentionDays, then keeps the newest plans.InstanceDeadKept dead rows in all
+// (#maintainInstances, boss.ts:308-317). It runs whether or not this instance registers, since the
+// registry is the database's. A failure is reported and the pass goes on, since a role granted
+// privileges table by table may have none on the instance table. Unlike pg-boss, a failed delete
+// does not skip the trim.
+func (s *Supervisor) maintainInstances(ctx context.Context, report func(error)) {
+	steps := []struct {
+		op, sql string
+		args    []any
+	}{
+		{opDeleteInstances, plans.DeleteOldInstances(s.cfg.schema), []any{plans.InstanceRetentionDays}},
+		{opTrimInstances, plans.TrimDeadInstances(s.cfg.schema), []any{plans.InstanceDeadKept}},
+	}
+	for _, st := range steps {
+		err := s.timed(ctx, st.op, "", nil, st.sql, st.args, func() error {
+			_, err := s.cfg.pool.Exec(ctx, st.sql, st.args...)
+			return err
+		})
+		if err != nil {
+			s.fail(ctx, report, st.op, "", nil, err)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+	}
 }

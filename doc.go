@@ -44,6 +44,15 @@
 // its connection is run again by another worker, and so may also be one that did finish its work
 // but could not record it: a job can run more than once, and handlers must be safe to repeat.
 //
+// # Instances
+//
+// Each started client keeps a row in the schema's instance registry unless
+// Config.RegisterInstance is false: written at Start, refreshed every Config.InstanceHeartbeat
+// with its pool, workers and Go runtime figures, and marked stopped by Stop. Client.GetInstances
+// lists every instance on the schema, and Instance.Live tells a running one from one that stopped
+// or went quiet after a crash. Client.InstanceID is this client's id; on a pool abay opens, its
+// connections carry it in application_name as "abay:" and the id's first 8 characters.
+//
 // # Scheduling
 //
 // Schedule stores a cron schedule that sends a job to a queue at each occurrence of a 5- or

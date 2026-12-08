@@ -43,8 +43,11 @@
 //     684-740), and compare the job tables' dead rows with the previous pass's to emit
 //     WarningXminHorizon or WarningAutovacuumDisabled (lines 742-1033). With PersistQueueStats,
 //     drop the queue_stats partitions past QueueStatRetentionDays
-//     (plans.DropOldQueueStatsPartitions, lines 325-338). Warning and instance retention (lines
-//     420-424) are not built yet.
+//     (plans.DropOldQueueStatsPartitions, lines 325-338). Then the instance registry, whether or
+//     not this instance registers: delete the rows quiet for plans.InstanceRetentionDays
+//     (plans.DeleteOldInstances) and keep the newest plans.InstanceDeadKept dead rows
+//     (plans.TrimDeadInstances) (#maintainInstances, lines 308-317, 420-422). Warning retention is
+//     not built yet.
 //  7. Reindex (lines 423-426, 1054-1144), last because a rebuild is DDL that can take seconds. A
 //     pass that may rebuild claims version.reindex_on (plans.TrySetReindexTime) once per
 //     ReindexInterval across instances; one that only checks limits itself to once per
@@ -75,6 +78,8 @@
 //     and the pass goes on.
 //   - The queue_stats partition statements run in a transaction with a 30 s lock_timeout, so one
 //     that waits for the lock on queue_stats gives up rather than queueing every insert behind it.
+//   - The two registry statements run on their own: a failed retention delete is reported and the
+//     trim still runs. pg-boss skips the trim.
 //   - A failed REINDEX is reported as an *Error (op "reindex") as well as named in its
 //     WarningIndexBloat. pg-boss only warns. A pass with rebuilds on and no thresholds of its own
 //     keeps Config.Reindex's thresholds, where pg-boss falls back to the defaults.
@@ -200,6 +205,10 @@ type Config struct {
 	// MinInterval and MaxInterval.
 	ReindexInterval time.Duration
 
+	// InstanceID is the registry id of the client the Supervisor runs in. The warnings pg-boss tags
+	// with its instance carry it in their data as "instance". Optional.
+	InstanceID string
+
 	// OnError receives the errors of the background pass, each an *Error, and the errors of
 	// follow-up statements of a manual pass (the hand-back of a claim, a count update). Nil drops
 	// them. A panic in it is recovered.
@@ -273,6 +282,7 @@ type settings struct {
 	noIndexRebuild      bool
 	reindex             ReindexOptions
 	reindexInterval     time.Duration
+	instanceID          string
 	onError             func(error)
 	onWarning           func(kind, msg string, data map[string]any)
 	onExpired           func(queues []string)
@@ -335,6 +345,7 @@ func New(cfg Config) (*Supervisor, error) {
 		noIndexRebuild:      cfg.NoIndexRebuild,
 		reindex:             cfg.Reindex,
 		reindexInterval:     orDefault(cfg.ReindexInterval, DefaultReindexInterval),
+		instanceID:          cfg.InstanceID,
 		onError:             cfg.OnError,
 		onWarning:           cfg.OnWarning,
 		onExpired:           cfg.OnExpired,

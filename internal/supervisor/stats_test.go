@@ -790,7 +790,7 @@ func TestXminHorizonUnreadableSources(t *testing.T) {
 		t.Parallel()
 		e := newEnv(t)
 		e.queue("garbage", abay.QueueOptions{})
-		s, log := e.sup(supervisor.Config{})
+		s, log := e.sup(supervisor.Config{InstanceID: "00000000-0000-4000-8000-0000000000aa"})
 		var reads atomic.Int32
 		supervisor.SetBeforeXmin(s, func([]plans.XminSource) error {
 			reads.Add(1)
@@ -804,6 +804,10 @@ func TestXminHorizonUnreadableSources(t *testing.T) {
 		ws := log.warningsOf(supervisor.WarningXminHorizon)
 		if len(ws) != 1 || !strings.Contains(ws[0].msg, "check is disabled") || ws[0].data["type"] != supervisor.WarningXminHorizon {
 			t.Fatalf("warnings %v", ws)
+		}
+		// boss.ts:1015: tagged with the instance, as pg-boss tags it.
+		if ws[0].data["instance"] != "00000000-0000-4000-8000-0000000000aa" {
+			t.Fatalf("instance %v", ws[0].data["instance"])
 		}
 		// One combined read and one probe per source.
 		if n := reads.Load(); n != int32(1+len(plans.XminSources)) {

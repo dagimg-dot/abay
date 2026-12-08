@@ -30,6 +30,10 @@ const SchemaVersion = schema.Version
 type Client struct {
 	cfg settings
 
+	// instanceID is this client's id in the instance registry, made in New and kept across Stop and
+	// Start.
+	instanceID string
+
 	// components are the background parts of a started client, in start order. They stop in
 	// reverse order. Later milestones append theirs in New.
 	components []component
@@ -53,6 +57,10 @@ type Client struct {
 	// leaders owns the Leaders started by Leader; it is the last component, so Stop stops them
 	// first.
 	leaders *leaderManager
+
+	// registry keeps this client's row in the instance registry. It starts after every component
+	// and stops after them all.
+	registry *registry
 
 	lifeMu   sync.Mutex
 	started  bool
@@ -113,12 +121,25 @@ func New(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{cfg: s}
+	c := &Client{cfg: s, instanceID: newID()}
+	// index.ts:102-111: name the connections after the instance, so pg_stat_activity joins to its
+	// registry row. Only on a pool abay opens, and never over a name the connection settings chose
+	// (the connection string or PGAPPNAME).
+	if s.registerInstance && s.poolConfig != nil {
+		cc := s.poolConfig.ConnConfig
+		if cc.RuntimeParams == nil {
+			cc.RuntimeParams = map[string]string{}
+		}
+		if _, named := cc.RuntimeParams["application_name"]; !named {
+			cc.RuntimeParams["application_name"] = "abay:" + c.instanceID[:8]
+		}
+	}
 	c.workers = newWorkerManager(c)
 	c.supervisor = &superviseComponent{}
 	c.flows = &flowComponent{}
 	c.scheduler = &scheduleComponent{}
 	c.leaders = &leaderManager{c: c}
+	c.registry = &registry{}
 	// Components stop in reverse order: leaders, scheduler, workers, flow resolver, supervisor,
 	// listener, queue cache. Every one of them stops before shutdown closes the pool.
 	//
@@ -147,6 +168,9 @@ func New(cfg Config) (*Client, error) {
 	// only after every component has stopped: its Stop cancels a pass in flight, whose last
 	// statements (the hand-back of unfinished maintenance claims) still need the pool. The listener
 	// only wakes workers, so it can go after both.
+	//
+	// The instance registry is not in this list: startOnce starts it after them all and puts it
+	// first in the running list, so it stops after them all and marks the row stopped last.
 	c.components = []component{
 		&loop{name: "queue cache", interval: s.queueCacheInterval, run: (*Client).refreshQueueCache},
 		&notifier{},
@@ -213,7 +237,7 @@ func (c *Client) Start(ctx context.Context) error {
 func (c *Client) startAttempts(ctx context.Context, call *startCall) error {
 	attempts := c.cfg.startAttempts
 	for attempt := 1; ; attempt++ {
-		err := c.startOnce(ctx)
+		err := c.startOnce(ctx, attempt)
 		if err == nil {
 			return nil
 		}
@@ -241,9 +265,9 @@ func (c *Client) startAttempts(ctx context.Context, call *startCall) error {
 	}
 }
 
-// startOnce is one start attempt. It either leaves a fully started runtime in c.rt or cleans up
-// everything it opened.
-func (c *Client) startOnce(ctx context.Context) (err error) {
+// startOnce is one start attempt, the attempt-th of this Start. It either leaves a fully started
+// runtime in c.rt or cleans up everything it opened.
+func (c *Client) startOnce(ctx context.Context, attempt int) (err error) {
 	rt := &runtime{pool: c.cfg.pool, queues: newQueueCache(), fetchers: newFetchers()}
 	if rt.pool == nil {
 		rt.pool, err = pgxpool.NewWithConfig(ctx, c.cfg.poolConfig.Copy())
@@ -284,6 +308,15 @@ func (c *Client) startOnce(ctx context.Context) (err error) {
 		}
 		rt.running = append(rt.running, comp)
 	}
+
+	// index.ts:295, 404-415: the registry registers once everything else runs, and stops after
+	// everything else has, so a graceful Stop reads as live until its workers have drained. Its
+	// start never fails: a failed registration is reported and the next heartbeat registers again.
+	c.registry.attempt = attempt
+	if err := c.registry.start(c, rt); err != nil {
+		return err
+	}
+	rt.running = append([]component{c.registry}, rt.running...)
 
 	c.rt.Store(rt)
 	return nil

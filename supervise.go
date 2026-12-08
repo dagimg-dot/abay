@@ -230,6 +230,7 @@ func (s *superviseComponent) start(c *Client, rt *runtime) error {
 		NoIndexRebuild:         !c.cfg.reindex,
 		Reindex:                c.cfg.reindexOptions.internal(),
 		ReindexInterval:        c.cfg.reindexInterval,
+		InstanceID:             c.instanceID,
 		OnError: func(err error) {
 			if se := (*supervisor.Error)(nil); errors.As(err, &se) {
 				c.reportError(superviseOpError(se))

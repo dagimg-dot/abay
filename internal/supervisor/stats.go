@@ -34,8 +34,10 @@ const (
 	// "holder", "holderClass", "holderPid", "holderApplicationName", "holderUserName",
 	// "holderState", "holderTransactionSeconds", "self", "opaqueBackends", "transactions", "table",
 	// "liveTuples", "deadTuples", "budget", "vacuumAgeSeconds", "tables",
-	// "oldestTransactionSeconds" and "unreadableSources". It is also emitted once, with "type" and
-	// "error", when this role can read none of the horizon sources.
+	// "oldestTransactionSeconds" and "unreadableSources". "self" is true when the holder is this
+	// connection's application_name, or both carry the "abay:" names of registered instances. It is
+	// also emitted once, with "type", "instance" (Config.InstanceID) and "error", when this role can
+	// read none of the horizon sources.
 	WarningXminHorizon = "xmin_horizon"
 	// WarningAutovacuumDisabled is emitted when a job table with autovacuum_enabled = false is over
 	// its autovacuum budget and its dead rows grew with no vacuum between two passes. Data holds
@@ -605,7 +607,7 @@ func (s *Supervisor) warnXminHorizon(ctx context.Context, stuck []tableGarbage, 
 		data["holderState"] = backend["state"]
 		data["holderTransactionSeconds"] = backend["xactSeconds"]
 		app, _ := backend["applicationName"].(string)
-		data["self"] = app != "" && app == row.self
+		data["self"] = isAbayHolder(app, row.self)
 	}
 	s.warn(WarningXminHorizon,
 		fmt.Sprintf("%s: %s, holding it %d transactions back. %s has %d dead rows that a vacuum %s ago could not reclaim (Postgres vacuums this table at %s).%s",
@@ -652,7 +654,7 @@ func (s *Supervisor) readXminHorizon(ctx context.Context, lastVacuum time.Time, 
 	if len(readable) == 0 {
 		s.warn(WarningXminHorizon,
 			"Unable to read the transaction horizon; the xmin_horizon check is disabled for this instance.",
-			map[string]any{"type": WarningXminHorizon, "error": err.Error()})
+			map[string]any{"type": WarningXminHorizon, "instance": s.cfg.instanceID, "error": err.Error()})
 	}
 	return xminRow{}, nil, false
 }
@@ -737,11 +739,25 @@ func attributeXmin(row xminRow) (plans.XminSource, int64, bool) {
 	return worst, age, found
 }
 
+// isAbayName reports whether an application_name is one abay gives the pools it opens for a
+// registered instance: "abay:" and the start of the instance id (isPgBossName, boss.ts:75-79).
+// abay names no pool of an instance that does not register, so it has no bare "abay" form.
+func isAbayName(name string) bool { return strings.HasPrefix(name, "abay:") }
+
+// isAbayHolder reports whether a backend's application_name says it is abay, as this connection is:
+// the same name, or both one of abay's own names (isPgBossHolder, boss.ts:81-89). Another abay
+// instance pinning the horizon takes the same fix as this one doing it.
+func isAbayHolder(app, self string) bool {
+	if app == "" {
+		return false
+	}
+	return app == self || isAbayName(app) && isAbayName(self)
+}
+
 // describeXminHolder names the holder as specifically as the catalog allowed (describeXminHolder,
-// boss.ts:94-127): the holder class, or for a backend who it is, where, and for how long.
-// pg-boss also recognises its own pool names; abay sets no application_name of its own, so a
-// backend is this application's own connection when its application_name equals this
-// connection's, and another application otherwise.
+// boss.ts:90-127): the holder class, or for a backend who it is, where, and for how long. A backend
+// is this application's own connection when its application_name equals this connection's, another
+// abay instance's when both carry abay's registry names, and another application otherwise.
 func describeXminHolder(source plans.XminSource, row xminRow) string {
 	if source != plans.XminBackends || row.holder == nil {
 		return xminHolders[source]
@@ -768,6 +784,8 @@ func describeXminHolder(source plans.XminSource, row xminRow) string {
 		who = "a backend with no application_name"
 	case app == row.self:
 		who = "this application's own connection"
+	case isAbayHolder(app, row.self):
+		who = "another abay instance's connection"
 	}
 	return fmt.Sprintf("%s (%s) has held a transaction open %s", who, strings.Join(where, ", "), open)
 }

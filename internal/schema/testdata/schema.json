@@ -125,6 +125,13 @@
       },
       {
         "table": "instance",
+        "column": "go_version",
+        "type": "text",
+        "notNull": true,
+        "default": null
+      },
+      {
+        "table": "instance",
         "column": "heartbeat_on",
         "type": "timestamp with time zone",
         "notNull": true,
@@ -170,13 +177,6 @@
         "column": "name",
         "type": "text",
         "notNull": false,
-        "default": null
-      },
-      {
-        "table": "instance",
-        "column": "node_version",
-        "type": "text",
-        "notNull": true,
         "default": null
       },
       {

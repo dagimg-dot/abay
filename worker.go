@@ -59,8 +59,8 @@ var (
 const (
 	// WarningHandlerOverrun is emitted when a handler is still running after its timeout: its jobs
 	// were failed and its context cancelled, and the worker fetches nothing until it returns or the
-	// worker is stopped (pg-boss handler_overrun, #555). Data holds "queue", "worker", "jobs"
-	// ([]string) and "expireInSeconds".
+	// worker is stopped (pg-boss handler_overrun, #555). Data holds "instance" (Client.InstanceID),
+	// "queue", "worker", "jobs" ([]string) and "expireInSeconds".
 	WarningHandlerOverrun = "handler_overrun"
 
 	// WarningJobNotSettled is emitted when a worker's Complete or Fail settled fewer jobs than it
@@ -73,7 +73,8 @@ const (
 	WarningWorkerQueueDeleted = "worker_queue_deleted"
 
 	// WarningListenNotifyUnavailable is emitted when the LISTEN connection cannot be established or
-	// was lost. Workers poll at their PollingInterval until it is back. Data holds "error".
+	// was lost. Workers poll at their PollingInterval until it is back. Data holds "instance"
+	// (Client.InstanceID) and "error".
 	WarningListenNotifyUnavailable = "listen_notify_unavailable"
 )
 
@@ -271,7 +272,7 @@ func (c *Client) work(ctx context.Context, queue string, handler WorkHandler, op
 	if _, err := c.resolveQueue(ctx, rt, queue); err != nil {
 		return "", err
 	}
-	return c.workers.add(rt, queue, spec, handler)
+	return c.workers.add(rt, queue, spec, opts, handler)
 }
 
 // OffWork stops workers and waits for their in-flight batches to be settled. queueOrID is a queue

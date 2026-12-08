@@ -725,7 +725,23 @@ for _, s := range series {
 
 `From`, `To` and `Limit` (default 1000) bound the snapshots. `Bucket` (a whole number of seconds) or `MaxDataPoints` downsamples them into buckets aligned to the Unix epoch, with counts collapsed by `Aggregate` and deltas summed. A window ends 10 seconds behind its count, so a job committed a little late still lands in it, and a job committed later than that is added to its snapshot by a later count for up to an hour (or the queue's `DeleteAfter` or `Retention`, if shorter): recent snapshots can rise, never fall. Rates are delta over `DeltaSeconds`, since counts are not evenly spaced. The throughput fields are nil wherever no count measured them, including every result while the option is off on the calling client. `abay.Percentile` and `abay.AddBins` read a percentile over several snapshots or queues. Turn the option on for the instances that supervise and for the ones that read the history. The throughput part of a count costs more than the rest: on the test database, a count of two queues with 101,000 jobs took 38 ms with it and 11 ms without, when every job fell in the window.
 
-**Monitoring.** Use `GetQueueStats` or `GetQueue` for counts, `FindJobs`, `GetJob`, or SQL on the job table to inspect jobs, and `OnError` and `OnWarning` to see background trouble.
+**Instances.** Each started client records itself in the schema's instance registry: a row written at `Start`, refreshed every `InstanceHeartbeat` (default 30s), and marked stopped by `Stop`. The row says who the client is (`InstanceName`, host, pid, abay and Go versions), what it runs (`Supervise`, `Schedule` and the rest of its settings, and one entry per `Work` call with the jobs in hand and when it last fetched), its pool counts and its Go runtime figures (CPU, resident and heap memory, goroutines, scheduling latency). `GetInstances` lists every instance on the schema, oldest first:
+
+```go
+instances, err := abayClient.GetInstances(ctx, abay.GetInstancesOptions{})
+if err != nil {
+	return err
+}
+for _, in := range instances {
+	if in.Live {
+		fmt.Println(in.Name, in.Host, in.PID, len(in.Workers), "work calls, last heard", in.HeartbeatOn)
+	}
+}
+```
+
+A crashed process never marks its row stopped: `Live` turns false once it has missed three heartbeats, and `CrashRestarts` counts the lives in a row on the same name and host that ended that way. Call `Stop` on `SIGTERM` so a deploy reads as stopped rather than crashed. The supervise pass deletes rows whose heartbeat has not moved for 7 days and keeps the 1,000 newest dead rows; a registering client keeps the 20 newest dead rows of its name (of its host when it has no name). On a pool abay opens, its connections carry `application_name` `abay:` and the first 8 characters of `abayClient.InstanceID()`, so `pg_stat_activity` joins to the row, unless the connection string or `PGAPPNAME` names them. A `Pool` you pass keeps its own name. Set `RegisterInstance: abay.Ptr(false)` for short-lived processes. On the test database a heartbeat takes 0.1 to 0.3 ms and listing 1,000 instances 18 to 30 ms.
+
+**Monitoring.** Use `GetQueueStats` or `GetQueue` for counts, `GetInstances` for the running clients, `FindJobs`, `GetJob`, or SQL on the job table to inspect jobs, and `OnError` and `OnWarning` to see background trouble.
 
 ## Configuration reference
 
@@ -760,6 +776,9 @@ Exactly one of `ConnString` and `Pool` must be set. Every other field is optiona
 | `StartAttempts` | `int` | 1 | How many times `Start` tries before returning the last error, waiting 1s, doubling to at most 30s, between attempts. |
 | `ListenNotify` | `*bool` | true | Keeps a dedicated LISTEN connection so a NOTIFY on a queue with `Notify` wakes this process's workers. |
 | `StopTimeout` | `time.Duration` | 30s | How long `Stop` lets running handlers finish before failing their jobs. 1s to 24h. |
+| `RegisterInstance` | `*bool` | true | Records this client in the instance registry that `GetInstances` reads. When abay opens the pool and the connection settings name no `application_name`, its connections are named `abay:` and the start of `InstanceID()`. Turn it off for short-lived processes. |
+| `InstanceName` | `string` | none | Labels this client in the registry, such as `api`. Need not be unique. Instances with the same name share the pruning of their dead rows and the crash restart count. |
+| `InstanceHeartbeat` | `time.Duration` | 30s | How often the registry row is refreshed. The instance reads as dead after three missed heartbeats. Whole seconds, 1s to 1h. |
 | `OnError` | `func(error)` | nil | Receives errors from background work as `*abay.OpError`. Errors from method calls are returned instead. |
 | `OnWarning` | `func(Warning)` | nil | Receives warnings (`abay.Warning`). |
 
@@ -791,7 +810,7 @@ A handler's context is cancelled with one of these causes, read with `context.Ca
 
 `abay.IsTransient(err)` reports whether an error is a failure that clears up on its own: a lost or refused connection, a server shutdown, a deadlock or a serialization failure. Retrying the same call later is reasonable for those. Background errors reach `OnError` as `*abay.OpError`, which names the operation and the queue and has a `Transient` field; no background loop stops on an error.
 
-Warnings reach `OnWarning` as `abay.Warning` with a `Type`, a message and data. The types are the `Warning*` constants: `WarningStartRetry`, `WarningJobIndexes`, `WarningSlowQuery`, `WarningClockSkew`, `WarningInvalidSchedule`, `WarningHandlerOverrun`, `WarningJobNotSettled`, `WarningWorkerQueueDeleted`, `WarningListenNotifyUnavailable`, and the supervisor's warnings below.
+Warnings reach `OnWarning` as `abay.Warning` with a `Type`, a message and data. The types are the `Warning*` constants: `WarningStartRetry`, `WarningJobIndexes`, `WarningSlowQuery`, `WarningClockSkew`, `WarningInvalidSchedule`, `WarningHandlerOverrun`, `WarningJobNotSettled`, `WarningWorkerQueueDeleted`, `WarningListenNotifyUnavailable`, and the supervisor's warnings below. The data of `WarningHandlerOverrun`, `WarningListenNotifyUnavailable` and the `WarningXminHorizon` that says the check is disabled carry `instance`, the client's `InstanceID()`, as pg-boss's do. In `WarningXminHorizon`, `self` is true when the holder is this client's own connection or another registered abay instance's.
 
 | Warning | When | How often |
 |---|---|---|

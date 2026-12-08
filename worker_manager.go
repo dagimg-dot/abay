@@ -222,7 +222,7 @@ func (m *workerManager) current() *workerGen {
 }
 
 // add starts spec.concurrency workers on queue and returns the id they share.
-func (m *workerManager) add(rt *runtime, queue string, spec workSpec, handler WorkHandler) (string, error) {
+func (m *workerManager) add(rt *runtime, queue string, spec workSpec, opts WorkOptions, handler WorkHandler) (string, error) {
 	g := m.current()
 	if g == nil || g.rt != rt {
 		return "", ErrNotStarted
@@ -252,6 +252,7 @@ func (m *workerManager) add(rt *runtime, queue string, spec workSpec, handler Wo
 			gen:     g,
 			spec:    spec,
 			handler: handler,
+			opts:    opts,
 			local:   local,
 			wake:    make(chan struct{}, 1),
 			hint:    make(chan struct{}, 1),
@@ -443,7 +444,7 @@ func (n *notifier) start(c *Client, rt *runtime) error {
 			c.warn(Warning{
 				Type:    WarningListenNotifyUnavailable,
 				Message: fmt.Sprintf("%s: %v", msg, err),
-				Data:    map[string]any{"type": WarningListenNotifyUnavailable, "error": err.Error()},
+				Data:    map[string]any{"type": WarningListenNotifyUnavailable, "instance": c.instanceID, "error": err.Error()},
 			})
 		},
 	})

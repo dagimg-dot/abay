@@ -270,7 +270,7 @@ func TestWorkOverrun(t *testing.T) {
 		t.Fatalf("%d handlers ran at once in one worker", maxRunning.Load())
 	}
 	w := e.rec.warningsOf(WarningHandlerOverrun)[0]
-	if w.Data["queue"] != "q" || w.Data["expireInSeconds"] != 1 {
+	if w.Data["queue"] != "q" || w.Data["expireInSeconds"] != 1 || w.Data["instance"] != e.c.InstanceID() {
 		t.Fatalf("overrun warning data %v", w.Data)
 	}
 }
@@ -1037,13 +1037,14 @@ func TestNextDueDelay(t *testing.T) {
 	}
 }
 
-// workerGoroutines lists the goroutines running worker, heartbeat or listener code.
+// workerGoroutines lists the goroutines running worker, heartbeat, listener or instance registry
+// code.
 func workerGoroutines() []string {
 	buf := make([]byte, 1<<20)
 	buf = buf[:goruntime.Stack(buf, true)]
 	var out []string
 	for _, g := range strings.Split(string(buf), "\n\n") {
-		for _, marker := range []string{"abay.(*worker)", "abay.(*workerManager)", "abay.(*batch)", "listener.(*Listener)"} {
+		for _, marker := range []string{"abay.(*worker)", "abay.(*workerManager)", "abay.(*batch)", "listener.(*Listener)", "abay.(*registration)"} {
 			if strings.Contains(g, marker) {
 				out = append(out, g)
 				break
@@ -1053,12 +1054,14 @@ func workerGoroutines() []string {
 	return out
 }
 
-// After Stop no worker, heartbeat, handler or listener goroutine is left. Not parallel, so
-// no other test's workers are running.
+// After Stop no worker, heartbeat, handler, listener or registry goroutine is left. Not parallel,
+// so no other test's workers are running.
 func TestWorkNoGoroutineLeak(t *testing.T) {
 	e := newWorkEnv(t, func(cfg *Config) {
 		cfg.ListenNotify = nil
 		cfg.StopTimeout = time.Second
+		cfg.RegisterInstance = Ptr(true)
+		cfg.InstanceHeartbeat = time.Second
 	})
 	mustCreate(t, e.c, "q", QueueOptions{Heartbeat: 10 * time.Second, Notify: true})
 	if _, err := e.c.Insert(bg, "q", make([]JobInsert, 30), InsertOptions{}); err != nil {

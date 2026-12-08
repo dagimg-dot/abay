@@ -26,6 +26,8 @@ const (
 	OpInsertStats     = opInsertStats
 	OpTrueUpStats     = opTrueUpStats
 	OpStatsRetention  = opStatsRetention
+	OpDeleteInstances = opDeleteInstances
+	OpTrimInstances   = opTrimInstances
 
 	OpReindexClaim     = opReindexClaim
 	OpIndexBloat       = opIndexBloat
@@ -64,3 +66,10 @@ func SetAfterCacheStats(s *Supervisor, fn func(written []string)) { s.afterCache
 // SetExecDDL replaces how the reindex step runs its DDL (the drops of leftover stubs and the
 // REINDEX statements). The hook runs after the SetBeforeStatement hook. Set it before the first pass.
 func SetExecDDL(s *Supervisor, fn func(ctx context.Context, sql string) error) { s.execDDL = fn }
+
+// DescribeXminHolder exposes describeXminHolder for a backend holder with this application_name,
+// seen from a connection named self, and whether the warning would mark it as abay's own.
+func DescribeXminHolder(app, self string) (string, bool) {
+	row := xminRow{holder: map[string]any{"applicationName": app, "pid": int64(7), "xactSeconds": int64(3)}, self: self}
+	return describeXminHolder(plans.XminBackends, row), isAbayHolder(app, self)
+}

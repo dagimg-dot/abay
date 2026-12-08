@@ -51,7 +51,7 @@ type Config struct {
 	AllowSchemaCaseVariant bool
 
 	// Supervise runs the background supervisor (queue statistics, expiry, heartbeat failure,
-	// retention, index rebuilds) in this process. Default true. Instances coordinate through claims in the
+	// retention of jobs and of the instance registry, index rebuilds) in this process. Default true. Instances coordinate through claims in the
 	// database, so it is safe to leave on everywhere; turn it off on instances that should not do
 	// this work.
 	Supervise *bool
@@ -164,6 +164,24 @@ type Config struct {
 	// and cancels their contexts. Default 30s (DefaultStopTimeout); 1s to 24h.
 	StopTimeout time.Duration
 
+	// RegisterInstance records this client in the schema's instance registry, which
+	// Client.GetInstances reads: a row written at Start, refreshed every InstanceHeartbeat and marked
+	// stopped by Stop. Default true (pg-boss's registerInstance). When abay opens its own pool from
+	// ConnString and the connection settings name no application_name, its connections are named
+	// "abay:" and the first 8 characters of InstanceID, so pg_stat_activity joins to the row. Turn it
+	// off for short-lived processes, whose frequent rows would read as crashes.
+	RegisterInstance *bool
+
+	// InstanceName labels this client in the registry, for example "api" or "billing-worker". It
+	// need not be unique. Instances with the same name share the pruning of their dead rows and the
+	// crash restart count; without a name, the host does. Default none.
+	InstanceName string
+
+	// InstanceHeartbeat is how often the registry row is refreshed. The instance reads as dead once
+	// it has missed three heartbeats. Default 30s (DefaultInstanceHeartbeat); whole seconds, 1s to
+	// 1h. pg-boss calls it instanceHeartbeatSeconds.
+	InstanceHeartbeat time.Duration
+
 	// OnError receives errors from background work, such as a failed queue cache refresh. Errors
 	// from direct method calls are returned instead. Nil discards them. A panic in the hook is
 	// recovered.
@@ -188,6 +206,11 @@ const (
 	DefaultQueueStatRetentionDays = supervisor.DefaultQueueStatRetentionDays
 	// DefaultReindexInterval is Config.ReindexInterval's default.
 	DefaultReindexInterval = supervisor.DefaultReindexInterval
+	// DefaultInstanceHeartbeat is Config.InstanceHeartbeat's default (attorney.ts:567).
+	DefaultInstanceHeartbeat = 30 * time.Second
+
+	minInstanceHeartbeat = time.Second
+	maxInstanceHeartbeat = time.Hour
 
 	minSlowQueryWarning = supervisor.MinInterval
 
@@ -232,6 +255,9 @@ type settings struct {
 	startAttempts          int
 	listenNotify           bool
 	stopTimeout            time.Duration
+	registerInstance       bool
+	instanceName           string
+	instanceHeartbeat      time.Duration
 	onError                func(error)
 	onWarning              func(Warning)
 }
@@ -272,6 +298,8 @@ func (cfg Config) resolve() (settings, error) {
 		persistQueueStats:      cfg.PersistQueueStats,
 		reindex:                boolOr(cfg.Reindex, true),
 		reindexOptions:         cfg.ReindexOptions,
+		registerInstance:       boolOr(cfg.RegisterInstance, true),
+		instanceName:           cfg.InstanceName,
 		onError:                cfg.OnError,
 		onWarning:              cfg.OnWarning,
 	}
@@ -361,6 +389,13 @@ func (cfg Config) resolve() (settings, error) {
 	}
 	if s.stopTimeout, err = interval("StopTimeout", cfg.StopTimeout, DefaultStopTimeout, MinStopTimeout, maxInterval); err != nil {
 		errs = append(errs, err)
+	}
+	// attorney.ts:557-568: an integer number of seconds from 1 to 3600. An empty InstanceName is no
+	// name, where pg-boss rejects an empty string.
+	if s.instanceHeartbeat, err = interval("InstanceHeartbeat", cfg.InstanceHeartbeat, DefaultInstanceHeartbeat, minInstanceHeartbeat, maxInstanceHeartbeat); err != nil {
+		errs = append(errs, err)
+	} else if s.instanceHeartbeat%time.Second != 0 {
+		errs = append(errs, fmt.Errorf("%w: InstanceHeartbeat must be a whole number of seconds, got %s", ErrInvalidConfig, s.instanceHeartbeat))
 	}
 	switch {
 	case s.startAttempts == 0:

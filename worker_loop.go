@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dagimg-dot/abay/internal/pgdb"
@@ -45,6 +46,19 @@ type worker struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	done     chan struct{}
+
+	// opts are the options of the Work call, and stats what the worker did last, both for the
+	// instance registry's heartbeat.
+	opts  WorkOptions
+	stats workerStats
+}
+
+// workerStats is what the registry records of a worker (pg-boss worker.ts toWipData): the jobs in
+// hand and when it last fetched, finished a batch and failed a fetch, as Unix nanoseconds, 0 for
+// never. The worker writes them and the registry reads them, so they are atomic.
+type workerStats struct {
+	active                        atomic.Int64
+	fetchedOn, endedOn, erroredOn atomic.Int64
 }
 
 // notify is a non-blocking wake-up.
@@ -115,6 +129,7 @@ func (w *worker) run() {
 		w.clearWakeups()
 		jobs, err := w.fetch()
 		if err != nil {
+			w.stats.erroredOn.Store(time.Now().UnixNano())
 			if w.fetchFailed(err) {
 				return
 			}
@@ -123,8 +138,10 @@ func (w *worker) run() {
 			continue
 		}
 		failures = 0
+		w.stats.fetchedOn.Store(time.Now().UnixNano())
 		handled := jobs
 		if len(jobs) > 0 {
+			w.stats.active.Store(int64(len(jobs)))
 			if w.gen.graceExpired() {
 				// The claim landed after Stop's grace ended (pg-boss #951): fail it rather than leave
 				// it active until it expires.
@@ -142,6 +159,8 @@ func (w *worker) run() {
 				// group no longer (abay addition).
 				w.m.notifyID(w.workID)
 			}
+			w.stats.active.Store(0)
+			w.stats.endedOn.Store(time.Now().UnixNano())
 		}
 		if w.stopping() {
 			return
@@ -546,13 +565,16 @@ func (w *worker) process(jobs []*Job) {
 	// fetches nothing until it returns, so LocalConcurrency stays a bound on running handlers and the
 	// worker does not fetch the retry of the job it is still running. Stopping the worker ends the
 	// wait.
+	// Its jobs were failed, and a retry may already be another worker's, so the registry counts
+	// none of them as this worker's (manager.ts #awaitHandlerOverrun).
+	w.stats.active.Store(0)
 	ids := jobIDList(jobs)
 	w.c.warn(Warning{
 		Type: WarningHandlerOverrun,
 		Message: fmt.Sprintf("a handler on queue %s is still running after exceeding %s. Its jobs were failed and its "+
 			"context cancelled, and this worker fetches nothing until it returns. Return when ctx is done.", w.queue, timeout),
 		Data: map[string]any{
-			"type": WarningHandlerOverrun, "queue": w.queue, "worker": w.id, "jobs": ids,
+			"type": WarningHandlerOverrun, "instance": w.c.instanceID, "queue": w.queue, "worker": w.id, "jobs": ids,
 			"expireInSeconds": int(timeout / time.Second),
 		},
 	})
