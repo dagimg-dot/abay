@@ -246,9 +246,6 @@ func (w *stressWorld) check() {
 		}
 		rec.mu.Unlock()
 	}
-	for _, id := range w.ledger.flowMissing {
-		c.fail("flow refused an existing parent", "Flow said parent %s does not exist; the test never deleted it", id)
-	}
 	for _, id := range w.ledger.rolledBack {
 		if _, ok := finals[id]; ok {
 			c.fail("rolled back job exists", "job %s was sent in a transaction that rolled back", id)
@@ -272,6 +269,15 @@ func (w *stressWorld) check() {
 				c.fail("job lost", "job %s of %s is gone, and nothing deleted it", id, rec.queue)
 			}
 		}
+	}
+
+	for _, id := range w.ledger.flowMissing {
+		// A manual fetcher may have deleted the parent by hand, which is a fair refusal.
+		if c.manualDeleted(id) {
+			w.counts["flow_parent_gone"]++
+			continue
+		}
+		c.fail("flow refused an existing parent", "Flow said parent %s does not exist; the test never deleted it\n%s", id, c.timeline(id))
 	}
 
 	cats := make([]string, 0, len(c.failures))
@@ -760,7 +766,7 @@ func (c *stressCheck) checkRuns(claims []*stressClaim) {
 			// out of the batch, so no handler sees it.
 			w.counts["settled_before_give_back"]++
 		case len(kept) == 1 && len(rs) != 1:
-			c.fail("claim", "%s job %s attempt %d was claimed (ended by %s) and reached %d handlers", cls[0].queue, k.id, k.attempt, kept[0].endKind, len(rs))
+			c.fail("claim", "%s job %s attempt %d was claimed (ended by %s) and reached %d handlers\n%s", cls[0].queue, k.id, k.attempt, kept[0].endKind, len(rs), c.timeline(k.id))
 		case len(kept) == 0 && len(rs) > 0:
 			c.fail("claim", "%s job %s attempt %d was given back and still reached a handler (%s)", cls[0].queue, k.id, k.attempt, rs[0].tag)
 		case len(kept) == 1:
@@ -951,14 +957,21 @@ func (c *stressCheck) manualSettled(cl *stressClaim, kind string) bool {
 	return false
 }
 
-// settledBeforeGiveBack says a claim on a queue with group concurrency was ended by a producer's
-// by-id operation, which can land between the claim and the give-back.
+// settledBeforeGiveBack says a claim on a queue with group concurrency was ended before its
+// give-back, which then left it alone: by a producer's by-id operation, or by expiry when the
+// give-back was held up past the job's expiry (waiting for a pool connection on a loaded runner).
 func (c *stressCheck) settledBeforeGiveBack(cl *stressClaim) bool {
 	if c.w.cfg.queue(cl.queue).groupMode == stressGroupsNone {
 		return false
 	}
 	switch cl.endKind {
-	case "cancel", "complete", "fail", "delete":
+	case "fail":
+		if cl.end != nil && strings.Contains(cl.end.row.output, "job timed out") {
+			c.w.counts["expired_before_give_back"]++
+			return true
+		}
+		return c.w.ledger.hadOp(cl.id, cl.endKind)
+	case "cancel", "complete", "delete":
 		return c.w.ledger.hadOp(cl.id, cl.endKind)
 	}
 	return false
