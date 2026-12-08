@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dagimg-dot/abay/internal/resolver"
@@ -175,6 +176,16 @@ type Config struct {
 	// (pg-boss's useListenNotify defaults to false). Polling alone stays correct without it.
 	ListenNotify *bool
 
+	// ListenConnString is a PostgreSQL connection string for the LISTEN connection alone, in any
+	// form pgx.ParseConfig accepts. Default empty: the LISTEN connection uses the pool's connection
+	// settings. Set it when the pool goes through a pooler that does not keep a session on one
+	// server connection, such as PgBouncer in transaction mode, and point it at the same database
+	// directly or through a session-mode pool. Without it, LISTEN through such a pooler receives no
+	// notifications. When the string names no application_name, the connection takes the pool's.
+	// Ignored when ListenNotify is false. abay addition: pg-boss reaches the same through a db
+	// adapter whose listen method opens its own connection.
+	ListenConnString string
+
 	// StopTimeout is how long Stop lets in-flight worker handlers finish before it fails their jobs
 	// and cancels their contexts. Default 30s (DefaultStopTimeout); 1s to 24h.
 	StopTimeout time.Duration
@@ -274,6 +285,7 @@ type settings struct {
 	flowInterval           time.Duration
 	startAttempts          int
 	listenNotify           bool
+	listenConnConfig       *pgx.ConnConfig // nil without Config.ListenConnString
 	stopTimeout            time.Duration
 	registerInstance       bool
 	instanceName           string
@@ -336,6 +348,14 @@ func (cfg Config) resolve() (settings, error) {
 			return s, fmt.Errorf("%w: ConnString: %w", ErrInvalidConfig, err)
 		}
 		s.poolConfig = pc
+	}
+
+	if cfg.ListenConnString != "" {
+		cc, err := pgx.ParseConfig(cfg.ListenConnString)
+		if err != nil {
+			return s, fmt.Errorf("%w: ListenConnString: %w", ErrInvalidConfig, err)
+		}
+		s.listenConnConfig = cc
 	}
 
 	if s.schema == "" {

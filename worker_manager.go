@@ -425,8 +425,12 @@ func (n *notifier) start(c *Client, rt *runtime) error {
 	if !c.cfg.listenNotify {
 		return nil
 	}
+	cc := c.cfg.listenConnConfig
+	if cc == nil {
+		cc = rt.pool.Config().ConnConfig
+	}
 	l, err := listener.New(listener.Config{
-		ConnConfig: rt.pool.Config().ConnConfig,
+		ConnConfig: cc,
 		Schema:     c.cfg.schema,
 		OnNotify:   m.wakeQueue,
 		OnSchedule: c.scheduler.reload,

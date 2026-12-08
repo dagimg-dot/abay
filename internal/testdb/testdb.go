@@ -1,6 +1,8 @@
 // Package testdb gives integration tests a real PostgreSQL database and a throwaway schema.
 //
-// Tests connect to ABAY_TEST_DATABASE_URL, or to DefaultURL when it is unset. Each call to Schema
+// Tests connect to ABAY_TEST_DATABASE_URL, or to DefaultURL when it is unset. Their LISTEN
+// connections use ABAY_TEST_LISTEN_URL instead when it is set, so the suite can run through a pooler
+// that cannot hold LISTEN, such as PgBouncer in transaction mode. Each call to Schema
 // returns a fresh random schema name and drops that schema with CASCADE when the test ends, so
 // tests can run in parallel and leave nothing behind. When the database cannot be reached the test
 // is skipped with a message saying where it looked.
@@ -23,6 +25,24 @@ const DefaultURL = "postgres://abay:abay@127.0.0.1:5466/abay?sslmode=disable"
 
 // EnvURL names the environment variable that overrides DefaultURL.
 const EnvURL = "ABAY_TEST_DATABASE_URL"
+
+// EnvListenURL names the environment variable that, when set, points the tests' LISTEN connections
+// at a database URL other than URL's: the same database reached directly, while URL goes through a
+// pooler.
+const EnvListenURL = "ABAY_TEST_LISTEN_URL"
+
+// ListenURL returns ABAY_TEST_LISTEN_URL, or "" when it is unset. Tests pass it as
+// Config.ListenConnString, which keeps the default path when it is empty.
+func ListenURL() string { return os.Getenv(EnvListenURL) }
+
+// ListenOrURL returns ListenURL when it is set, else URL. Tests open their own LISTEN connections
+// from it.
+func ListenOrURL() string {
+	if u := ListenURL(); u != "" {
+		return u
+	}
+	return URL()
+}
 
 // URL returns the connection string tests use.
 func URL() string {

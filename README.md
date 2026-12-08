@@ -712,9 +712,7 @@ A retry with a delay sends no NOTIFY, because nothing can run yet: a worker woke
 
 **Several instances.** Every instance may run supervision and scheduling. They coordinate through claims in the database (a conditional update on a timestamp column), so no job is failed or deleted twice and each schedule occurrence is sent once. You can turn either off on some instances, for example short-lived ones, with `Supervise: abay.Ptr(false)` or `Schedule: abay.Ptr(false)`.
 
-**Connections.** With `ListenNotify` on (the default), each started client holds one dedicated connection for LISTEN, opened outside the pool from the same connection settings. It checks every 10 seconds that it is still listening, and reconnects with backoff when it is not. Turn it off with `ListenNotify: abay.Ptr(false)`; workers then rely on local sends, timers and polling.
-
-**PgBouncer.** In transaction pooling mode, PgBouncer does not keep a session on one server connection, so LISTEN does not stay registered. The listener's check then fails, abay emits `WarningListenNotifyUnavailable` and reconnects, and notifications are not delivered reliably. Set `ListenNotify: abay.Ptr(false)` for a client connected through such a pooler. Apart from LISTEN, abay keeps no session state: its advisory locks and `SET LOCAL` settings are transaction-scoped, and it sends no multi-statement strings. abay has not been tested behind PgBouncer. Configure pgx's statement handling for your PgBouncer version as for any pgx program (for example `default_query_exec_mode` in the connection string).
+**Connections.** With `ListenNotify` on (the default), each started client holds one dedicated connection for LISTEN, opened outside the pool from the same connection settings, or from `ListenConnString` when it is set. It checks every 10 seconds that it is still listening, and reconnects with backoff when it is not. Turn it off with `ListenNotify: abay.Ptr(false)`; workers then rely on local sends, timers and polling.
 
 **Schema and versions.** `Config.Schema` names the schema (default `abay`). At `Start`:
 
@@ -831,6 +829,7 @@ Exactly one of `ConnString` and `Pool` must be set. Every other field is optiona
 | `FlowInterval` | `time.Duration` | 5s | How often each instance tries the flow resolver's claim. The winner runs a pass over every queue. 1s to 24h. |
 | `StartAttempts` | `int` | 1 | How many times `Start` tries before returning the last error, waiting 1s, doubling to at most 30s, between attempts. |
 | `ListenNotify` | `*bool` | true | Keeps a dedicated LISTEN connection so a NOTIFY on a queue with `Notify` wakes this process's workers. |
+| `ListenConnString` | `string` | none | Connection string for the LISTEN connection alone, in any form `pgx.ParseConfig` accepts. Without it, the LISTEN connection uses the pool's settings. Set it to reach the database directly when the pool goes through PgBouncer in transaction mode (see [PgBouncer](#pgbouncer)). |
 | `StopTimeout` | `time.Duration` | 30s | How long `Stop` lets running handlers finish before failing their jobs. 1s to 24h. |
 | `RegisterInstance` | `*bool` | true | Records this client in the instance registry that `GetInstances` reads. When abay opens the pool and the connection settings name no `application_name`, its connections are named `abay:` and the start of `InstanceID()`. Turn it off for short-lived processes. |
 | `InstanceName` | `string` | none | Labels this client in the registry, such as `api`. Need not be unique. Instances with the same name share the pruning of their dead rows and the crash restart count. |

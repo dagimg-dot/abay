@@ -22,6 +22,7 @@ func TestNewValidatesConfig(t *testing.T) {
 		"no connection":             {},
 		"conn string and pool":      {ConnString: testdb.URL(), Pool: pool},
 		"bad conn string":           {ConnString: "postgres://%%%"},
+		"bad listen conn string":    {ConnString: testdb.URL(), ListenConnString: "postgres://%%%"},
 		"bad schema":                func() Config { c := base(); c.Schema = "1abc"; return c }(),
 		"quoted schema with period": func() Config { c := base(); c.Schema = `"a.b"`; return c }(),
 		"supervise too short":       func() Config { c := base(); c.SuperviseInterval = time.Millisecond; return c }(),

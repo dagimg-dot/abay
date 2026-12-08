@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dagimg-dot/abay/internal/pgdb"
@@ -145,6 +146,24 @@ func New(cfg Config) (*Client, error) {
 		}
 		if _, named := cc.RuntimeParams["application_name"]; !named {
 			cc.RuntimeParams["application_name"] = "abay:" + c.instanceID[:8]
+		}
+	}
+	// A LISTEN connection of its own (Config.ListenConnString) takes the pool's name unless its
+	// string names one, so pg_stat_activity shows it beside the pool's connections, as it does when
+	// the listener copies the pool's settings.
+	if lc := s.listenConnConfig; lc != nil {
+		if lc.RuntimeParams == nil {
+			lc.RuntimeParams = map[string]string{}
+		}
+		var poolCC *pgx.ConnConfig
+		if s.pool != nil {
+			poolCC = s.pool.Config().ConnConfig
+		} else {
+			poolCC = s.poolConfig.ConnConfig
+		}
+		_, named := lc.RuntimeParams["application_name"]
+		if name, ok := poolCC.RuntimeParams["application_name"]; ok && !named {
+			lc.RuntimeParams["application_name"] = name
 		}
 	}
 	c.workers = newWorkerManager(c)
