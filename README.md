@@ -685,7 +685,29 @@ if err != nil {
 fmt.Println(stats[0].ReadyCount, "ready, counted at", stats[0].CapturedOn)
 ```
 
-`Force: true` recounts counts older than a minute. Only one count runs at a time across all instances; a count that finds another running skips, and `GetQueueStats` then returns the cached counts. A count holds back vacuum while it scans, so when one takes longer than a tenth of `autovacuum_naptime`, counting pauses on every instance for between twice the naptime and an hour, and the supervisor emits `WarningMonitorBackoff`. Expiry and retention go on meanwhile. A queue with more queued jobs than its `WarningQueueSize` (default `Config.WarningQueueSize`, 10000) emits `WarningQueueBacklog`, and a paused queue that holds jobs emits `WarningQueuePaused`. The throughput fields of `Queue` (`CreatedDelta`, `WaitBins` and the like) are not counted yet, and no history of the counts is kept.
+`Force: true` recounts counts older than a minute. Only one count runs at a time across all instances; a count that finds another running skips, and `GetQueueStats` then returns the cached counts. A count holds back vacuum while it scans, so when one takes longer than a tenth of `autovacuum_naptime`, counting pauses on every instance for between twice the naptime and an hour, and the supervisor emits `WarningMonitorBackoff`. Expiry and retention go on meanwhile. A queue with more queued jobs than its `WarningQueueSize` (default `Config.WarningQueueSize`, 10000) emits `WarningQueueBacklog`, and a paused queue that holds jobs emits `WarningQueuePaused`.
+
+**Statistics history.** Set `PersistQueueStats: true` to keep a history. Each count then also measures throughput over the window since the queue's previous count: `CreatedDelta`, `CompletedDelta` and `FailedDelta` (jobs created, completed and failed for good), `DeltaSeconds` (how long the window is), `WaitBins` and `RunBins` (how long the finished jobs waited and ran, as histograms of 48 log-spaced slots) and `ReadyOldestSeconds` (how long the oldest ready job has waited). `GetQueue` returns the latest of these. Each count also stores a snapshot of the queue's row in the `queue_stats` table, one partition per UTC day, and the supervisor drops a day's partition once it is more than `QueueStatRetentionDays` (default 7) days old. With the option on, `GetQueueStats` returns that history, newest first:
+
+```go
+// The last 24 hours, about 300 points, each the peak of its bucket, with the p95 wait and run.
+series, err := abayClient.GetQueueStats(ctx, "emails", abay.QueueStatsOptions{
+	From:          time.Now().Add(-24 * time.Hour),
+	MaxDataPoints: 300,
+	Aggregate:     abay.AggregateMax,
+	Percentiles:   []float64{95},
+})
+if err != nil {
+	return err
+}
+for _, s := range series {
+	if s.CompletedDelta != nil && s.DeltaSeconds != nil && *s.DeltaSeconds > 0 {
+		fmt.Println(s.CapturedOn, float64(*s.CompletedDelta)/float64(*s.DeltaSeconds)*60, "jobs a minute")
+	}
+}
+```
+
+`From`, `To` and `Limit` (default 1000) bound the snapshots. `Bucket` (a whole number of seconds) or `MaxDataPoints` downsamples them into buckets aligned to the Unix epoch, with counts collapsed by `Aggregate` and deltas summed. A window ends 10 seconds behind its count, so a job committed a little late still lands in it, and a job committed later than that is added to its snapshot by a later count for up to an hour (or the queue's `DeleteAfter` or `Retention`, if shorter): recent snapshots can rise, never fall. Rates are delta over `DeltaSeconds`, since counts are not evenly spaced. The throughput fields are nil wherever no count measured them, including every result while the option is off on the calling client. `abay.Percentile` and `abay.AddBins` read a percentile over several snapshots or queues. Turn the option on for the instances that supervise and for the ones that read the history. The throughput part of a count costs more than the rest: on the test database, a count of two queues with 101,000 jobs took 38 ms with it and 11 ms without, when every job fell in the window.
 
 **Monitoring.** Use `GetQueueStats` or `GetQueue` for counts, `FindJobs`, `GetJob`, or SQL on the job table to inspect jobs, and `OnError` and `OnWarning` to see background trouble.
 
@@ -710,6 +732,8 @@ Exactly one of `ConnString` and `Pool` must be set. Every other field is optiona
 | `SlowQueryWarning` | `time.Duration` | 30s | A supervisor statement slower than this emits `WarningSlowQuery`. At least 1s. |
 | `WarningQueueSize` | `int` | 10000 | A queue with more queued jobs than this emits `WarningQueueBacklog`, unless its `QueueOptions.WarningQueueSize` sets its own threshold. At least 1. |
 | `MonitorVacuum` | `*bool` | true | Checks on each supervise pass that vacuum keeps up with the job tables, and pauses statistics counts that hold vacuum back too long. When false, counts run every `MonitorInterval` whatever they cost. |
+| `PersistQueueStats` | `bool` | false | Measures each queue's throughput on every count and keeps a history of snapshots, which `GetQueueStats` then returns. |
+| `QueueStatRetentionDays` | `int` | 7 | How many days of statistics history the supervisor keeps, one partition per UTC day. 1 to 365. |
 | `QueueCacheInterval` | `time.Duration` | 60s | How often the in-memory queue cache is reloaded. 1s to 24h. |
 | `CronMonitorInterval` | `time.Duration` | 30s | How often each instance tries the scheduler's claim, and how long a won claim lasts. Whole seconds, 1s to 45s. |
 | `ClockMonitorInterval` | `time.Duration` | 10m | How often the scheduler compares this machine's clock with the database's. 1s to 10m. |
@@ -790,7 +814,7 @@ What abay has that differs:
 - Schedules stored in the database, including interval schedules down to 100 ms, and `Leader` for in-process loops on one instance.
 - Wake-ups on local sends, NOTIFY and the next due time, so most jobs do not wait for a polling interval.
 
-What abay lacks: a web UI, RRULE schedules, a history of queue statistics, any production track record, and more than one maintainer.
+What abay lacks: a web UI, RRULE schedules, any production track record, and more than one maintainer.
 
 Other free options with features River keeps in Pro include [Workhorse](https://github.com/stablemates/workhorse) (Apache-2.0, PostgreSQL, workers in several languages, young), [DBOS Transact](https://github.com/dbos-inc/dbos-transact-golang) (MIT, durable workflows and queues on your PostgreSQL) and, if you already run Redis, [asynq](https://github.com/hibiken/asynq) (which cannot enqueue in a transaction with your SQL data).
 

@@ -36,7 +36,7 @@ Why start from pg-boss's layout and SQL instead of a new design:
 - pg-boss's issue tracker and release notes stay useful as a source of bugs to check for and fixes to port, even with no compatibility promise.
 
 Costs, accepted:
-- abay carries tables and columns it does not use yet (`bam`, `warning`, `instance`, `queue_stats`, and the queue's throughput columns such as `created_delta` and `wait_bins`). They cost nothing at rest.
+- abay carries tables it does not use yet (`bam`, `warning`, `instance`). They cost nothing at rest.
 - Some of them can be dropped now that abay owns the schema (`bam` is the first candidate). That is done in a numbered migration, not ad hoc.
 
 Schema versions and migrations:
@@ -292,7 +292,7 @@ A started client runs its components in this order: queue cache, listener, super
 | M5d | Update and upsert: `Update` and `Upsert` by id or by singleton key with `match`, the #942 update, insert, update-again loop, the SQL function `upsert`, wake-ups when an edit makes a job due (see "Update and upsert" below) | done |
 | M5e | Flows: `Flow` with parents in the call or existing, the flow resolver with its interval claim, `ResolveFlow`, `GetDependencies` and `GetDependents`, release within milliseconds through hints and NOTIFY (see "Flows" below) | done |
 | M6a | Statistics cache and warnings: the monitor's count into the queue row under the stats try-lock, the monitor backoff, `GetQueueStats` from the cache, the backlog, paused-queue, backoff, xmin-horizon and autovacuum-disabled warnings (see "Queue statistics and monitor warnings" below) | done |
-| M6b | Statistics history: `queue_stats` rows per count with their partitions and retention, the throughput counters (deltas, latency histograms, `ReadyOldestSeconds`) and the late-count true-up, history options on `GetQueueStats` | planned |
+| M6b | Statistics history: `queue_stats` rows per count with their partitions and retention, the throughput counters (deltas, latency histograms, `ReadyOldestSeconds`) and the late-count true-up, history options on `GetQueueStats` (see "Queue statistics history" below) | done |
 | M6c | Operations: instance registry, warnings table, RRULE, rebuild of bloated job indexes | planned |
 
 ### Runtime fixes that the SQL does not carry
@@ -448,9 +448,34 @@ abay changes and additions:
 - `GetQueueStats` returns a one-element slice, so the history (M6b) can return several snapshots from the same call, and `QueueStatsOptions` is a struct, so the history options join it without breaking callers. `CapturedOn` is `monitor_on`.
 - `GetQueue` and `GetQueues` read the row, so they return the counts as last written. The queue cache's entries carry the counts as of their load and are not used for reading them.
 
-Not ported yet (M6b): the `queue_stats` insert after each count, its partitions and retention, the throughput counters and `readyOldestSeconds` (pg-boss computes them only when it persists history), and the true-up of queues counted late. The seam is in `internal/supervisor/pass.go` (`monitor`, after the count, with the queues the count wrote) and the pass's tail (after the vacuum check).
+The `queue_stats` history, the throughput counters and the true-up came in M6b (next section).
 
 Measured on the test database (PostgreSQL 18.7 in Docker, tmpfs), one chunk of two queues in `job_common` with 101,000 jobs (40,000 ready, 10,000 deferred, 10,000 active, 10,000 failed, 30,000 completed): the count takes 14 ms after a `VACUUM` (index-only scan on `job_common_i14`, no heap fetches) and 25 ms when the visibility map is not set. A whole pass over those queues takes 20 to 32 ms.
+
+### Queue statistics history (M6b)
+
+Ported from pg-boss 12.41.0, all behind `Config.PersistQueueStats` (default false, as `persistQueueStats`):
+- The throughput counters (`plans.ts` `getQueueStats` and `cacheQueueStats` with throughput on, `throughputAssignments`; abay's `plans.QueueStats` and `plans.CacheQueueStats` with `throughput`). The count's window runs from the queue's `delta_on` to `job_now()` minus 10 seconds (`DELTA_LAG`). It counts the jobs created (`job_i15`), completed and failed (`job_i16`) in it, the wait and run histograms of the finished jobs that started (48 slots, log-spaced by the square root of 2 from 10 ms, both slots packed in one integer so the aggregate collects one array), and the age of the oldest ready job. It writes `created_delta`, `completed_delta`, `failed_delta`, `delta_seconds`, `delta_on` (only forward), `wait_bins`, `run_bins` and `ready_oldest_seconds`. A window whose start is more than `DeltaResetMax` behind its end (two hours, or two of the longer of `MonitorInterval` and `SuperviseInterval`) starts afresh with NULL seconds. `RefreshQueueStats` (the `GetQueueStats` recount) never counts throughput and leaves `delta_on` alone.
+- The snapshot (`boss.ts` `#monitor` lines 476-485, `insertQueueStats`). After a count that wrote rows, one statement copies those queues' rows into `queue_stats`, captured at `job_now()`, in a transaction under the blocking advisory lock `queue-stats-insert`. A count that lost the stats try-lock wrote nothing and inserts nothing, so no pass copies an earlier pass's counters into a second snapshot. Only the instance whose claim returned a queue counts it, so two instances never record one pass twice.
+- The true-up (`boss.ts` lines 487-497, `trueUpQueueStats`, `trueUpSettled`, `trueUpWindows`, `trueUpAnchor`, `trueUpRetentionFloor`). The count recounts the jobs between the anchor (the newest snapshot at least an hour old, or one that started a fresh window, never before the queue's shorter of `deletion_seconds` and `retention_seconds`) and the newest window end, and flags the queue (`trueUp`) when they outnumber what those snapshots hold. For a flagged queue a second statement, under the stats try-lock, places each job in its window with `width_bucket` and raises the snapshots that fell short. Counters only rise. Its pin counts toward the monitor backoff.
+- The partitions (`boss.ts` lines 320-323 and 370-377, `ensureQueueStatsPartitions`). Each pass with persistence creates today's and tomorrow's partitions by `job_now()`'s UTC date before any insert: the same DO block the install runs.
+- Retention (`boss.ts` `#maintainQueueStats`, `dropOldQueueStatsPartitions`). At the pass's tail, after the vacuum check, the pass drops each `queue_stats_YYYYMMDD` partition whose day is before today minus `Config.QueueStatRetentionDays` (default 7, 1 to 365, as `queueStatRetentionDays`). A snapshot is kept for between that many days and one more.
+- The reads (`manager.ts` `getQueueStats`, `getQueueStatsHistory`, `getQueueStatsHistoryBucketed`, `latency.ts` `percentile` and `addBins`). With persistence, `GetQueueStats` checks the queue exists and returns the snapshots newest first, bounded by `From` and `To` (inclusive) and `Limit` (default 1000, 1 to 100000). `Bucket` or `MaxDataPoints` downsamples into epoch-aligned buckets: counts by `captured_on` collapsed with `max`, `min` or rounded `avg`; deltas and seconds summed by `delta_on`; `readyOldestSeconds` the largest; a counter bucket with no snapshot folded into the newest bucket before it, or the first; histograms added slot by slot. `MaxDataPoints` derives the width from `From` and `To` narrowed to the recorded span and caps the buckets at the smaller of `Limit` and itself. `Bucket` wins over `MaxDataPoints`. `Percentiles` (1 to 100, each once, in order) are read from each result's histograms. Without persistence the cache path is unchanged, the history options are ignored, and every throughput field is nil (pg-boss's null), since the cached row is not a counted pass.
+- Validation and errors follow `manager.ts`: limit, bucket width, data points, aggregate (checked only when downsampling), a non-empty percentile list, a missing queue.
+- Schema version 1 already had `queue_stats`, `queue_stats_i1`, the install's partitions and the queue's throughput columns. M6b changed no DDL and no manifest. `schema.EnsureQueueStatsPartitions` exports the install's DO block so the pass runs the same text.
+
+abay changes and additions:
+- Every value is a bind parameter, including the queue names, the lock names, the reset threshold and the history options. The two DO blocks take none: the partition block embeds the schema literal, as the install does, and the retention block embeds the validated day count.
+- The partition statements run in a transaction with the 30 s `lock_timeout`, so one waiting for the lock on `queue_stats` gives up instead of queueing every insert behind it. pg-boss runs them without a timeout.
+- A failed partition statement, insert or true-up is reported through `OnError` and the pass goes on. A failed insert skips that chunk's true-up, and the next snapshot's window covers both passes. pg-boss rejects the pass.
+- The throughput fields of `QueueStats` are pointers, nil where pg-boss returns null. `Bucket` is a `time.Duration` of whole seconds where pg-boss takes `bucketSeconds`. Zero `Limit`, `Bucket` and `MaxDataPoints` mean unset; pg-boss rejects an explicit 0.
+- `Percentile` reports false, instead of throwing, for a `p` outside 1 to 100.
+- Not ported: the unpartitioned shape's `deleteOldQueueStats` and `queue_stats_i2`, since abay installs only the partitioned shape. The `DeltaWindowOptions` test seams: the tests move `job_now()` instead.
+- Partition upkeep and retention run on every pass of every instance with persistence, as in pg-boss. Both are idempotent and read only the catalog unless a partition is missing or due to go. The snapshot and the true-up run under the per-queue monitor claim.
+
+Measured on the test database (PostgreSQL 18.7 in Docker, tmpfs):
+- The count of two queues in `job_common` holding 101,000 jobs (the M6a workload), with every job created and 41,000 finished in the window, a heavy case: 11 ms without throughput, 38 ms with it (median of 11).
+- With a week of history for 100 queues at one snapshot a minute (1,008,000 rows, 384 MB with indexes, after `VACUUM ANALYZE`), median of 21 runs: the insert of a chunk of 100 queues takes 1.8 ms, of one queue 0.5 ms. For one queue: the newest 1000 raw snapshots 8.5 ms; the last hour raw 1.9 ms; the last hour in 1-minute buckets 6 ms; the last day in 5-minute buckets 36 ms; the whole week with `MaxDataPoints: 300` or 1-hour buckets 175 ms. Most of the week's time is the histogram sum: 10,080 snapshots unnest to 484,000 slot rows (pg-boss's statement as written).
 
 ### What wakes a worker (M2)
 

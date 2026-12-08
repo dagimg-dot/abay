@@ -15,12 +15,17 @@
 // Line numbers refer to .reference/pg-boss/src/boss.ts unless another file is named.
 //
 //  1. Read the queues: every queue, or the ones a manual Supervise names (lines 285, 361-368).
+//     With PersistQueueStats, create today's and tomorrow's queue_stats partitions when missing
+//     (plans.EnsureQueueStatsPartitions, lines 370-377).
 //  2. Group them by physical table (queue.table_name) and walk each group in chunks of 100 names
 //     (lines 379-402). For each chunk: monitor, then maintain.
 //  3. Monitor (lines 429-538): claim with plans.TrySetQueueMonitorTime. Unless the monitor backoff
 //     is in force (version.monitor_backoff_on in the future), count the claimed queues and write
 //     their gauges to their rows with plans.CacheQueueStats, under a try-lock shared by every
-//     instance, and emit WarningQueueBacklog for each queue over its threshold (lines 442-517).
+//     instance. With PersistQueueStats the count also writes the throughput columns, and then one
+//     queue_stats snapshot per queue it wrote is inserted (plans.InsertQueueStats) and the queues it
+//     flagged are trued up (plans.TrueUpQueueStats) (lines 476-497). Emit WarningQueueBacklog for
+//     each queue over its threshold (lines 500-517).
 //     Emit WarningQueuePaused for each paused queue that holds jobs (lines 519-572). Then fail the
 //     jobs past expire_seconds (plans.FailJobsByTimeout) and the jobs whose heartbeat is late
 //     (plans.FailJobsByHeartbeat), each batch under its advisory lock in its own transaction,
@@ -35,12 +40,14 @@
 //  6. Unless NoMonitorVacuum: defer the next aggregate with plans.SetMonitorBackoff when this
 //     pass's aggregates pinned the horizon too long, emitting WarningMonitorBackoff (lines
 //     684-740), and compare the job tables' dead rows with the previous pass's to emit
-//     WarningXminHorizon or WarningAutovacuumDisabled (lines 742-1033). The rest of pg-boss's tail
-//     (warning, queue_stats and instance retention, index rebuilds) is not built yet.
+//     WarningXminHorizon or WarningAutovacuumDisabled (lines 742-1033). With PersistQueueStats,
+//     drop the queue_stats partitions past QueueStatRetentionDays
+//     (plans.DropOldQueueStatsPartitions, lines 325-338). The rest of pg-boss's tail (warning and
+//     instance retention, index rebuilds) is not built yet.
 //
-// The statistics cache keeps only the gauges. pg-boss counts the throughput fields (deltas, latency
-// histograms, readyOldestSeconds) in the same aggregate only with persistQueueStats, which also
-// writes the queue_stats history; they come with that history.
+// Without PersistQueueStats the count keeps only the gauges: pg-boss counts the throughput fields
+// (deltas, latency histograms, readyOldestSeconds) in the same aggregate only with
+// persistQueueStats, which also writes the queue_stats history.
 //
 // # Differences from pg-boss
 //
@@ -55,7 +62,10 @@
 //   - Every value is a bind parameter, including the queue names, claim seconds, batch sizes and walk
 //     cursors pg-boss interpolates.
 //   - A failed stats aggregate is reported, and the paused-queue warning and the expiry sweeps of
-//     its chunk still run.
+//     its chunk still run. A failed snapshot insert, true-up or partition statement is reported
+//     and the pass goes on.
+//   - The queue_stats partition statements run in a transaction with a 30 s lock_timeout, so one
+//     that waits for the lock on queue_stats gives up rather than queueing every insert behind it.
 package supervisor
 
 import (
@@ -86,6 +96,11 @@ const (
 	// MinInterval and MaxInterval bound the three intervals (attorney.ts:840-862).
 	MinInterval = time.Second
 	MaxInterval = 24 * time.Hour
+
+	// DefaultQueueStatRetentionDays is queueStatRetentionDays' default and MaxQueueStatRetentionDays
+	// its bound, POLICY.MAX_RETENTION_DAYS (attorney.ts:10, 872-879).
+	DefaultQueueStatRetentionDays = 7
+	MaxQueueStatRetentionDays     = 365
 
 	// DefaultSlowQuery is warningSlowQuerySeconds' default (boss.ts:17, 196). A supervise statement
 	// that takes longer emits WarningSlowQuery.
@@ -151,6 +166,14 @@ type Config struct {
 	// WarningMonitorBackoff, WarningXminHorizon and WarningAutovacuumDisabled (pg-boss's
 	// monitorVacuum: false). Default false: both run.
 	NoMonitorVacuum bool
+	// PersistQueueStats records the statistics history (persistQueueStats): each count also writes
+	// the throughput columns of the queue row, and records one queue_stats snapshot per queue it
+	// wrote. Each pass then ensures today's and tomorrow's queue_stats partitions at its start and
+	// drops the partitions past QueueStatRetentionDays at its tail. Default false.
+	PersistQueueStats bool
+	// QueueStatRetentionDays is how many days of queue_stats partitions the pass keeps before today
+	// (queueStatRetentionDays). Default DefaultQueueStatRetentionDays, 1 to MaxQueueStatRetentionDays.
+	QueueStatRetentionDays int
 
 	// OnError receives the errors of the background pass, each an *Error, and the errors of
 	// follow-up statements of a manual pass (the hand-back of a claim, a count update). Nil drops
@@ -219,6 +242,8 @@ type settings struct {
 	walkBatchSize       int
 	warningQueueSize    int
 	noMonitorVacuum     bool
+	persistQueueStats   bool
+	queueStatRetention  int
 	onError             func(error)
 	onWarning           func(kind, msg string, data map[string]any)
 	onExpired           func(queues []string)
@@ -272,6 +297,8 @@ func New(cfg Config) (*Supervisor, error) {
 		walkBatchSize:       orDefault(cfg.WalkBatchSize, plans.DeletionBatchSize),
 		warningQueueSize:    orDefault(cfg.WarningQueueSize, DefaultWarningQueueSize),
 		noMonitorVacuum:     cfg.NoMonitorVacuum,
+		persistQueueStats:   cfg.PersistQueueStats,
+		queueStatRetention:  orDefault(cfg.QueueStatRetentionDays, DefaultQueueStatRetentionDays),
 		onError:             cfg.OnError,
 		onWarning:           cfg.OnWarning,
 		onExpired:           cfg.OnExpired,
@@ -309,6 +336,9 @@ func New(cfg Config) (*Supervisor, error) {
 	}
 	if s.warningQueueSize < 1 {
 		errs = append(errs, fmt.Errorf("supervisor: WarningQueueSize must be at least 1, got %d", s.warningQueueSize))
+	}
+	if s.queueStatRetention < 1 || s.queueStatRetention > MaxQueueStatRetentionDays {
+		errs = append(errs, fmt.Errorf("supervisor: QueueStatRetentionDays must be between 1 and %d, got %d", MaxQueueStatRetentionDays, s.queueStatRetention))
 	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, err

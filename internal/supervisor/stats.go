@@ -75,7 +75,10 @@ type statsRow struct {
 	name             string
 	queuedCount      int
 	warningQueueSize int
-	pinSeconds       float64
+	// trueUp is set, with PersistQueueStats, when jobs committed after the pass that counted their
+	// window, so the recorded snapshots fall short of them.
+	trueUp     bool
+	pinSeconds float64
 }
 
 // pausedWarned is the pause warnPaused last warned about for a queue, and when.
@@ -127,8 +130,14 @@ func newVacuumState() vacuumState {
 // it adds the server's measure of how long the aggregate pinned the horizon to this pass's total,
 // or the client's elapsed time when no row carries one.
 func (s *Supervisor) cacheStats(ctx context.Context, table string, names []string) ([]statsRow, error) {
-	sql := plans.CacheQueueStats(s.cfg.schema, table)
+	persist := s.cfg.persistQueueStats
+	sql := plans.CacheQueueStats(s.cfg.schema, table, persist)
 	args := []any{names, pgdb.AdvisoryLockName(s.cfg.schema, plans.LockQueueStats)}
+	if persist {
+		// boss.ts:451-453: a pass needs both timers, so passes are as far apart as the longer.
+		pass := max(s.cfg.monitorInterval, s.cfg.superviseInterval)
+		args = append(args, plans.DeltaResetMax(int(pass/time.Second)))
+	}
 	var written []statsRow
 	started := time.Now()
 	err := s.timed(ctx, opCacheStats, table, names, sql, args, func() error {
@@ -140,7 +149,11 @@ func (s *Supervisor) cacheStats(ctx context.Context, table string, names []strin
 			written, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (statsRow, error) {
 				var r statsRow
 				var queued, warning int32
-				err := row.Scan(&r.name, &queued, &warning, &r.pinSeconds)
+				dest := []any{&r.name, &queued, &warning, &r.pinSeconds}
+				if persist {
+					dest = []any{&r.name, &queued, &warning, &r.trueUp, &r.pinSeconds}
+				}
+				err := row.Scan(dest...)
 				r.queuedCount, r.warningQueueSize = int(queued), int(warning)
 				return r, err
 			})
@@ -168,6 +181,96 @@ func (s *Supervisor) cacheStats(ctx context.Context, table string, names []strin
 		s.vacuum.statsSeconds += pinned
 	}
 	return written, nil
+}
+
+// ensurePartitions creates today's and tomorrow's queue_stats partitions when they are missing
+// (#ensureQueueStatsPartitions, boss.ts:320-323). It runs in a pgdb.Transaction, so a partition
+// that has to wait for the lock on queue_stats gives up after its lock_timeout (abay addition).
+func (s *Supervisor) ensurePartitions(ctx context.Context, report func(error)) {
+	sql := plans.EnsureQueueStatsPartitions(s.cfg.schema)
+	err := s.timed(ctx, opEnsurePartition, "", nil, sql, nil, func() error {
+		return pgdb.Transaction(ctx, s.cfg.pool, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, sql)
+			return err
+		})
+	})
+	if err != nil {
+		s.fail(ctx, report, opEnsurePartition, "", nil, err)
+	}
+}
+
+// dropOldPartitions drops the queue_stats partitions older than QueueStatRetentionDays
+// (#maintainQueueStats, boss.ts:325-338), in a pgdb.Transaction for its lock_timeout (abay
+// addition).
+func (s *Supervisor) dropOldPartitions(ctx context.Context, report func(error)) {
+	sql := plans.DropOldQueueStatsPartitions(s.cfg.schema, s.cfg.queueStatRetention)
+	err := s.timed(ctx, opStatsRetention, "", nil, sql, nil, func() error {
+		return pgdb.Transaction(ctx, s.cfg.pool, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, sql)
+			return err
+		})
+	})
+	if err != nil {
+		s.fail(ctx, report, opStatsRetention, "", nil, err)
+	}
+}
+
+// recordHistory inserts one queue_stats snapshot per queue the count wrote, under the
+// queue-stats-insert advisory lock, then trues up the queues whose count flagged late commits
+// (boss.ts:476-497). The true-up runs under the stats try-lock, and its pin counts toward the
+// backoff as the count's does. A failed insert is reported and skips the true-up; the next pass's
+// snapshot then covers both windows, and a true-up restores the shortfall there.
+func (s *Supervisor) recordHistory(ctx context.Context, table string, written []statsRow, report func(error)) {
+	names := make([]string, len(written))
+	var late []string
+	for i, w := range written {
+		names[i] = w.name
+		if w.trueUp {
+			late = append(late, w.name)
+		}
+	}
+	sql := plans.InsertQueueStats(s.cfg.schema)
+	args := []any{names}
+	err := s.timed(ctx, opInsertStats, table, names, sql, args, func() error {
+		return pgdb.Locked(ctx, s.cfg.pool, s.cfg.schema, plans.LockQueueStatsInsert, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, sql, args...)
+			return err
+		})
+	})
+	if err != nil {
+		s.fail(ctx, report, opInsertStats, table, names, err)
+		return
+	}
+	if len(late) == 0 || ctx.Err() != nil {
+		return
+	}
+
+	sql = plans.TrueUpQueueStats(s.cfg.schema, table)
+	args = []any{late, pgdb.AdvisoryLockName(s.cfg.schema, plans.LockQueueStats)}
+	var ran bool
+	var pinned float64
+	started := time.Now()
+	err = s.timed(ctx, opTrueUpStats, table, late, sql, args, func() error {
+		return pgdb.Transaction(ctx, s.cfg.pool, func(tx pgx.Tx) error {
+			var raised int
+			err := tx.QueryRow(ctx, sql, args...).Scan(&raised, &pinned)
+			if pgdb.IsNoRows(err) {
+				return nil
+			}
+			ran = err == nil
+			return err
+		})
+	})
+	if err != nil {
+		s.fail(ctx, report, opTrueUpStats, table, late, err)
+		return
+	}
+	if ran {
+		if pinned == 0 {
+			pinned = time.Since(started).Seconds()
+		}
+		s.vacuum.statsSeconds += pinned
+	}
 }
 
 // warnBacklog emits WarningQueueBacklog for each written queue whose queued count is over its

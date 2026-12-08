@@ -154,8 +154,11 @@ type UpdateQueueOptions struct {
 // monitor pass adds the jobs that finished since. Bulk deletes take what they delete off it at once.
 //
 // The throughput fields (CreatedDelta, CompletedDelta, FailedDelta, DeltaSeconds, DeltaOn,
-// WaitBins, RunBins, ReadyOldestSeconds) are not counted yet: pg-boss counts them only with its
-// statistics history, which abay does not have. They stay zero or nil.
+// WaitBins, RunBins, ReadyOldestSeconds) are what the latest monitor pass with
+// Config.PersistQueueStats counted, over the window since the queue's previous such pass (see
+// QueueStats for each). The three deltas stay 0 and the rest nil until an instance with
+// Config.PersistQueueStats has counted the queue, as in pg-boss. A recount by GetQueueStats never
+// changes them.
 type Queue struct {
 	Name          string
 	Policy        Policy

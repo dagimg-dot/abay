@@ -1,6 +1,7 @@
 package plans
 
 import (
+	"math"
 	"strconv"
 	"strings"
 
@@ -13,15 +14,17 @@ import (
 // cached counts (getQueueStatsCache), the monitor backoff (setMonitorBackoff), and the two catalog
 // reads of the vacuum check (getJobTableGarbage, getXminHorizon).
 //
-// pg-boss computes the throughput counters (created, completed and failed deltas, the latency
-// histograms, readyOldestSeconds and the true-up flag) in the same aggregate, but only with
-// persistQueueStats, which also writes the queue_stats history. abay has no history yet, so these
-// builders port the gauge half (throughput = false). The history adds the throughput half.
+// The throughput counters (created, completed and failed deltas, the latency histograms,
+// readyOldestSeconds and the true-up flag) come from the same aggregate with throughput set, as
+// pg-boss computes them only with persistQueueStats. The queue_stats history they feed is in
+// history.go.
 //
-// Where pg-boss interpolates the queue names, these bind them as $1 (text[]).
+// Where pg-boss interpolates the queue names, these bind them as $1 (text[]), and the throughput
+// reset threshold as $3.
 
 // LockQueueStats is the advisory lock key the stats aggregate takes with a try-lock, shared by
-// CacheQueueStats and RefreshQueueStats ('queue-stats', plans.ts:5044-5060, 5171-5174). pgdb's
+// CacheQueueStats, RefreshQueueStats and TrueUpQueueStats ('queue-stats', plans.ts:5044-5060,
+// 5171-5174, 4723). pgdb's
 // AdvisoryLockName combines it with the schema.
 const LockQueueStats = "queue-stats"
 
@@ -45,6 +48,138 @@ func deltaWindowEnd(s string) string {
 	return `(` + q(s, "job_now()") + ` - interval '` + strconv.Itoa(DeltaLagSeconds) + ` seconds')`
 }
 
+// Throughput window bounds (plans.ts:4571-4575).
+const (
+	// DeltaResetMaxSeconds is how far a queue's last counted window end (delta_on) may lag the new
+	// window's end before the window starts afresh instead, so hours of uncounted work do not land on
+	// one snapshot (DELTA_RESET_MAX_SECONDS).
+	DeltaResetMaxSeconds = 2 * 60 * 60
+	// trueUpMax is how far back a true-up revises recorded windows (DELTA_TRUE_UP_MAX).
+	trueUpMax = `interval '1 hour'`
+)
+
+// DeltaResetMax is the reset threshold, in seconds, of an instance whose counting passes run every
+// intervalSeconds: DeltaResetMaxSeconds, or two intervals when that is longer, so a slow instance
+// still counts (deltaResetMax, plans.ts:4581-4584). Instances that disagree on it only disagree on
+// whether a gap resets.
+func DeltaResetMax(intervalSeconds int) int {
+	return max(DeltaResetMaxSeconds, 2*intervalSeconds)
+}
+
+// resetMaxParam is the reset threshold CacheQueueStats binds as $3 (int seconds).
+const resetMaxParam = `($3::int * interval '1 second')`
+
+// deltaWindowStart is where the throughput window starts: the queue's delta_on, unless it is more
+// than the reset threshold behind end, when the window starts afresh (NULL, so it counts nothing)
+// (deltaWindowStart, plans.ts:4590-4592). alias names the queue row.
+func deltaWindowStart(alias, end string) string {
+	return `(CASE WHEN ` + alias + `.delta_on > ` + end + ` - ` + resetMaxParam + ` THEN ` + alias + `.delta_on END)`
+}
+
+// Latency histograms (plans.ts:4786-4850).
+const (
+	// LatencyBins is the number of log-spaced bins between the first and last slot (LATENCY_BINS).
+	LatencyBins = 46
+	// LatencySlots is the length of a wait or run histogram: slot 0 for times under
+	// LatencyMinSeconds, LatencyBins bins that each grow by the square root of 2, and a last slot
+	// for everything past about 23 hours (LATENCY_SLOTS).
+	LatencySlots = LatencyBins + 2
+	// LatencyMinSeconds is the upper edge of slot 0 (LATENCY_MIN_SECONDS).
+	LatencyMinSeconds = 0.01
+	// latencyPack packs a job's wait and run slots in one integer, wait*latencyPack + run, so the
+	// aggregate collects one array (LATENCY_PACK).
+	latencyPack = 64
+)
+
+// emptyBins is a measured histogram in which no job finished: every slot NULL (EMPTY_BINS).
+var emptyBins = `'{` + strings.TrimSuffix(strings.Repeat("NULL,", LatencySlots), ",") + `}'::int[]`
+
+// waitSeconds and runSeconds are a finished job's wait (from when it could first start) and run
+// times. date_part is float8 on every version, unlike extract (plans.ts:4805-4810).
+const (
+	waitSeconds = `date_part('epoch', (j.started_on - GREATEST(j.created_on, j.start_after)))`
+	runSeconds  = `date_part('epoch', (j.completed_on - j.started_on))`
+)
+
+// latencyBin is the histogram slot of a duration in seconds: ln(t / 10 ms) over ln(sqrt 2), plus
+// one, clamped to slot 0 below 10 ms and to the last slot past the end (latencyBin,
+// plans.ts:4816-4821). A duration of zero or less lands in slot 0.
+func latencyBin(seconds string) string {
+	lo := strconv.FormatFloat(math.Log(LatencyMinSeconds), 'g', -1, 64)
+	width := strconv.FormatFloat(math.Log(2)/2, 'g', -1, 64)
+	raw := `floor((ln(GREATEST((` + seconds + `)::float8, 0.001::float8)) - ` + lo + `::float8) / ` + width + `::float8)::int + 1`
+	return `LEAST(GREATEST(` + raw + `, 0), ` + strconv.Itoa(LatencySlots-1) + `)`
+}
+
+// latencyCounts unnests the aggregate's packed slots once per queue and counts them by value, at
+// most LatencySlots squared rows however many jobs finished (latencyCounts, plans.ts:4826-4831).
+func latencyCounts(packed string) string {
+	return `LEFT JOIN LATERAL (
+        SELECT array_agg(g.p) AS ps, array_agg(g.n) AS ns
+        FROM (SELECT p, count(*)::int AS n FROM unnest(` + packed + `) AS u(p) GROUP BY p) g
+      ) latency ON true`
+}
+
+// latencyHistogram is one histogram from latencyCounts: every slot in slot order, NULL where no job
+// landed (latencySlotOf and latencyHistogram, plans.ts:4837-4847). A pass in which nothing finished
+// still writes the LatencySlots slots.
+func latencyHistogram(wait bool) string {
+	slot := `(p % ` + strconv.Itoa(latencyPack) + `)::int`
+	if wait {
+		slot = `floor(p / ` + strconv.Itoa(latencyPack) + `.0)::int`
+	}
+	return `(SELECT array_agg(c.n ORDER BY s.slot)
+          FROM generate_series(0, ` + strconv.Itoa(LatencySlots-1) + `) AS s(slot)
+            LEFT JOIN (SELECT ` + slot + ` AS slot, sum(n)::int AS n
+                       FROM unnest(latency.ps, latency.ns) AS u(p, n) GROUP BY 1) c ON c.slot = s.slot)`
+}
+
+// The true-up's anchor rule, retention floor and reach, shared by trueUpWindows (the fix) and
+// trueUpSettled (the monitor's check) so both agree on which windows are revised (plans.ts:4637-4664).
+// s is a queue_stats row; queueAlias names the queue row.
+func trueUpAnchor(sch string) string {
+	return `s.delta_on <= ` + q(sch, "job_now()") + ` - ` + trueUpMax + ` OR s.delta_seconds IS NULL`
+}
+
+func trueUpRetentionFloor(sch, queueAlias string) string {
+	return `s.delta_on >= ` + q(sch, "job_now()") + ` - (CASE WHEN ` + queueAlias + `.deletion_seconds > 0 AND ` + queueAlias + `.deletion_seconds < ` + queueAlias + `.retention_seconds
+    THEN ` + queueAlias + `.deletion_seconds ELSE ` + queueAlias + `.retention_seconds END) * interval '1s'`
+}
+
+func trueUpAnchorAt(b, f string) string {
+	return `CASE WHEN ` + f + ` IS NULL OR ` + f + ` > ` + b + ` THEN ` + f + ` ELSE ` + b + ` END`
+}
+
+func trueUpReach(sch string) string {
+	return `s.captured_on >= ` + q(sch, "job_now()") + ` - 2 * ` + trueUpMax + ` AND s.delta_on IS NOT NULL`
+}
+
+// trueUpSettled reduces the true-up's windows to what the monitor's check needs, per queue: the
+// anchor h, the newest recorded window end top, and the counters the windows between them hold
+// (trueUpSettled, plans.ts:4691-4711). Two index lookups per queue on queue_stats_i1.
+func trueUpSettled(sch, alias string) string {
+	stats := q(sch, "queue_stats")
+	return `
+            LEFT JOIN LATERAL (
+              SELECT ` + trueUpAnchorAt("x.b", "x.f") + ` AS h
+              FROM (
+                SELECT COALESCE(
+                    max(s.delta_on) FILTER (WHERE ` + trueUpAnchor(sch) + `),
+                    min(s.delta_on)
+                  ) AS b,
+                  min(s.delta_on) FILTER (WHERE ` + trueUpRetentionFloor(sch, alias) + `) AS f
+                FROM ` + stats + ` s
+                WHERE s.name = ` + alias + `.name AND ` + trueUpReach(sch) + `
+              ) x
+            ) a ON true
+            LEFT JOIN LATERAL (
+              SELECT max(s.delta_on) AS top,
+                sum(s.created_delta + s.completed_delta + s.failed_delta) AS settled
+              FROM ` + stats + ` s
+              WHERE s.name = ` + alias + `.name AND ` + trueUpReach(sch) + ` AND s.delta_on > a.h
+            ) t ON true`
+}
+
 // tryLock is the try-lock CTE and its guard (tryAdvisoryLock, plans.ts:5273-5282). The lock name is
 // bound at param. A lost race skips the scan rather than running it, and the guard also gates the
 // UPDATE: an empty stats CTE would otherwise still LEFT JOIN and write every count to zero.
@@ -54,7 +189,7 @@ func tryLock(param string) (cte, guard string) {
 }
 
 // QueueStats is the aggregate that counts every gauge of the queues $1 (text[]) on table
-// (getQueueStats with throughput off, plans.ts:4873-5018). It returns one row per name of $1, with
+// (getQueueStats, plans.ts:4873-5018). It returns one row per name of $1, with
 // zeros for a queue that has no live jobs: "deferredCount", "queuedCount", "readyCount",
 // "blockedCount", "activeCount", "failedCount", "liveCount" (waiting, active and failed),
 // "retainedSince" and "retainedRecent" (completed and cancelled jobs that finished since the queue's
@@ -65,7 +200,16 @@ func tryLock(param string) (cte, guard string) {
 // Blocked wins over deferred: a job whose parent has not finished cannot run when its start_after
 // comes round. The live counts are one index-only scan of job_i14, whose predicate liveStates
 // repeats, and the retained counts read job_i16.
-func QueueStats(s, table string) string {
+//
+// With throughput, $3 is the reset threshold in seconds (DeltaResetMax), and each row also carries
+// the counters of the window from the queue's delta_on to the lagged end: "createdDelta" (jobs
+// created, job_i15), "completedDelta" and "failedDelta" (jobs that finished, job_i16), "waitBins"
+// and "runBins" (the LatencySlots histograms of the finished jobs that started), and
+// "readyOldestSeconds" (how long the oldest ready job has waited). "trueUp" is whether the jobs
+// recounted across the windows queue_stats already records outnumber what those snapshots hold, so
+// something committed after its window was counted (the true-up check, trueUpSettled). A queue never
+// counted has no delta_on and counts zero.
+func QueueStats(s, table string, throughput bool) string {
 	now := q(s, "job_now()")
 	jobs := q(s, table)
 	queued := `j.state < '` + StateActive + `'`
@@ -74,6 +218,68 @@ func QueueStats(s, table string) string {
 	ready := queued + ` AND NOT j.blocked AND j.start_after <= ` + now
 	retained := `state IN ('` + StateCompleted + `', '` + StateCancelled + `')`
 	end := deltaWindowEnd(s)
+	var counterSelect, counterJoin, counterLateral string
+	if throughput {
+		finished := `j.state IN ('` + StateCompleted + `', '` + StateFailed + `')`
+		pack := strconv.Itoa(latencyPack)
+		counterSelect = `
+        stats."createdDelta",
+        stats."completedDelta",
+        stats."failedDelta",
+        ` + latencyHistogram(true) + ` as "waitBins",
+        ` + latencyHistogram(false) + ` as "runBins",
+        stats."readyOldestSeconds",
+        COALESCE(stats."recount" > stats."settled", false) as "trueUp",`
+		counterJoin = `
+      LEFT JOIN (
+        SELECT
+            q.name,
+            created."createdDelta",
+            done."completedDelta",
+            done."failedDelta",
+            done."latencyBins",
+            oldest."readyOldestSeconds",
+            recreated.n + refinished.n as "recount",
+            q.settled as "settled"
+          FROM (
+            SELECT q.name, a.h, t.top, t.settled,
+              ` + deltaWindowStart("q", end) + ` AS w_start, ` + end + ` AS w_end
+            FROM ` + q(s, "queue") + ` q` + trueUpSettled(s, "q") + `
+            WHERE q.name = ANY($1::text[])
+          ) q
+          LEFT JOIN LATERAL (
+            SELECT count(*)::int as "createdDelta"
+            FROM ` + jobs + ` j
+            WHERE j.name = q.name AND j.created_on >= q.w_start AND j.created_on < q.w_end
+          ) created ON true
+          LEFT JOIN LATERAL (
+            SELECT
+              (count(*) FILTER (WHERE j.state = '` + StateCompleted + `'))::int as "completedDelta",
+              (count(*) FILTER (WHERE j.state = '` + StateFailed + `'))::int as "failedDelta",
+              array_agg(` + latencyBin(waitSeconds) + ` * ` + pack + ` + ` + latencyBin(runSeconds) + `)
+                FILTER (WHERE ` + finished + ` AND j.started_on IS NOT NULL) as "latencyBins"
+            FROM ` + jobs + ` j
+            WHERE j.name = q.name AND j.completed_on >= q.w_start AND j.completed_on < q.w_end
+          ) done ON true
+          LEFT JOIN LATERAL (
+            SELECT round(extract(epoch from (` + now + ` - min(GREATEST(j.created_on, j.start_after)))))::int as "readyOldestSeconds"
+            FROM ` + jobs + ` j
+            WHERE j.name = q.name AND ` + ready + `
+          ) oldest ON true
+          LEFT JOIN LATERAL (
+            SELECT count(*)::int AS n
+            FROM ` + jobs + ` j
+            WHERE j.name = q.name AND j.created_on >= q.h AND j.created_on < q.top
+          ) recreated ON true
+          LEFT JOIN LATERAL (
+            SELECT count(*)::int AS n
+            FROM ` + jobs + ` j
+            WHERE j.name = q.name AND j.completed_on >= q.h AND j.completed_on < q.top AND ` + finished + `
+          ) refinished ON true
+      ) stats ON stats.name = n.name`
+		counterLateral = `
+      ` + latencyCounts(`stats."latencyBins"`)
+	}
 	return `
     SELECT
         n.name,
@@ -86,7 +292,7 @@ func QueueStats(s, table string) string {
         COALESCE(live."liveCount", 0) as "liveCount",
         since."retainedSince",
         since."retainedRecent",
-        since."retainedFrom",
+        since."retainedFrom",` + counterSelect + `
         singletons."singletonsActive"
       FROM unnest($1::text[]) AS n(name)
       LEFT JOIN (
@@ -127,7 +333,7 @@ func QueueStats(s, table string) string {
             AND j.state = '` + StateActive + `'
             AND j.policy IN ('` + PolicySingleton + `','` + PolicyStately + `')
           GROUP BY 1
-      ) singletons ON singletons.name = n.name
+      ) singletons ON singletons.name = n.name` + counterJoin + counterLateral + `
   `
 }
 
@@ -161,10 +367,32 @@ const gaugeAssignments = `
       active_count = COALESCE(stats."activeCount", 0),
       failed_count = COALESCE(stats."failedCount", 0),`
 
+// throughputAssignments is the SET clause of the throughput counters (throughputAssignments,
+// plans.ts:4598-4615). The right-hand side reads the row as it was before the update, so
+// delta_seconds measures the same window the counts used, and an idle queue still records zero
+// over a real number of seconds. A window that started afresh records NULL seconds. delta_on never
+// moves backwards.
+func throughputAssignments(s string) string {
+	end := deltaWindowEnd(s)
+	seconds := `round(extract(epoch from (` + end + ` - ` + deltaWindowStart("queue", end) + `)))::int`
+	return `
+      created_delta = COALESCE(stats."createdDelta", 0),
+      completed_delta = COALESCE(stats."completedDelta", 0),
+      failed_delta = COALESCE(stats."failedDelta", 0),
+      delta_seconds = CASE WHEN ` + seconds + ` < 0 THEN 0 ELSE ` + seconds + ` END,
+      delta_on = GREATEST(queue.delta_on, ` + end + `),
+      wait_bins = COALESCE(stats."waitBins", ` + emptyBins + `),
+      run_bins = COALESCE(stats."runBins", ` + emptyBins + `),
+      ready_oldest_seconds = COALESCE(stats."readyOldestSeconds", 0),`
+}
+
 // CacheQueueStats is the monitor's count of a claimed chunk of queues, written to their rows
-// (cacheQueueStats with throughput off, plans.ts:5044-5145). Run it inside pgdb.Transaction, for the
-// lock and idle timeouts pg-boss's transaction() sets. $1 is the queue names (text[]), $2 the
-// advisory lock name pgdb.AdvisoryLockName(schema, LockQueueStats).
+// (cacheQueueStats, plans.ts:5044-5145). Run it inside pgdb.Transaction, for the lock and idle
+// timeouts pg-boss's transaction() sets. $1 is the queue names (text[]), $2 the advisory lock name
+// pgdb.AdvisoryLockName(schema, LockQueueStats). With throughput (pg-boss's persistQueueStats), $3
+// is the reset threshold in seconds (DeltaResetMax), the statement also writes the throughput
+// columns (created_delta, completed_delta, failed_delta, delta_seconds, delta_on, wait_bins,
+// run_bins, ready_oldest_seconds), and each returned row carries "trueUp" before "pinSeconds".
 //
 // It takes the stats lock with a try-lock. The instance that gets it counts the queues of $1 with
 // QueueStats and writes every gauge, the retained count and total_count, singletons_active,
@@ -178,8 +406,14 @@ const gaugeAssignments = `
 // counts were written. The queue rows are locked in name order after the aggregate has run (its
 // count over stats finishes the scan first), so no queue row stays locked through the job table
 // scan.
-func CacheQueueStats(s, table string) string {
+func CacheQueueStats(s, table string, throughput bool) string {
 	lock, guard := tryLock("$2")
+	throughputSet, trueUp := "", ""
+	if throughput {
+		throughputSet = throughputAssignments(s)
+		trueUp = `
+      COALESCE(stats."trueUp", false) as "trueUp",`
+	}
 	queue := q(s, "queue")
 	release := `released AS (
       UPDATE ` + queue + ` SET monitor_claim_on = NULL
@@ -194,8 +428,8 @@ func CacheQueueStats(s, table string) string {
     ),
     `
 	return `
-    WITH ` + lock + release + `stats AS (SELECT * FROM (` + QueueStats(s, table) + `) agg WHERE true` + guard + `)
-    UPDATE ` + queue + ` SET` + gaugeAssignments + retainedAssignments(s) + `
+    WITH ` + lock + release + `stats AS (SELECT * FROM (` + QueueStats(s, table, throughput) + `) agg WHERE true` + guard + `)
+    UPDATE ` + queue + ` SET` + gaugeAssignments + retainedAssignments(s) + throughputSet + `
       singletons_active = stats."singletonsActive",
       monitor_on = ` + q(s, "job_now()") + `,
       ready_history = (
@@ -225,7 +459,7 @@ func CacheQueueStats(s, table string) string {
     RETURNING
       queue.name,
       queue.queued_count as "queuedCount",
-      queue.warning_queued as "warningQueueSize",
+      queue.warning_queued as "warningQueueSize",` + trueUp + `
       ` + pinSeconds + ` as "pinSeconds"
   `
 }
@@ -261,7 +495,7 @@ func RefreshQueueStats(s, table string, firstCapture bool) string {
 		lock, guard = tryLock("$2")
 	}
 	return `
-    WITH ` + lock + `stats AS (SELECT * FROM (` + QueueStats(s, table) + `) agg WHERE true` + guard + `)
+    WITH ` + lock + `stats AS (SELECT * FROM (` + QueueStats(s, table, false) + `) agg WHERE true` + guard + `)
     UPDATE ` + q(s, "queue") + ` SET` + gaugeAssignments + retainedAssignments(s) + `
       singletons_active = stats."singletonsActive",
       monitor_on = ` + q(s, "job_now()") + `

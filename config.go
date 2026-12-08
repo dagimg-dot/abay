@@ -96,6 +96,21 @@ type Config struct {
 	// false, the counts run every MonitorInterval whatever they cost, and those warnings are off.
 	MonitorVacuum *bool
 
+	// PersistQueueStats records a history of each queue's statistics: every count also measures
+	// the queue's throughput (the Queue fields CreatedDelta, CompletedDelta, FailedDelta,
+	// DeltaSeconds, DeltaOn, WaitBins, RunBins and ReadyOldestSeconds) and stores one snapshot of
+	// the row in the queue_stats table, which GetQueueStats then reads with its history options.
+	// Default false (pg-boss's persistQueueStats). Set it on the instances that supervise, so the
+	// snapshots are recorded, and on the ones that read the history, so GetQueueStats reads it.
+	PersistQueueStats bool
+
+	// QueueStatRetentionDays is how many days of statistics history the supervisor keeps. The
+	// history is stored in one partition per UTC day, and a day's partition is dropped once it is
+	// more than this many days before today, so a snapshot is kept for between this many days and
+	// one day more. Default 7 (DefaultQueueStatRetentionDays); 1 to 365. pg-boss calls it
+	// queueStatRetentionDays.
+	QueueStatRetentionDays int
+
 	// QueueCacheInterval is how often the in-memory queue cache is reloaded from the database.
 	// Default 60s; 1s to 24h.
 	QueueCacheInterval time.Duration
@@ -151,6 +166,8 @@ const (
 	DefaultSlowQueryWarning     = supervisor.DefaultSlowQuery
 	DefaultFlowInterval         = resolver.DefaultInterval
 	DefaultWarningQueueSize     = supervisor.DefaultWarningQueueSize
+	// DefaultQueueStatRetentionDays is Config.QueueStatRetentionDays' default.
+	DefaultQueueStatRetentionDays = supervisor.DefaultQueueStatRetentionDays
 
 	minSlowQueryWarning = supervisor.MinInterval
 
@@ -162,6 +179,7 @@ const (
 	maxStartRetryDelay      = 30 * time.Second
 	minFlowInterval         = resolver.MinInterval
 	maxFlowInterval         = resolver.MaxInterval
+	maxQueueStatRetention   = supervisor.MaxQueueStatRetentionDays
 )
 
 // settings is a Config with its defaults applied.
@@ -182,6 +200,8 @@ type settings struct {
 	slowQueryWarning       time.Duration
 	warningQueueSize       int
 	monitorVacuum          bool
+	persistQueueStats      bool
+	queueStatRetentionDays int
 	queueCacheInterval     time.Duration
 	cronMonitorInterval    time.Duration
 	clockMonitorInterval   time.Duration
@@ -226,6 +246,7 @@ func (cfg Config) resolve() (settings, error) {
 		startAttempts:          cfg.StartAttempts,
 		listenNotify:           boolOr(cfg.ListenNotify, true),
 		monitorVacuum:          boolOr(cfg.MonitorVacuum, true),
+		persistQueueStats:      cfg.PersistQueueStats,
 		onError:                cfg.OnError,
 		onWarning:              cfg.OnWarning,
 	}
@@ -277,6 +298,16 @@ func (cfg Config) resolve() (settings, error) {
 		errs = append(errs, fmt.Errorf("%w: WarningQueueSize must be at least 1, got %d", ErrInvalidConfig, cfg.WarningQueueSize))
 	default:
 		s.warningQueueSize = cfg.WarningQueueSize
+	}
+	// pg-boss asserts an integer from 1 to POLICY.MAX_RETENTION_DAYS (attorney.ts:872-879); 0
+	// here selects the default.
+	switch {
+	case cfg.QueueStatRetentionDays == 0:
+		s.queueStatRetentionDays = DefaultQueueStatRetentionDays
+	case cfg.QueueStatRetentionDays < 1 || cfg.QueueStatRetentionDays > maxQueueStatRetention:
+		errs = append(errs, fmt.Errorf("%w: QueueStatRetentionDays must be between 1 and %d, got %d", ErrInvalidConfig, maxQueueStatRetention, cfg.QueueStatRetentionDays))
+	default:
+		s.queueStatRetentionDays = cfg.QueueStatRetentionDays
 	}
 	if s.queueCacheInterval, err = interval("QueueCacheInterval", cfg.QueueCacheInterval, DefaultQueueCacheInterval, time.Second, maxInterval); err != nil {
 		errs = append(errs, err)

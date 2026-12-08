@@ -33,8 +33,10 @@
 //
 // The supervisor counts each queue's jobs into its row, fails active jobs that ran past their
 // ExpireIn or missed their heartbeat, so they are retried while they have retries left, and deletes
-// jobs past their retention. Client.GetQueueStats and Client.GetQueue read the counts, and
-// Config.OnWarning hears about a large backlog, a paused queue that holds jobs, and vacuum that
+// jobs past their retention. Client.GetQueueStats and Client.GetQueue read the counts. With
+// Config.PersistQueueStats, each count also measures the queue's throughput and records a snapshot,
+// and Client.GetQueueStats reads that history, raw or downsampled. Config.OnWarning hears about a
+// large backlog, a paused queue that holds jobs, and vacuum that
 // cannot keep up with the job tables. It runs every Config.SuperviseInterval in every started
 // client unless Config.Supervise is false, and Client.Supervise runs a pass on demand. Every
 // instance on a schema may run it: per-queue claims in the database decide which instance does

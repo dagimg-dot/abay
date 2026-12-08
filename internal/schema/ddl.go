@@ -773,3 +773,11 @@ func installStatements(schema string, createSchema bool) ([]string, error) {
 	stmts = append(stmts, api...)
 	return append(stmts, strings.ReplaceAll(insertVersion(), schemaToken, schema)), nil
 }
+
+// EnsureQueueStatsPartitions returns the DO block that creates today's and tomorrow's daily
+// queue_stats partitions, by the UTC date of job_now(), when they are missing, for the configured
+// schema string s, which must have passed ValidateName. The install runs the same block, and the
+// supervisor runs it at the start of each pass with Config.PersistQueueStats.
+func EnsureQueueStatsPartitions(s string) string {
+	return strings.ReplaceAll(ensureQueueStatsPartitions(SQLLiteral(Resolve(s))), schemaToken, s)
+}

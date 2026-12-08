@@ -22,6 +22,10 @@ const (
 	OpMonitorBackoff  = opMonitorBackoff
 	OpJobTableGarbage = opJobTableGarbage
 	OpXminHorizon     = opXminHorizon
+	OpEnsurePartition = opEnsurePartition
+	OpInsertStats     = opInsertStats
+	OpTrueUpStats     = opTrueUpStats
+	OpStatsRetention  = opStatsRetention
 )
 
 // SetBeforeStatement installs a hook that runs before every statement or batch transaction of a

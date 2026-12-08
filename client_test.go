@@ -33,6 +33,8 @@ func TestNewValidatesConfig(t *testing.T) {
 		"flow interval too short":   func() Config { c := base(); c.FlowInterval = 999 * time.Millisecond; return c }(),
 		"flow interval too long":    func() Config { c := base(); c.FlowInterval = 25 * time.Hour; return c }(),
 		"flow interval negative":    func() Config { c := base(); c.FlowInterval = -time.Second; return c }(),
+		"stat retention negative":   func() Config { c := base(); c.QueueStatRetentionDays = -1; return c }(),
+		"stat retention too long":   func() Config { c := base(); c.QueueStatRetentionDays = 366; return c }(),
 	}
 	for name, cfg := range cases {
 		if _, err := New(cfg); !errors.Is(err, ErrInvalidConfig) {
@@ -49,7 +51,8 @@ func TestNewValidatesConfig(t *testing.T) {
 		s.flowInterval != DefaultFlowInterval || DefaultFlowInterval != 5*time.Second ||
 		s.superviseInterval != DefaultSuperviseInterval || s.monitorInterval != DefaultMonitorInterval ||
 		s.maintenanceInterval != DefaultMaintenanceInterval || s.queueCacheInterval != DefaultQueueCacheInterval ||
-		s.cronMonitorInterval != DefaultCronMonitorInterval || s.clockMonitorInterval != DefaultClockMonitorInterval {
+		s.cronMonitorInterval != DefaultCronMonitorInterval || s.clockMonitorInterval != DefaultClockMonitorInterval ||
+		s.persistQueueStats || s.queueStatRetentionDays != DefaultQueueStatRetentionDays || DefaultQueueStatRetentionDays != 7 {
 		t.Errorf("defaults not applied: %+v", s)
 	}
 	if c.Schema() != `"My-Schema"` {

@@ -31,6 +31,10 @@ const (
 	opMonitorBackoff  = "monitor backoff"
 	opJobTableGarbage = "job table garbage"
 	opXminHorizon     = "xmin horizon"
+	opEnsurePartition = "queue stats partitions"
+	opInsertStats     = "insert queue stats"
+	opTrueUpStats     = "true up queue stats"
+	opStatsRetention  = "queue stats retention"
 )
 
 // queueRef is a queue the pass works on.
@@ -54,6 +58,16 @@ func (s *Supervisor) pass(ctx context.Context, names []string, anchor func(), re
 			return ctx.Err()
 		}
 		return &Error{Op: opReadQueues, Err: err}
+	}
+
+	// boss.ts:370-377: today's and tomorrow's queue_stats partitions exist before any snapshot of
+	// this pass is inserted. A failure is reported; the inserts that need the missing partition then
+	// fail and are reported too.
+	if s.cfg.persistQueueStats {
+		s.ensurePartitions(ctx, report)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 	}
 
 	// boss.ts:379-386: group by table, in the order the tables first appear.
@@ -102,9 +116,9 @@ func (s *Supervisor) pass(ctx context.Context, names []string, anchor func(), re
 		return ctx.Err()
 	}
 
-	// boss.ts:410-418: the backoff right after the aggregates it measures, then the vacuum check.
-	// The rest of pg-boss's tail (boss.ts:420-426: warning, queue_stats and instance retention,
-	// reindex) is not built yet; the statistics history adds its queue_stats retention here.
+	// boss.ts:410-421: the backoff right after the aggregates it measures, the vacuum check, then
+	// queue_stats retention. The rest of pg-boss's tail (boss.ts:420-426: warning and instance
+	// retention, reindex) is not built yet.
 	s.applyMonitorBackoff(ctx, report)
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -112,6 +126,12 @@ func (s *Supervisor) pass(ctx context.Context, names []string, anchor func(), re
 	s.checkVacuum(ctx, report)
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if s.cfg.persistQueueStats {
+		s.dropOldPartitions(ctx, report)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 	}
 	return nil
 }
@@ -225,8 +245,14 @@ func (s *Supervisor) monitor(ctx context.Context, table string, names []string, 
 			for _, w := range written {
 				counted[w.name] = w.queuedCount
 			}
-			// Seam for the statistics history (M6b): insert one queue_stats row per queue of written,
-			// the queues this pass wrote counts for, and true up the late ones (boss.ts:476-497).
+			// boss.ts:476-497: one snapshot per queue this pass wrote counts for, never for a chunk
+			// whose count lost the stats lock, then the true-up of the queues counted late.
+			if s.cfg.persistQueueStats && len(written) > 0 {
+				s.recordHistory(ctx, table, written, report)
+				if ctx.Err() != nil {
+					return
+				}
+			}
 			s.warnBacklog(written)
 		}
 	}

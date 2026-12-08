@@ -116,14 +116,16 @@ type superviseComponent struct {
 
 func (s *superviseComponent) start(c *Client, rt *runtime) error {
 	sup, err := supervisor.New(supervisor.Config{
-		Pool:                rt.pool,
-		Schema:              c.cfg.schema,
-		SuperviseInterval:   c.cfg.superviseInterval,
-		MonitorInterval:     c.cfg.monitorInterval,
-		MaintenanceInterval: c.cfg.maintenanceInterval,
-		SlowQuery:           c.cfg.slowQueryWarning,
-		WarningQueueSize:    c.cfg.warningQueueSize,
-		NoMonitorVacuum:     !c.cfg.monitorVacuum,
+		Pool:                   rt.pool,
+		Schema:                 c.cfg.schema,
+		SuperviseInterval:      c.cfg.superviseInterval,
+		MonitorInterval:        c.cfg.monitorInterval,
+		MaintenanceInterval:    c.cfg.maintenanceInterval,
+		SlowQuery:              c.cfg.slowQueryWarning,
+		WarningQueueSize:       c.cfg.warningQueueSize,
+		NoMonitorVacuum:        !c.cfg.monitorVacuum,
+		PersistQueueStats:      c.cfg.persistQueueStats,
+		QueueStatRetentionDays: c.cfg.queueStatRetentionDays,
 		OnError: func(err error) {
 			if se := (*supervisor.Error)(nil); errors.As(err, &se) {
 				c.reportError(superviseOpError(se))
