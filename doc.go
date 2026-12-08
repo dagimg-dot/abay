@@ -211,10 +211,12 @@
 // upsert takes the keys above but singletonSeconds and singletonNextSlot, since an edit keeps the
 // job's throttle slot, plus match ("newest", the default, "oldest" or "all", as UpdateOptions.Match).
 // Exactly one of id and singletonKey selects the job; on a key_strict_fifo queue it must be
-// singletonKey. A key that is present is changed on an edited job and a missing key or JSON null
-// leaves it, so upsert cannot clear deadLetter or heartbeatSeconds as Update can. A groupId without
-// groupTier clears the tier. data NULL keeps an edited job's payload and inserts none; JSON null
-// clears it.
+// singletonKey. A key that is present is changed on an edited job and a missing key leaves it. A
+// JSON null leaves it too, except in deadLetter, heartbeatSeconds and retryDelayMax, where it clears
+// the value as Update does (DeadLetter Ptr(""), Heartbeat Ptr(0), ClearRetryDelayMax); a JSON null
+// in retryDelayMax needs no retryBackoff. On an inserted job a JSON null inherits the queue's
+// setting. A groupId without groupTier clears the tier. data NULL keeps an edited job's payload and
+// inserts none; JSON null clears it.
 //
 // Errors raise and abort the statement, and with it the caller's transaction. A queue, or a
 // deadLetter queue, that does not exist raises SQLSTATE QB001. An unknown key, a value of the wrong

@@ -186,6 +186,29 @@ func apiPart(sql string) string {
 	return apiPartTag + sql + apiPartTag
 }
 
+// upsertClearKeys are the upsert options in which a JSON null clears the column of an edited job, as
+// UpdateOptions clears it in Go. In every other key a JSON null is a missing key. For an inserted job
+// a JSON null inherits the queue's setting, as a missing key does. Ported from pg-boss 12.41.0
+// (plans.ts updateJob): (o.data -> 'key') IS NOT NULL holds for a JSON null, so a null clears the
+// column and an absent key keeps it.
+var upsertClearKeys = []string{
+	"deadLetter",
+	"heartbeatSeconds",
+	"retryDelayMax",
+}
+
+// upsertStripNulls drops from v_job every JSON null but those of upsertClearKeys.
+func upsertStripNulls() string {
+	quoted := make([]string, len(upsertClearKeys))
+	for i, k := range upsertClearKeys {
+		quoted[i] = "'" + k + "'"
+	}
+	return `
+      v_job := (SELECT COALESCE(jsonb_object_agg(e.key, e.value), '{}'::jsonb)
+        FROM jsonb_each(v_job) AS e
+        WHERE jsonb_typeof(e.value) <> 'null' OR e.key IN (` + strings.Join(quoted, ", ") + `));`
+}
+
 // upsertFunction is <schema>.upsert(queue, data, options): Go's Upsert in SQL. It edits the queued
 // job the options select, by id or by singletonKey (with match), and when none matched inserts one;
 // when that insert is refused it edits again. It returns one row per job edited or inserted, (id,
@@ -197,8 +220,9 @@ func apiPart(sql string) string {
 // this one's insert conflict, and concurrent upserts of one key converge on one job (job_i13).
 //
 // The options are upsert's keys (UpsertOptionKeys), validated as send validates its own. A JSON
-// null is a missing key, as in send. Exactly one of id and singletonKey is required, match only
-// with singletonKey. A key_strict_fifo queue requires singletonKey. data NULL keeps an edited job's
+// null is a missing key, as in send, except in the keys of upsertClearKeys, where it clears the
+// value of an edited job. Exactly one of id and singletonKey is required, match only with
+// singletonKey. A key_strict_fifo queue requires singletonKey. data NULL keeps an edited job's
 // payload and inserts none; JSON null clears it. A groupId without groupTier clears the tier, as Go's
 // Group does.
 func upsertFunction(s string) string {
@@ -224,8 +248,7 @@ func upsertFunction(s string) string {
       IF jsonb_typeof(upsert.options) NOT IN ('object', 'null') THEN
         ` + raiseInvalid(`options must be a JSON object, got %`, "upsert.options") + `
       END IF;
-      v_job := CASE WHEN jsonb_typeof(upsert.options) = 'object' THEN upsert.options ELSE '{}'::jsonb END;` + apiValidate(s, upsertKeys()) + `
-      v_job := jsonb_strip_nulls(v_job);
+      v_job := CASE WHEN jsonb_typeof(upsert.options) = 'object' THEN upsert.options ELSE '{}'::jsonb END;` + apiValidate(s, upsertKeys()) + upsertStripNulls() + `
       v_by_key := (v_job->'singletonKey') IS NOT NULL;
       IF v_by_key = ((v_job->'id') IS NOT NULL) THEN
         ` + raiseInvalid(`exactly one of the options id and singletonKey is required`) + `

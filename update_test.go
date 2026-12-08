@@ -209,6 +209,38 @@ func TestUpdateClears(t *testing.T) {
 	}
 }
 
+// ClearRetryDelayMax removes the backoff cap without RetryBackoff, leaving the rest as it is. An
+// update without it leaves the cap, and RetryDelayMax Ptr(0) is a cap of 0, not a clear. An Upsert
+// that inserts with it inherits the queue's cap.
+func TestUpdateClearsRetryDelayMax(t *testing.T) {
+	t.Parallel()
+	c := jobsClient(t, QueueOptions{RetryBackoff: true, RetryDelayMax: Ptr(time.Minute)})
+	id := mustSend(t, c, "q", nil, SendOptions{RetryBackoff: Ptr(true), RetryDelayMax: Ptr(10 * time.Second)})
+	capOf := func() *time.Duration { return mustGetJob(t, c, "q", id).RetryDelayMax }
+
+	mustUpdate(t, c, "q", nil, UpdateOptions{ID: id, RetryLimit: Ptr(5)})
+	if d := capOf(); d == nil || *d != 10*time.Second {
+		t.Fatalf("an update without the cap changed it: %v", d)
+	}
+	mustUpdate(t, c, "q", nil, UpdateOptions{ID: id, ClearRetryDelayMax: true})
+	j := mustGetJob(t, c, "q", id)
+	if j.RetryDelayMax != nil || !j.RetryBackoff || j.RetryLimit != 5 {
+		t.Fatalf("after the clear: cap %v, backoff %v, retry limit %d", j.RetryDelayMax, j.RetryBackoff, j.RetryLimit)
+	}
+	mustUpdate(t, c, "q", nil, UpdateOptions{ID: id, RetryBackoff: Ptr(true), RetryDelayMax: Ptr(time.Duration(0))})
+	if d := capOf(); d == nil || *d != 0 {
+		t.Fatalf("RetryDelayMax 0: cap %v, want 0", d)
+	}
+
+	res := mustUpsert(t, c, "q", nil, UpdateOptions{SingletonKey: "new", ClearRetryDelayMax: true})
+	if res.Inserted != 1 {
+		t.Fatalf("Upsert: %+v", res)
+	}
+	if d := mustGetJob(t, c, "q", res.Jobs[0]).RetryDelayMax; d == nil || *d != time.Minute {
+		t.Fatalf("inserted job cap %v, want the queue's 1m", d)
+	}
+}
+
 // By key, Match picks the newest (the default), the oldest or every queued job with the key, by
 // creation time; other keys and jobs already fetched are left alone.
 func TestUpdateMatch(t *testing.T) {
@@ -337,6 +369,7 @@ func TestUpdateValidation(t *testing.T) {
 		{"q", nil, UpdateOptions{ID: id, RetryDelay: Ptr(1500 * time.Millisecond)}},
 		{"q", nil, UpdateOptions{ID: id, RetryDelayMax: Ptr(time.Second)}},
 		{"q", nil, UpdateOptions{ID: id, RetryBackoff: Ptr(false), RetryDelayMax: Ptr(time.Second)}},
+		{"q", nil, UpdateOptions{ID: id, RetryBackoff: Ptr(true), RetryDelayMax: Ptr(time.Second), ClearRetryDelayMax: true}},
 		{"q", nil, UpdateOptions{ID: id, ExpireIn: -time.Second}},
 		{"q", nil, UpdateOptions{ID: id, ExpireIn: MaxExpireIn + time.Second}},
 		{"q", nil, UpdateOptions{ID: id, Retention: -time.Second}},

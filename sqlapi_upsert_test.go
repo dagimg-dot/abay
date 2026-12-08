@@ -87,6 +87,16 @@ func upsertCases() []upsertCase {
 			sqlOpts: map[string]any{"singletonKey": "u", "startAfter": -90},
 		},
 		{name: "by id", data: "x", opts: UpdateOptions{ID: caseID, RetryLimit: Ptr(0)}, sqlOpts: map[string]any{"id": caseID, "retryLimit": 0}},
+		{
+			name:    "clear dead letter and heartbeat",
+			opts:    UpdateOptions{SingletonKey: "u", DeadLetter: Ptr(""), Heartbeat: Ptr(time.Duration(0))},
+			sqlOpts: map[string]any{"singletonKey": "u", "deadLetter": nil, "heartbeatSeconds": nil},
+		},
+		{
+			name:    "clear retry cap",
+			opts:    UpdateOptions{SingletonKey: "u", ClearRetryDelayMax: true},
+			sqlOpts: map[string]any{"singletonKey": "u", "retryDelayMax": nil},
+		},
 	}
 }
 
@@ -142,8 +152,8 @@ func TestSQLUpsertEqualsGoUpsert(t *testing.T) {
 }
 
 // What the function returns and keeps: one row per job edited or inserted, no row when the insert
-// is refused, data NULL keeps the payload while JSON null clears it, a JSON null option is a
-// missing key, and NOTIFY goes out on a notify queue for an insert or an edit that leaves the job
+// is refused, data NULL keeps the payload while JSON null clears it, a JSON null in an option that
+// cannot be cleared is a missing key, and NOTIFY goes out on a notify queue for an insert or an edit that leaves the job
 // due, never for a deferred one.
 func TestSQLUpsertBehaviour(t *testing.T) {
 	t.Parallel()
@@ -164,7 +174,7 @@ func TestSQLUpsertBehaviour(t *testing.T) {
 	if n := queryInt(t, c, `SELECT count(*) FROM `+c.Schema()+`.job WHERE id = $1 AND upsert_by_key`, id); n != 1 {
 		t.Error("not marked upsert_by_key")
 	}
-	if rows := mustSQLUpsert(t, c, "q", nil, map[string]any{"singletonKey": "k", "priority": 4, "heartbeatSeconds": nil}); len(rows) != 1 || rows[0].inserted || rows[0].id != id {
+	if rows := mustSQLUpsert(t, c, "q", nil, map[string]any{"singletonKey": "k", "priority": 4, "retryLimit": nil}); len(rows) != 1 || rows[0].inserted || rows[0].id != id {
 		t.Fatalf("second upsert: %+v", rows)
 	}
 	if got := listenAll(wait, 300*time.Millisecond); !slices.Equal(got, []string{"q"}) {
@@ -199,6 +209,114 @@ func TestSQLUpsertBehaviour(t *testing.T) {
 	}
 	if n := countJobs(t, c, "x"); n != 1 {
 		t.Errorf("%d jobs in x", n)
+	}
+}
+
+// nullableColumns reads the columns of job id that upsert's JSON null can clear.
+func nullableColumns(t *testing.T, c *Client, queue, id string) map[string]any {
+	t.Helper()
+	row := jobRow(t, c, queue, id)
+	return map[string]any{"dead_letter": row["dead_letter"], "heartbeat_seconds": row["heartbeat_seconds"], "priority": row["priority"]}
+}
+
+// In upsert a JSON null in deadLetter or heartbeatSeconds clears that column of an edited job, as
+// DeadLetter: Ptr("") and Heartbeat: Ptr(0) clear it in Go's Upsert, and an absent key leaves it. A
+// JSON null in another key, here priority, leaves it too. Each step runs through SQL on one job and
+// through Go on its twin, and the two must agree.
+func TestSQLUpsertNullClearsDeadLetterAndHeartbeat(t *testing.T) {
+	t.Parallel()
+	c, _ := startNew(t)
+	mustCreate(t, c, "dlq", QueueOptions{})
+	mustCreate(t, c, "q", QueueOptions{})
+	send := SendOptions{DeadLetter: "dlq", Heartbeat: 30 * time.Second, Priority: 3}
+	send.SingletonKey = "sql"
+	sqlID := mustSend(t, c, "q", nil, send)
+	send.SingletonKey = "go"
+	goID := mustSend(t, c, "q", nil, send)
+
+	for _, step := range []struct {
+		name    string
+		sqlOpts map[string]any
+		goOpts  UpdateOptions
+		want    map[string]any
+	}{
+		{
+			name:    "absent keys leave them",
+			sqlOpts: map[string]any{"retryLimit": 1},
+			goOpts:  UpdateOptions{RetryLimit: Ptr(1)},
+			want:    map[string]any{"dead_letter": "dlq", "heartbeat_seconds": 30.0, "priority": 3.0},
+		},
+		{
+			name:    "null priority is a missing key",
+			sqlOpts: map[string]any{"priority": nil},
+			goOpts:  UpdateOptions{RetryLimit: Ptr(1)},
+			want:    map[string]any{"dead_letter": "dlq", "heartbeat_seconds": 30.0, "priority": 3.0},
+		},
+		{
+			name:    "null clears",
+			sqlOpts: map[string]any{"deadLetter": nil, "heartbeatSeconds": nil},
+			goOpts:  UpdateOptions{DeadLetter: Ptr(""), Heartbeat: Ptr(time.Duration(0))},
+			want:    map[string]any{"dead_letter": nil, "heartbeat_seconds": nil, "priority": 3.0},
+		},
+		{
+			name:    "set again",
+			sqlOpts: map[string]any{"deadLetter": "dlq", "heartbeatSeconds": 20},
+			goOpts:  UpdateOptions{DeadLetter: Ptr("dlq"), Heartbeat: Ptr(20 * time.Second)},
+			want:    map[string]any{"dead_letter": "dlq", "heartbeat_seconds": 20.0, "priority": 3.0},
+		},
+	} {
+		step.sqlOpts["singletonKey"] = "sql"
+		if rows := mustSQLUpsert(t, c, "q", nil, step.sqlOpts); len(rows) != 1 || rows[0].inserted || rows[0].id != sqlID {
+			t.Fatalf("%s: SQL upsert %+v", step.name, rows)
+		}
+		step.goOpts.SingletonKey = "go"
+		if res := mustUpsert(t, c, "q", nil, step.goOpts); res.Updated != 1 || res.Jobs[0] != goID {
+			t.Fatalf("%s: Go upsert %+v", step.name, res)
+		}
+		sqlCols, goCols := nullableColumns(t, c, "q", sqlID), nullableColumns(t, c, "q", goID)
+		for col, want := range step.want {
+			if sqlCols[col] != want || goCols[col] != want {
+				t.Errorf("%s: %s is %v through SQL and %v through Go, want %v", step.name, col, sqlCols[col], goCols[col], want)
+			}
+		}
+	}
+}
+
+// In upsert a JSON null in retryDelayMax clears the backoff cap of an edited job without
+// retryBackoff, as ClearRetryDelayMax does in Go's Upsert, and an absent key leaves it. Each step
+// runs through SQL on one job and through Go on its twin, and the two must agree.
+func TestSQLUpsertNullClearsRetryDelayMax(t *testing.T) {
+	t.Parallel()
+	c, _ := startNew(t)
+	mustCreate(t, c, "q", QueueOptions{})
+	send := SendOptions{RetryBackoff: Ptr(true), RetryDelayMax: Ptr(10 * time.Second)}
+	send.SingletonKey = "sql"
+	sqlID := mustSend(t, c, "q", nil, send)
+	send.SingletonKey = "go"
+	goID := mustSend(t, c, "q", nil, send)
+
+	for _, step := range []struct {
+		name    string
+		sqlOpts map[string]any
+		goOpts  UpdateOptions
+		want    any
+	}{
+		{"absent key leaves it", map[string]any{"retryLimit": 1}, UpdateOptions{RetryLimit: Ptr(1)}, 10.0},
+		{"null clears", map[string]any{"retryDelayMax": nil}, UpdateOptions{ClearRetryDelayMax: true}, nil},
+		{"set again", map[string]any{"retryBackoff": true, "retryDelayMax": 20}, UpdateOptions{RetryBackoff: Ptr(true), RetryDelayMax: Ptr(20 * time.Second)}, 20.0},
+	} {
+		step.sqlOpts["singletonKey"] = "sql"
+		if rows := mustSQLUpsert(t, c, "q", nil, step.sqlOpts); len(rows) != 1 || rows[0].inserted || rows[0].id != sqlID {
+			t.Fatalf("%s: SQL upsert %+v", step.name, rows)
+		}
+		step.goOpts.SingletonKey = "go"
+		if res := mustUpsert(t, c, "q", nil, step.goOpts); res.Updated != 1 || res.Jobs[0] != goID {
+			t.Fatalf("%s: Go upsert %+v", step.name, res)
+		}
+		sqlCap, goCap := jobRow(t, c, "q", sqlID)["retry_delay_max"], jobRow(t, c, "q", goID)["retry_delay_max"]
+		if sqlCap != step.want || goCap != step.want {
+			t.Errorf("%s: retry_delay_max is %v through SQL and %v through Go, want %v", step.name, sqlCap, goCap, step.want)
+		}
 	}
 }
 

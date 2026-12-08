@@ -71,7 +71,12 @@ type UpdateOptions struct {
 	// RetryBackoff sets exponential backoff.
 	RetryBackoff *bool
 	// RetryDelayMax sets the backoff cap. Only valid with RetryBackoff set to true in the same call.
+	// Ptr(time.Duration(0)) is a cap of 0, not a clear; see ClearRetryDelayMax.
 	RetryDelayMax *time.Duration
+	// ClearRetryDelayMax removes the backoff cap, as UpdateQueueOptions.ClearRetryDelayMax does for
+	// a queue. It needs no RetryBackoff and cannot be combined with RetryDelayMax. An inserted job
+	// then inherits the queue's cap. pg-boss takes retryDelayMax: null for this.
+	ClearRetryDelayMax bool
 	// ExpireIn sets how long the job may stay active. 0 leaves it; otherwise 1s to 14 days.
 	ExpireIn time.Duration
 	// Retention sets how long the job may wait to start, counted from its start time (new or kept),
@@ -217,7 +222,14 @@ func (o UpdateOptions) request(method string, data any) (updateRequest, error) {
 	if o.RetryBackoff != nil {
 		p["retryBackoff"] = *o.RetryBackoff
 	}
-	if o.RetryDelayMax != nil {
+	switch {
+	case o.RetryDelayMax != nil && o.ClearRetryDelayMax:
+		return r, invalidArg("RetryDelayMax and ClearRetryDelayMax cannot both be set")
+	case o.ClearRetryDelayMax:
+		// A JSON null clears the column; pg-boss checkUpdateArgs lets a null cap through without
+		// retryBackoff.
+		p["retryDelayMax"] = nil
+	case o.RetryDelayMax != nil:
 		if o.RetryBackoff == nil || !*o.RetryBackoff {
 			return r, invalidArg("RetryDelayMax can only be set if RetryBackoff is true")
 		}
