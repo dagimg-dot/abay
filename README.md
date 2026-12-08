@@ -943,7 +943,7 @@ go test -race ./...
 
 Tests connect to `ABAY_TEST_DATABASE_URL`, by default `postgres://abay:abay@127.0.0.1:5466/abay?sslmode=disable`. Each test creates a schema with a random name and drops it afterwards, so tests run in parallel and leave nothing behind. Tests skip when the database is unreachable; the examples cannot skip, so they fail. Benchmarks run only when asked for: `go test -run '^$' -bench . -benchtime 3s .`
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `go test -race ./...` against PostgreSQL 13, 14, 15, 16, 17 and 18, one job per version. It also checks `gofmt`, `go vet` and `go mod tidy`.
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `go test -race ./...` against PostgreSQL 13, 14, 15, 16, 17 and 18, one job per version. It also checks `gofmt`, `go vet` and `go mod tidy`. On macOS and Windows, where GitHub runs no database, it builds, vets and runs the tests that need none. The database tests skip there, and the root package runs only its `Test` functions, since its examples need a database.
 
 The public package is in the repository root with its tests beside it, and everything else is under `internal/` (SQL builders, schema install, supervisor, scheduler, leader, listener). Design decisions are in [`docs/DESIGN.md`](docs/DESIGN.md).
 

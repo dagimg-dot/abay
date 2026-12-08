@@ -92,3 +92,47 @@ jobs:
 
       - name: go test
         run: go test -race -count=1 ./...
+
+  # GitHub runs service containers only on Linux, so these jobs have no database. They build, vet
+  # and run the tests that need none. ABAY_TEST_DATABASE_URL points at a port nothing listens on,
+  # so every database test skips here; the PostgreSQL matrix above runs them. The examples in the
+  # root package cannot skip and stop the test binary without a database, so -run '^Test' leaves
+  # them out. Every other package is under internal/.
+  portable:
+    name: test (${{ matrix.os }}, no database)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    env:
+      ABAY_TEST_DATABASE_URL: postgres://abay:abay@127.0.0.1:1/abay?sslmode=disable&connect_timeout=5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go build
+        run: go build ./...
+
+      - name: go vet
+        run: go vet ./...
+
+      # On Windows the race detector needs cgo, so it runs only when Go found a C compiler. Without
+      # one the job warns and runs the tests without it.
+      - name: go test (no database)
+        shell: bash
+        run: |
+          race=-race
+          if [ "$RUNNER_OS" = Windows ] && [ "$(go env CGO_ENABLED)" != 1 ]; then
+            echo "::warning::cgo is off on Windows, so the tests run without the race detector"
+            race=
+          fi
+          go test $race -count=1 ./internal/...
+          go test $race -count=1 -run '^Test' .
