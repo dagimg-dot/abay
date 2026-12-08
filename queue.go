@@ -195,7 +195,8 @@ type Queue struct {
 	RunBins            []int
 	ReadyOldestSeconds *int
 	// SingletonsActive is the singleton keys of the active jobs of a singleton or stately queue as
-	// of the last count, nil when there are none. It is informational: fetch never reads it.
+	// of the last count, nil when there are none, with "" for a job that has no key. It is
+	// informational: fetch never reads it.
 	SingletonsActive []string
 
 	// Table is the physical job table holding the queue's jobs: job_common, or the queue's own
@@ -802,6 +803,21 @@ func bins(b []*int32) []int {
 	return out
 }
 
+// keys converts singletons_active, whose NULL element is an active job without a singleton key,
+// to "" for that job.
+func keys(k []*string) []string {
+	if k == nil {
+		return nil
+	}
+	out := make([]string, len(k))
+	for i, v := range k {
+		if v != nil {
+			out[i] = *v
+		}
+	}
+	return out
+}
+
 // scanQueue scans one row of plans.QueueColumns. The table name is validated here, since every
 // job statement interpolates it.
 func scanQueue(row pgx.CollectableRow) (*Queue, error) {
@@ -814,6 +830,7 @@ func scanQueue(row pgx.CollectableRow) (*Queue, error) {
 		warning, deferred, blocked, queued, ready, active, failed int32
 		total, createdDelta, completedDelta, failedDelta          int32
 		waitBins, runBins                                         []*int32
+		singletons                                                []*string
 	)
 	err := row.Scan(
 		&q.Name, &policy, &retryLimit, &retryDelay, &q.RetryBackoff, &retryDelayMax,
@@ -821,7 +838,7 @@ func scanQueue(row pgx.CollectableRow) (*Queue, error) {
 		&q.Paused, &q.PausedOn, &deadLetter,
 		&deferred, &blocked, &warning, &queued, &ready, &active, &failed, &total,
 		&createdDelta, &completedDelta, &failedDelta, &deltaSeconds, &q.DeltaOn,
-		&waitBins, &runBins, &readyOldest, &q.SingletonsActive,
+		&waitBins, &runBins, &readyOldest, &singletons,
 		&q.Table, &q.CreatedOn, &q.UpdatedOn,
 	)
 	if err != nil {
@@ -856,5 +873,6 @@ func scanQueue(row pgx.CollectableRow) (*Queue, error) {
 	q.ReadyOldestSeconds = intPtr(readyOldest)
 	q.WaitBins = bins(waitBins)
 	q.RunBins = bins(runBins)
+	q.SingletonsActive = keys(singletons)
 	return &q, nil
 }

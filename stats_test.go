@@ -2,6 +2,7 @@ package abay
 
 import (
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -296,5 +297,28 @@ func TestQueueWarningQueueSize(t *testing.T) {
 	}
 	if err := c.UpdateQueue(bg, "q", UpdateQueueOptions{WarningQueueSize: Ptr(0)}); err != nil {
 		t.Fatalf("UpdateQueue WarningQueueSize 0: %v", err)
+	}
+}
+
+// An active job without a singleton key in a singleton or stately queue counts in
+// singletons_active as a NULL element. Reading the queue back gives it as "".
+func TestSingletonsActiveWithoutKey(t *testing.T) {
+	t.Parallel()
+	c := jobsClient(t, QueueOptions{Policy: PolicySingleton})
+	mustSend(t, c, "q", nil, SendOptions{})
+	mustSend(t, c, "q", nil, SendOptions{SingletonKey: "k"})
+	if jobs := mustFetch(t, c, "q", FetchOptions{BatchSize: 2}); len(jobs) != 2 {
+		t.Fatalf("fetched %d jobs, want 2", len(jobs))
+	}
+	if err := c.Supervise(bg, "q"); err != nil {
+		t.Fatal(err)
+	}
+	q, err := c.GetQueue(bg, "q")
+	if err != nil {
+		t.Fatalf("GetQueue: %v", err)
+	}
+	got := slices.Sorted(slices.Values(q.SingletonsActive))
+	if !slices.Equal(got, []string{"", "k"}) {
+		t.Fatalf("SingletonsActive %q, want \"\" and \"k\"", q.SingletonsActive)
 	}
 }
