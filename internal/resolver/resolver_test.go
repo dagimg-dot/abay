@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dagimg-dot/abay"
@@ -537,5 +538,133 @@ func TestConfig(t *testing.T) {
 	}
 	if _, err := resolver.New(resolver.Config{Pool: pool, Schema: "abay"}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A flow that names a completed parent not yet passed on can commit its new child and edge while a
+// resolver statement is between its snapshot and its lock on that parent. The statement must still
+// pass the parent on to the new child, or clear nothing.
+//
+// The resolver runs as a role without superuser rights, so a row level security policy applies to
+// it: on the parent that sorts first, the policy waits for an advisory lock the test holds. That
+// holds the statement after its snapshot and before it reaches the flow's parent; the flow commits
+// meanwhile.
+func TestFlowCommitsDuringResolverStatement(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.queue("q", abay.QueueOptions{})
+	ids := e.flow(map[string][]string{"q/a": nil, "q/b": nil, "q/x": {"q/a"}, "q/y": {"q/b"}})
+	first, second := ids["q/a"], ids["q/b"]
+	if second < first {
+		first, second = second, first
+	}
+	e.complete("q", first)
+	e.complete("q", second)
+
+	role := fmt.Sprintf("abay_t_role_%d", rand.Uint64())
+	var table string
+	if err := e.pool.QueryRow(bg, `SELECT table_name FROM `+e.schema+`.queue WHERE name = 'q'`).Scan(&table); err != nil {
+		t.Fatal(err)
+	}
+	const key = 7_340_518
+	for _, sql := range []string{
+		`CREATE ROLE ` + role + ` NOLOGIN`,
+		`GRANT USAGE ON SCHEMA ` + e.schema + ` TO ` + role,
+		`GRANT ALL ON ALL TABLES IN SCHEMA ` + e.schema + ` TO ` + role,
+		`GRANT ALL ON ALL SEQUENCES IN SCHEMA ` + e.schema + ` TO ` + role,
+		`CREATE FUNCTION ` + e.schema + `.hold(id uuid) RETURNS bool LANGUAGE plpgsql AS $$
+		  BEGIN
+		    IF id = '` + first + `' THEN PERFORM pg_advisory_xact_lock_shared(` + fmt.Sprint(key) + `); END IF;
+		    RETURN true;
+		  END $$`,
+		`ALTER TABLE ` + e.schema + `.` + table + ` ENABLE ROW LEVEL SECURITY`,
+		`CREATE POLICY hold ON ` + e.schema + `.` + table + ` TO ` + role + ` USING (` + e.schema + `.hold(id)) WITH CHECK (true)`,
+	} {
+		if _, err := e.pool.Exec(bg, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = e.pool.Exec(context.Background(), `DROP OWNED BY `+role)
+		_, _ = e.pool.Exec(context.Background(), `DROP ROLE `+role)
+	})
+
+	pc, err := pgxpool.ParseConfig(testdb.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc.MaxConns = 2
+	pc.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, `SET ROLE `+role)
+		return err
+	}
+	rpool, err := pgxpool.NewWithConfig(bg, pc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rpool.Close()
+	log := &errorLog{}
+	r, err := resolver.New(resolver.Config{Pool: rpool, Schema: e.schema, OnError: log.onError})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Stop()
+
+	hold, err := e.pool.Begin(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = hold.Rollback(bg) }()
+	if _, err := hold.Exec(bg, `SELECT pg_advisory_xact_lock($1)`, key); err != nil {
+		t.Fatal(err)
+	}
+	// The flow locks the second parent and adds its child and edge, uncommitted.
+	tx, err := e.pool.Begin(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(bg) }()
+	child, err := e.c.Flow(bg, []abay.FlowJob{{Key: "c", Queue: "q", DependsOnJobs: []abay.JobRef{{Queue: "q", ID: second}}}},
+		abay.FlowOptions{DB: tx})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Resolve(bg)
+		done <- err
+	}()
+	waitFor(t, "the resolver statement waiting on the first parent", func() bool {
+		// The statement that locks the parents, before the fix or after it.
+		return e.int(`SELECT count(*)::int FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND wait_event = 'advisory'
+			AND query LIKE '%j.blocking%' AND query LIKE '%SKIP LOCKED%'`) > 0
+	})
+	if err := tx.Commit(bg); err != nil {
+		t.Fatal(err)
+	}
+	if err := hold.Rollback(bg); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// Later passes pass on whatever the first left.
+	for range 3 {
+		if _, err := r.Resolve(bg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if errs := log.errors(); len(errs) > 0 {
+		t.Fatalf("OnError: %v", errs)
+	}
+	for _, k := range []string{"q/x", "q/y"} {
+		if e.blocked(ids[k]) {
+			t.Fatalf("child %s is still blocked", k)
+		}
+	}
+	if e.blocked(child["c"]) {
+		t.Fatalf("the flow's child of %s is still blocked; the parent's blocking is %d", second,
+			e.int(`SELECT blocking::int FROM `+e.schema+`.job WHERE id = $1`, second))
 	}
 }

@@ -11,12 +11,14 @@
 //  1. Read the queues: every queue, or the ones a hint names (lines 137-138).
 //  2. Group them by physical table (queue.table_name) and walk each group in chunks of 100 names
 //     (lines 140-162).
-//  3. For each chunk run plans.ResolveFlowJobs, again while a batch resolves a full BatchSize
-//     parents, at most plans.FlowMaxBatchesPerPass times (lines 164-177).
+//  3. For each chunk run a batch, again while a batch resolves a full BatchSize parents, at most
+//     plans.FlowMaxBatchesPerPass times (lines 164-177). A batch is one transaction of two
+//     statements: plans.LockResolvableParents locks the parents, then plans.ResolveFlowJobs passes
+//     them on, with a snapshot taken after the locks (pg-boss runs one statement).
 //
-// Each statement commits on its own. It is safe to run on any number of instances at once: parents
+// Each batch commits on its own. It is safe to run on any number of instances at once: parents
 // are locked with SKIP LOCKED, so concurrent passes take disjoint parents, and each parent is passed
-// on once because the same statement clears its blocking flag.
+// on once because the same transaction clears its blocking flag.
 //
 // # When a pass runs
 //
@@ -64,6 +66,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dagimg-dot/abay/internal/claimtimer"
+	"github.com/dagimg-dot/abay/internal/pgdb"
 	"github.com/dagimg-dot/abay/internal/plans"
 	"github.com/dagimg-dot/abay/internal/schema"
 )
@@ -456,14 +459,34 @@ func (r *Resolver) pass(ctx context.Context, names []string) (int, error) {
 	return total, nil
 }
 
-// resolveBatch runs one ResolveFlowJobs statement and reports the queues it released children in.
+// resolveBatch runs one batch in a transaction, LockResolvableParents and then ResolveFlowJobs for
+// the parents it locked, and reports the queues it released children in. The second statement
+// takes its snapshot after the locks, so it sees the edges of every Flow that committed before
+// them; a Flow that comes later waits for this transaction and finds the parent passed on.
 func (r *Resolver) resolveBatch(ctx context.Context, table string, names []string) (int, error) {
 	var resolved int
 	var released []string
 	var dueIn []float64
 	err := r.statement(ctx, opResolve, func() error {
-		return r.cfg.pool.QueryRow(ctx, plans.ResolveFlowJobs(r.cfg.schema, table), names, r.cfg.batchSize).
-			Scan(&resolved, &released, &dueIn)
+		return pgdb.InTx(ctx, r.cfg.pool, func(tx pgx.Tx) error {
+			rows, err := tx.Query(ctx, plans.LockResolvableParents(r.cfg.schema, table), names, r.cfg.batchSize)
+			if err != nil {
+				return err
+			}
+			var pnames, pids []string
+			var name, id string
+			if _, err := pgx.ForEachRow(rows, []any{&name, &id}, func() error {
+				pnames, pids = append(pnames, name), append(pids, id)
+				return nil
+			}); err != nil {
+				return err
+			}
+			if len(pids) == 0 {
+				return nil
+			}
+			return tx.QueryRow(ctx, plans.ResolveFlowJobs(r.cfg.schema, table), pnames, pids).
+				Scan(&resolved, &released, &dueIn)
+		})
 	})
 	if err != nil {
 		return 0, fmt.Errorf("resolver: %s (table %s): %w", opResolve, table, err)

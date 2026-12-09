@@ -10,14 +10,14 @@ import "github.com/dagimg-dot/abay/internal/schema"
 // the parents it still waits for; job_dependency holds one row per edge. Fetch skips blocked jobs
 // (job_i11 and every fetch predicate hold NOT blocked). Completing a parent does nothing to its
 // children: the flow resolver (internal/resolver) decrements them out of band with
-// ResolveFlowJobs, which keeps completion cheap (pg-boss #824).
+// LockResolvableParents and ResolveFlowJobs, which keeps completion cheap (pg-boss #824).
 
-// FlowBatchSize is how many completed blocking parents one ResolveFlowJobs statement locks at most
-// (FLOW_BATCH_SIZE, plans.ts:3936). The resolver repeats the statement while a batch comes back
-// full, so it only bounds the lock footprint and the cost of one statement.
+// FlowBatchSize is how many completed blocking parents one resolver batch locks at most
+// (FLOW_BATCH_SIZE, plans.ts:3936). The resolver repeats the batch while it comes back full, so it
+// only bounds the lock footprint and the cost of one batch.
 const FlowBatchSize = 1000
 
-// FlowMaxBatchesPerPass caps the ResolveFlowJobs statements one pass runs for one chunk of queues,
+// FlowMaxBatchesPerPass caps the resolver batches one pass runs for one chunk of queues,
 // so a large backlog cannot hold the resolver; the rest waits for the next pass
 // (MAX_BATCHES_PER_PASS, navigator.ts:15).
 const FlowMaxBatchesPerPass = 100
@@ -37,40 +37,56 @@ func TrySetFlowTime(s string) string {
   `
 }
 
-// ResolveFlowJobs is one batch of the flow resolver over one physical job table (resolveFlowJobs
-// with lockedChildrenCte and unblockChildrenUpdate, plans.ts:3001-3027, 3945-3982). $1 is the
-// queue names of the batch's chunk (text[]), for partition pruning, and $2 the batch size (int,
-// FlowBatchSize; pg-boss interpolates it).
+// LockResolvableParents starts one batch of the flow resolver over one physical job table: it locks
+// up to $2 (int, FlowBatchSize) completed parents of the queues $1 (text[]) that still have
+// blocking set, in (name, id) order with SKIP LOCKED, through job_i9, and returns their "name" and
+// "id" (text). ResolveFlowJobs passes them on in the same transaction.
 //
-// It locks up to $2 completed parents that still have blocking set, in (name, id) order with SKIP
-// LOCKED, through job_i9. It decrements each child of those parents by the number of them it
-// depends on, unblocks the children that reach zero and moves their start_after up to now when it
-// is earlier, and clears blocking on the parents, so each completed parent is passed on exactly
-// once: concurrent resolvers take disjoint parents, and a cleared parent leaves job_i9. Children
-// are reached through the parent job table, since they can be in any queue, and are locked in
-// (name, id) order so two resolvers that share children cannot deadlock. GREATEST(..., 0) guards
-// the count. A failed or cancelled parent is never resolved: its children stay blocked until they
-// are settled by hand, or the parent is retried, resumed or redriven and completes.
+// abay change: pg-boss locks the parents and reads their edges in one statement, whose snapshot is
+// older than its locks. A Flow naming an existing parent (DependsOnJobs, an abay addition) holds the
+// parent locked until it commits its new child and edge; one that commits after that snapshot was
+// taken and before the lock is reached would go unseen, and its child would never be released. The
+// edges are therefore read by a later statement, whose snapshot follows the locks.
+func LockResolvableParents(s, table string) string {
+	return `
+    SELECT j.name, j.id::text
+    FROM ` + q(s, table) + ` j
+    WHERE j.blocking
+      AND j.state = '` + StateCompleted + `'
+      AND j.name = ANY($1::text[])
+    ORDER BY j.name, j.id
+    FOR UPDATE OF j SKIP LOCKED
+    LIMIT $2
+  `
+}
+
+// ResolveFlowJobs is the rest of one batch of the flow resolver over one physical job table
+// (resolveFlowJobs with lockedChildrenCte and unblockChildrenUpdate, plans.ts:3001-3027,
+// 3945-3982), for the parents LockResolvableParents locked in the same transaction: $1 is their
+// queue names (text[]) and $2 their ids (uuid[]), aligned.
 //
-// It returns one row: "resolved", how many parents the batch passed on (the resolver repeats while
-// it equals $2), and, abay addition, "released" (text[]) and "due_in" (float8[], seconds, aligned
-// with "released"): each queue in which a child was unblocked, in name order, and how long until
-// its earliest released child is due (zero or less is now). The "notified" CTE sends one NOTIFY
-// per such queue that has notify set and holds a released child due now, committed with the
-// batch, as the fail and redrive statements do (abay addition: pg-boss's resolver wakes nobody).
+// It decrements each child of those parents by the number of them it depends on, unblocks the
+// children that reach zero and moves their start_after up to now when it is earlier, and clears
+// blocking on the parents, so each completed parent is passed on exactly once: concurrent
+// resolvers lock disjoint parents, and a cleared parent leaves job_i9. Children are reached
+// through the parent job table, since they can be in any queue, and are locked in (name, id) order
+// so two resolvers that share children cannot deadlock. GREATEST(..., 0) guards the count. A failed
+// or cancelled parent is never resolved: its children stay blocked until they are settled by hand,
+// or the parent is retried, resumed or redriven and completes.
+//
+// It returns one row: "resolved", how many parents the batch passed on, and, abay addition,
+// "released" (text[]) and "due_in" (float8[], seconds, aligned with "released"): each queue in
+// which a child was unblocked, in name order, and how long until its earliest released child is
+// due (zero or less is now). The "notified" CTE sends one NOTIFY per such queue that has notify
+// set and holds a released child due now, committed with the batch, as the fail and redrive
+// statements do (abay addition: pg-boss's resolver wakes nobody).
 func ResolveFlowJobs(s, table string) string {
 	jobs := q(s, BaseJobTable)
 	now := q(s, "job_now()")
 	return `
     WITH locked_parents AS (
-      SELECT j.name, j.id
-      FROM ` + q(s, table) + ` j
-      WHERE j.blocking
-        AND j.state = '` + StateCompleted + `'
-        AND j.name = ANY($1::text[])
-      ORDER BY j.name, j.id
-      FOR UPDATE OF j SKIP LOCKED
-      LIMIT $2
+      SELECT p.name, p.id
+      FROM unnest($1::text[], $2::uuid[]) AS p(name, id)
     ),
     decremented AS (
       SELECT d.child_name, d.child_id, COUNT(*)::int AS n
