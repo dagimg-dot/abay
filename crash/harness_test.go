@@ -37,11 +37,15 @@ const (
 )
 
 // stopBound is how long Stop may take with context.Background(), also while the server does not
-// answer: a Leader's release (LeaseTTL), StopTimeout and StopHandlerWait for the handlers, 5s each
-// for the workers' flush and the supervisor's hand-back, and 5s shared by the last steps (the
-// registry's stop mark, the warning writes and the closing of the pool, which abay does not wait
-// for past that).
-const stopBound = leaseTTL + stopTimeout + abay.StopHandlerWait + 3*5*time.Second
+// answer: a Leader's release (LeaseTTL), StopTimeout and StopHandlerWait for the handlers, and 5s
+// shared by every wait on the database after them (the workers' last statements, the supervisor's
+// hand-back, the registry's stop mark, the warning writes and the closing of the pool, which abay
+// does not wait for past that). stopSlack covers the scheduling around those timers: the steps end
+// on their bounds, one after another, when the server is frozen.
+const stopBound = leaseTTL + stopTimeout + abay.StopHandlerWait + 5*time.Second + stopSlack
+
+// stopSlack is the margin stopBound adds to the sum of Stop's timers.
+const stopSlack = 2 * time.Second
 
 // env is one scenario's world: a server, the schema, the clients and what they did.
 type env struct {

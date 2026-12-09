@@ -105,8 +105,10 @@ type runtime struct {
 	// running are the components started so far, in start order.
 	running []component
 	// registered is set once the instance registry has started on this runtime. shutdown stops it
-	// after every component, within stopFinalTimeout.
+	// after every component, within the final budget.
 	registered bool
+	// final is the budget Stop's last waits on the database share (see stopFinalTimeout).
+	final stopBudget
 
 	// warnings writes this runtime's warnings to the warning table; nil without
 	// Config.PersistWarnings.
@@ -423,10 +425,10 @@ func (c *Client) checkJobIndexes(ctx context.Context, rt *runtime) {
 // returns a *HandlersRunningError (errors.Is ErrHandlersRunning) naming how many and on which
 // queues; it also wraps ctx's error when ctx ended first. So Stop(context.Background()) returns
 // within StopTimeout plus StopHandlerWait, plus a few seconds for statements in flight. While the
-// database answers nothing that is at most a Leader's LeaseTTL, 5 seconds for the workers' last
-// statements, 5 for the supervisor's hand-back and 5 shared by the registry's stop mark, the
-// warning writes and the closing of a pool abay opened. A pool that is not closed by then finishes
-// closing in the background.
+// database answers nothing that is at most a Leader's LeaseTTL plus 5 seconds, shared by every wait
+// on the database after the handlers: the workers' last statements, the supervisor's hand-back,
+// the registry's stop mark, the warning writes and the closing of a pool abay opened. A pool that
+// is not closed by then finishes closing in the background.
 //
 // A ctx that is already done is a fast path: Stop skips the grace period, fails the held jobs at
 // once, cancels the handlers and does not wait for them. The context of signal.NotifyContext is done
@@ -492,10 +494,11 @@ func (c *Client) shutdown(ctx context.Context, rt *runtime) error {
 		}
 	}
 	rt.running = nil
-	// The steps after the components share one budget, whatever ctx says, so a database that does
-	// not answer holds Stop here for stopFinalTimeout once rather than once per step.
-	fctx, fcancel := context.WithTimeout(context.WithoutCancel(ctx), stopFinalTimeout)
-	defer fcancel()
+	// The waits after the components draw on the same budget as the workers' flush and the
+	// supervisor's hand-back, whatever ctx says, so a database that does not answer holds Stop for
+	// stopFinalTimeout once rather than once per step.
+	fctx := rt.final.context()
+	defer rt.final.release()
 	if rt.registered {
 		c.registry.stop(fctx)
 	}
@@ -510,9 +513,34 @@ func (c *Client) shutdown(ctx context.Context, rt *runtime) error {
 	return errors.Join(errs...)
 }
 
-// stopFinalTimeout bounds the last steps of Stop together: the registry's stop mark, the warning
-// writes in flight and the closing of abay's own pool. They run even when Stop's context has ended.
+// stopFinalTimeout bounds together Stop's waits on the database once the handlers are done or given
+// up on: the workers' statements in flight (the fail of held jobs, a claim landing), the
+// supervisor's hand-back of unfinished maintenance claims, the registry's stop mark, the warning
+// writes in flight and the closing of abay's own pool. The budget starts at the first of these
+// waits and runs even when Stop's context has ended, so a Stop with an expired context, as from a
+// signal handler, still fails the jobs it holds. abay choice: pg-boss waits for them without a
+// bound (index.ts:409-412).
 const stopFinalTimeout = 5 * time.Second
+
+// stopBudget is one runtime's stopFinalTimeout: a context whose deadline is set the first time a
+// step asks for it.
+type stopBudget struct {
+	once   sync.Once
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// context returns the budget's context, starting the budget on the first call.
+func (b *stopBudget) context() context.Context {
+	b.once.Do(func() { b.ctx, b.cancel = context.WithTimeout(context.Background(), stopFinalTimeout) })
+	return b.ctx
+}
+
+// release frees the budget's timer once Stop no longer waits on it.
+func (b *stopBudget) release() {
+	b.context()
+	b.cancel()
+}
 
 // closePool closes pool and waits for it until ctx ends. pgxpool's Close waits until every
 // connection is released and closed. A connection to a server that does not answer takes up to 15

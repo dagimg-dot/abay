@@ -146,10 +146,11 @@ func (p *freezeProxy) via() string {
 }
 
 // Stop(context.Background()) of a client on a pool abay opened returns within its bound while the
-// server answers nothing: StopTimeout and StopHandlerWait for the handlers, stopFlushTimeout for the
-// workers' last statements and stopFinalTimeout for the rest. The steps after the workers share one
-// budget, and abay does not wait for pgxpool's Close past it: pgx gives a connection to a server
-// that does not answer 15 seconds to close, more while a ping of an abandoned Acquire holds it.
+// server answers nothing: StopTimeout and StopHandlerWait for the handlers, then stopFinalTimeout
+// once for every wait on the database after them (the workers' last statements, the supervisor's
+// hand-back, the registry's stop mark, the warning writes and the pool). abay does not wait for
+// pgxpool's Close past that: pgx gives a connection to a server that does not answer 15 seconds to
+// close, more while a ping of an abandoned Acquire holds it.
 func TestStopFrozenServer(t *testing.T) {
 	t.Parallel()
 	cfg := testConfig(t)
@@ -160,6 +161,10 @@ func TestStopFrozenServer(t *testing.T) {
 	cfg.StopTimeout = time.Second
 	cfg.PersistWarnings = true
 	cfg.InstanceHeartbeat = time.Second
+	cfg.Supervise = Ptr(true)
+	cfg.SuperviseInterval = time.Second
+	cfg.MonitorInterval = time.Second
+	cfg.MaintenanceInterval = time.Second
 
 	setup := startClient(t, direct)
 	mustCreate(t, setup, "q", QueueOptions{})
@@ -192,7 +197,7 @@ func TestStopFrozenServer(t *testing.T) {
 	p.freeze()
 	time.Sleep(time.Second)
 
-	bound := cfg.StopTimeout + StopHandlerWait + stopFlushTimeout + stopFinalTimeout + 2*time.Second
+	bound := cfg.StopTimeout + StopHandlerWait + stopFinalTimeout + 2*time.Second
 	start := time.Now()
 	stopped := make(chan error, 1)
 	go func() { stopped <- c.Stop(bg) }()

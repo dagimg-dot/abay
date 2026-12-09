@@ -270,11 +270,13 @@ func (s *superviseComponent) start(c *Client, rt *runtime) error {
 }
 
 // stop stops the supervisor: it disarms the timer, cancels a pass in flight, background or manual,
-// and waits for it. Supervisor.Stop takes no context, so it runs in its own goroutine and stop
-// returns when ctx ends first; the pass, already cancelled, then finishes on its own.
+// and waits for it, whose last statements hand back unfinished maintenance claims. Supervisor.Stop
+// takes no context, so it runs in its own goroutine, and stop returns when ctx ends first or Stop's
+// final budget (stopFinalTimeout) runs out; the pass, already cancelled, then finishes on its own
+// and reports a failed hand-back through OnError.
 func (s *superviseComponent) stop(ctx context.Context) error {
 	s.mu.Lock()
-	sup := s.sup
+	sup, rt := s.sup, s.rt
 	s.sup, s.rt = nil, nil
 	s.mu.Unlock()
 	if sup == nil {
@@ -290,6 +292,8 @@ func (s *superviseComponent) stop(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		return fmt.Errorf("abay: stop supervisor: %w", ctx.Err())
+	case <-rt.final.context().Done():
+		return nil
 	}
 }
 

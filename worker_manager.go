@@ -21,10 +21,6 @@ var settleRetryDelays = []time.Duration{250 * time.Millisecond, time.Second}
 // on the pool's own timeouts.
 const workerOpTimeout = time.Minute
 
-// stopFlushTimeout bounds how long Stop, once its context has ended, still waits for workers'
-// statements in flight (abay choice; pg-boss waits for them without a bound, index.ts:409-412).
-const stopFlushTimeout = 5 * time.Second
-
 // StopHandlerWait is how long Stop waits for handlers to return after Config.StopTimeout has passed,
 // their jobs have been failed and their contexts cancelled with ErrShutdown. A handler that has not
 // returned by then is left running, and Stop returns a *HandlersRunningError. abay choice: pg-boss
@@ -196,14 +192,12 @@ func (m *workerManager) stop(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 	// Nothing is waited for any more, handlers included. Statements already in flight (the fail of
-	// held jobs, a claim landing) still get stopFlushTimeout to finish, so a Stop called with an
-	// expired context, as from a signal handler, still fails what it holds.
+	// held jobs, a claim landing) still get until Stop's final budget ends (stopFinalTimeout), so a
+	// Stop called with an expired context, as from a signal handler, still fails what it holds.
 	g.endHard()
-	flush := time.NewTimer(stopFlushTimeout)
-	defer flush.Stop()
 	select {
 	case <-allDone:
-	case <-flush.C:
+	case <-g.rt.final.context().Done():
 	}
 	if n, queues := g.stillRunning(); n > 0 {
 		return &HandlersRunningError{Count: n, Queues: queues, Err: ctx.Err()}
