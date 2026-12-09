@@ -80,20 +80,67 @@ func LockResolvableParents(s, table string) string {
 // due (zero or less is now). The "notified" CTE sends one NOTIFY per such queue that has notify
 // set and holds a released child due now, committed with the batch, as the fail and redrive
 // statements do (abay addition: pg-boss's resolver wakes nobody).
+//
+// abay change: it also returns "missed_names" (text[]), "missed_ids" (text[]) and "missed_n"
+// (int[]), aligned: the blocked children it could not decrement because a concurrent statement
+// deleted them while this one waited for their lock. A fail deletes a job and inserts it again;
+// under READ COMMITTED the inserted row is newer than this statement's snapshot, so the child would
+// keep its count although its parent is passed on, and stay blocked for good. The resolver passes
+// the missed children to RedecrementFlowChildren in the same transaction. pg-boss's statements,
+// which these are ported from, lose the decrement.
 func ResolveFlowJobs(s, table string) string {
-	jobs := q(s, BaseJobTable)
-	now := q(s, "job_now()")
 	return `
     WITH locked_parents AS (
       SELECT p.name, p.id
       FROM unnest($1::text[], $2::uuid[]) AS p(name, id)
     ),
-    decremented AS (
+    ` + flowChildren(s, `
       SELECT d.child_name, d.child_id, COUNT(*)::int AS n
-      FROM ` + q(s, "job_dependency") + ` d
+      FROM `+q(s, "job_dependency")+` d
       JOIN locked_parents p ON d.parent_name = p.name
         AND d.parent_id = p.id
-      GROUP BY d.child_name, d.child_id
+      GROUP BY d.child_name, d.child_id`) + `,
+    cleared AS (
+      UPDATE ` + q(s, table) + ` j
+      SET blocking = false
+      FROM locked_parents p
+      WHERE j.name = p.name
+        AND j.id = p.id
+      RETURNING 1
+    )
+    SELECT
+      (SELECT count(*) FROM cleared)::int AS resolved,
+      ` + flowChildrenResult(s) + `
+    ` + notifiedRef + `
+  `
+}
+
+// RedecrementFlowChildren decrements the children ResolveFlowJobs missed, in the same transaction
+// and after it, so with a snapshot that sees the rows inserted in their place: $1 is their queue
+// names (text[]), $2 their ids (uuid[]) and $3 how much each is decremented by (int[]), aligned,
+// as ResolveFlowJobs returned them. Each was left alone by the statement that missed it, so it is
+// decremented once. It returns "released", "due_in" and the children it missed in turn, as
+// ResolveFlowJobs does; the resolver repeats it while any are missed.
+func RedecrementFlowChildren(s string) string {
+	return `
+    WITH ` + flowChildren(s, `
+      SELECT d.child_name, d.child_id, d.n
+      FROM unnest($1::text[], $2::uuid[], $3::int[]) AS d(child_name, child_id, n)`) + `
+    SELECT
+      ` + flowChildrenResult(s) + `
+    ` + notifiedRef + `
+  `
+}
+
+// flowChildren is the CTE chain, without the leading WITH, that passes completed parents on to
+// their children. decremented selects child_name, child_id and n, how much to decrement each child
+// by. It locks the children in (name, id) order and decrements them (locked_children, unblocked),
+// and defines released, notified and missed: the children decremented names that the statement's
+// snapshot shows blocked but that were deleted before their lock was granted.
+func flowChildren(s, decremented string) string {
+	jobs := q(s, BaseJobTable)
+	now := q(s, "job_now()")
+	return `decremented AS (` + decremented + `
     ),
     locked_children AS (
       SELECT j.name, j.id, d.n
@@ -116,14 +163,6 @@ func ResolveFlowJobs(s, table string) string {
         AND j.id = lc.id
       RETURNING j.name, j.blocked, j.start_after
     ),
-    cleared AS (
-      UPDATE ` + q(s, table) + ` j
-      SET blocking = false
-      FROM locked_parents p
-      WHERE j.name = p.name
-        AND j.id = p.id
-      RETURNING 1
-    ),
     released AS (
       SELECT name, min(start_after) AS start_after
       FROM unblocked
@@ -135,13 +174,30 @@ func ResolveFlowJobs(s, table string) string {
       FROM released r
       JOIN ` + q(s, "queue") + ` nq ON nq.name = r.name
       WHERE nq.notify AND r.start_after <= ` + now + `
-    )
-    SELECT
-      (SELECT count(*) FROM cleared)::int AS resolved,
-      COALESCE((SELECT array_agg(name ORDER BY name) FROM released), '{}'::text[]) AS released,
-      COALESCE((SELECT array_agg(date_part('epoch', start_after - ` + now + `)::float8 ORDER BY name) FROM released), '{}'::float8[]) AS due_in
-    ` + notifiedRef + `
-  `
+    ),
+    missed AS (
+      SELECT d.child_name, d.child_id, d.n
+      FROM decremented d
+      JOIN ` + jobs + ` j ON j.name = d.child_name
+        AND j.id = d.child_id
+      WHERE j.blocked
+        AND NOT EXISTS (
+          SELECT 1 FROM locked_children lc
+          WHERE lc.name = d.child_name
+            AND lc.id = d.child_id
+        )
+    )`
+}
+
+// flowChildrenResult is the select list of flowChildren's outcome: "released", "due_in",
+// "missed_names", "missed_ids" and "missed_n".
+func flowChildrenResult(s string) string {
+	now := q(s, "job_now()")
+	return `COALESCE((SELECT array_agg(name ORDER BY name) FROM released), '{}'::text[]) AS released,
+      COALESCE((SELECT array_agg(date_part('epoch', start_after - ` + now + `)::float8 ORDER BY name) FROM released), '{}'::float8[]) AS due_in,
+      COALESCE((SELECT array_agg(child_name ORDER BY child_name, child_id) FROM missed), '{}'::text[]) AS missed_names,
+      COALESCE((SELECT array_agg(child_id::text ORDER BY child_name, child_id) FROM missed), '{}'::text[]) AS missed_ids,
+      COALESCE((SELECT array_agg(n ORDER BY child_name, child_id) FROM missed), '{}'::int[]) AS missed_n`
 }
 
 // InsertDependencies inserts flow edges (insertDependencies, plans.ts:5351-5365). $1 is the JSON

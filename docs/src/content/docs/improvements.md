@@ -18,6 +18,7 @@ abay's design and SQL come from [pg-boss](https://github.com/timgit/pg-boss) 12.
 ## Bugs abay does not have
 
 - **A job given back cannot run twice.** pg-boss's `restoreJobs` has no guard, so a job claimed again in the meantime is reset and runs a second time. abay gives back only the attempt its own fetch claimed.
+- **A flow child failed while its parent is being passed on is still released.** A fail rewrites the job's row, and with pg-boss's statements, which abay's are ported from, a resolver waiting for that row loses its decrement: the child stays blocked for good, even after a retry. abay decrements the rewritten row in the same transaction.
 - **A give-back inside your transaction cannot break it.** Each restore runs in a savepoint. In pg-boss the first refused restore aborts your whole transaction.
 - **A failed local give-back keeps the batch:** the rest of the batch still runs. pg-boss runs none of it.
 - **Settling nothing is an error.** `Complete`, `Fail`, `Cancel` and `Touch` return `ErrNotSettled` when fewer jobs were settled than asked for. pg-boss returns `affected: 0` silently, and plans the same change for its next major version.

@@ -1107,3 +1107,54 @@ func TestFlowTwoClientsConcurrent(t *testing.T) {
 		}
 	}
 }
+
+// A child failed by id while the resolver passes on its parent is still passed on. Failing deletes
+// the child and inserts it again; a resolver whose lock on the child waits for that fail finds the
+// old row deleted and, under READ COMMITTED, cannot see the new one in that statement. The
+// resolver must still decrement the new row, or a child left with retries would stay blocked
+// forever: its parent's blocking flag is cleared, so no later pass looks at it again.
+func TestFlowChildFailedWhileResolving(t *testing.T) {
+	t.Parallel()
+	c := jobsClient(t, QueueOptions{RetryLimit: Ptr(1)})
+	ids := mustFlow(t, c, []FlowJob{
+		{Key: "parent", Queue: "q"},
+		{Key: "child", Queue: "q", DependsOn: []string{"parent"}},
+	})
+	parent, child := ids["parent"], ids["child"]
+	fetchOne(t, c, "q", parent)
+	mustComplete(t, c, "q", parent)
+
+	tx, err := testdb.Pool(t, 1).Begin(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(bg) }()
+	if _, err := c.FailByID(bg, "q", []string{child}, nil, SettleOptions{DB: tx}); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		n   int
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := c.ResolveFlow(bg)
+		done <- result{n, err}
+	}()
+	waitFor(t, eventually, "the resolver waiting on the child's row lock", func() bool {
+		return queryInt(t, c, `SELECT count(*)::int FROM pg_stat_activity WHERE wait_event_type = 'Lock'
+			AND query LIKE '%locked_children%' AND query LIKE '%' || $1 || '%'`, c.Schema()) > 0
+	})
+	if err := tx.Commit(bg); err != nil {
+		t.Fatal(err)
+	}
+	if r := <-done; r.err != nil || r.n != 1 {
+		t.Fatalf("ResolveFlow = %d, %v; want the parent passed on", r.n, r.err)
+	}
+
+	wantState(t, c, "q", child, JobRetry)
+	if got := flowState(t, c, "q", child); got.blocked || got.pending != 0 {
+		t.Fatalf("child after its parent was passed on = %+v, want unblocked with nothing pending", got)
+	}
+	fetchOne(t, c, "q", child)
+}

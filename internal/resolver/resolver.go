@@ -14,7 +14,9 @@
 //  3. For each chunk run a batch, again while a batch resolves a full BatchSize parents, at most
 //     plans.FlowMaxBatchesPerPass times (lines 164-177). A batch is one transaction of two
 //     statements: plans.LockResolvableParents locks the parents, then plans.ResolveFlowJobs passes
-//     them on, with a snapshot taken after the locks (pg-boss runs one statement).
+//     them on, with a snapshot taken after the locks (pg-boss runs one statement). When a fail
+//     deleted and re-inserted a child while ResolveFlowJobs waited for it, plans.RedecrementFlowChildren
+//     decrements the new row in the same transaction (pg-boss's statements lose it).
 //
 // Each batch commits on its own. It is safe to run on any number of instances at once: parents
 // are locked with SKIP LOCKED, so concurrent passes take disjoint parents, and each parent is passed
@@ -459,14 +461,22 @@ func (r *Resolver) pass(ctx context.Context, names []string) (int, error) {
 	return total, nil
 }
 
+// maxRedecrements bounds how often one batch runs plans.RedecrementFlowChildren. A child is missed
+// only when a statement deleted it while the batch waited for its lock, so a run that misses again
+// needs another such delete in the meantime; each fail moves a child closer to failed, which no
+// fail deletes again, so the bound is never reached in practice. A batch that reaches it fails, and
+// the next pass runs it again from the start.
+const maxRedecrements = 8
+
 // resolveBatch runs one batch in a transaction, LockResolvableParents and then ResolveFlowJobs for
 // the parents it locked, and reports the queues it released children in. The second statement
 // takes its snapshot after the locks, so it sees the edges of every Flow that committed before
-// them; a Flow that comes later waits for this transaction and finds the parent passed on.
+// them; a Flow that comes later waits for this transaction and finds the parent passed on. Children
+// ResolveFlowJobs missed, because a fail deleted and re-inserted them while it waited for their
+// lock, are decremented by RedecrementFlowChildren in the same transaction.
 func (r *Resolver) resolveBatch(ctx context.Context, table string, names []string) (int, error) {
 	var resolved int
-	var released []string
-	var dueIn []float64
+	due := map[string]time.Duration{}
 	err := r.statement(ctx, opResolve, func() error {
 		return pgdb.InTx(ctx, r.cfg.pool, func(tx pgx.Tx) error {
 			rows, err := tx.Query(ctx, plans.LockResolvableParents(r.cfg.schema, table), names, r.cfg.batchSize)
@@ -484,21 +494,60 @@ func (r *Resolver) resolveBatch(ctx context.Context, table string, names []strin
 			if len(pids) == 0 {
 				return nil
 			}
-			return tx.QueryRow(ctx, plans.ResolveFlowJobs(r.cfg.schema, table), pnames, pids).
-				Scan(&resolved, &released, &dueIn)
+			var o childOutcome
+			if err := tx.QueryRow(ctx, plans.ResolveFlowJobs(r.cfg.schema, table), pnames, pids).
+				Scan(&resolved, &o.released, &o.dueIn, &o.missedNames, &o.missedIDs, &o.missedN); err != nil {
+				return err
+			}
+			o.addDue(due)
+			for range maxRedecrements {
+				if len(o.missedIDs) == 0 {
+					return nil
+				}
+				m := o
+				o = childOutcome{}
+				if err := tx.QueryRow(ctx, plans.RedecrementFlowChildren(r.cfg.schema), m.missedNames, m.missedIDs, m.missedN).
+					Scan(&o.released, &o.dueIn, &o.missedNames, &o.missedIDs, &o.missedN); err != nil {
+					return err
+				}
+				o.addDue(due)
+			}
+			if len(o.missedIDs) > 0 {
+				return fmt.Errorf("%d children were deleted again while each of %d statements waited for them", len(o.missedIDs), maxRedecrements)
+			}
+			return nil
 		})
 	})
 	if err != nil {
 		return 0, fmt.Errorf("resolver: %s (table %s): %w", opResolve, table, err)
 	}
-	if len(released) > 0 && len(released) == len(dueIn) {
-		due := make(map[string]time.Duration, len(released))
-		for i, name := range released {
-			due[name] = time.Duration(dueIn[i] * float64(time.Second))
-		}
+	if len(due) > 0 {
 		r.released(due)
 	}
 	return resolved, nil
+}
+
+// childOutcome is what ResolveFlowJobs or RedecrementFlowChildren reports about the children.
+type childOutcome struct {
+	released    []string
+	dueIn       []float64
+	missedNames []string
+	missedIDs   []string
+	missedN     []int32
+}
+
+// addDue records the queues the statement released children in, each with how long until its
+// earliest released child is due, keeping the earliest when a queue is already there.
+func (o childOutcome) addDue(due map[string]time.Duration) {
+	if len(o.released) != len(o.dueIn) {
+		return
+	}
+	for i, name := range o.released {
+		d := time.Duration(o.dueIn[i] * float64(time.Second))
+		if prev, ok := due[name]; !ok || d < prev {
+			due[name] = d
+		}
+	}
 }
 
 // statement runs fn after the test hook, if any.
