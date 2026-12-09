@@ -134,7 +134,7 @@ func TestMeasuresNextAttemptFromClaim_ts104(t *testing.T) {
 	clk := clocktest.New(t0)
 	const latency = 40 * time.Millisecond
 	stamps := make(chan time.Duration, 10)
-	start(t, clk, 30*time.Second, func(_ context.Context, tm *claimtimer.Timer) error {
+	_, returns := start(t, clk, 30*time.Second, func(_ context.Context, tm *claimtimer.Timer) error {
 		clk.Advance(latency) // the claim statement's round trip
 		stamps <- clk.Now().Sub(t0)
 		tm.Anchor()
@@ -146,6 +146,9 @@ func TestMeasuresNextAttemptFromClaim_ts104(t *testing.T) {
 		waitArmed(t, clk, i+1)
 		clk.Advance(30 * time.Second)
 		got = append(got, recv(t, stamps))
+		// The pass must have returned before the next attempt comes due, or the loop skips that
+		// attempt as one that overlaps it (rule 6).
+		recv(t, returns)
 	}
 
 	ms := time.Millisecond
@@ -406,7 +409,7 @@ func (c earlyClock) NewTimer(d time.Duration) claimtimer.ClockTimer {
 func TestNoAttemptBeforeIntervalOnEarlyTimer_ts295(t *testing.T) {
 	clk := clocktest.New(t0)
 	stamps := make(chan time.Duration, 10)
-	start(t, earlyClock{clk}, time.Second, func(_ context.Context, tm *claimtimer.Timer) error {
+	_, returns := start(t, earlyClock{clk}, time.Second, func(_ context.Context, tm *claimtimer.Timer) error {
 		stamps <- clk.Now().Sub(t0)
 		tm.Anchor()
 		return nil
@@ -420,6 +423,7 @@ func TestNoAttemptBeforeIntervalOnEarlyTimer_ts295(t *testing.T) {
 		none(t, stamps)
 		clk.Advance(time.Millisecond)
 		got = append(got, recv(t, stamps))
+		recv(t, returns) // as in the test above, so the next attempt is not skipped as an overlap
 	}
 
 	equal(t, "stamps", got, []time.Duration{time.Second, 2 * time.Second, 3 * time.Second})
