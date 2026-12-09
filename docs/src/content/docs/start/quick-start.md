@@ -83,6 +83,20 @@ func run(ctx context.Context, cfg abay.Config) error {
 }
 ```
 
-The same program is kept in [`example_quickstart_test.go`](https://github.com/dagimg-dot/abay/blob/main/example_quickstart_test.go), where the test suite runs it against a real database, and a test checks that this block matches it. More examples, each run by the test suite, are in the `example_*_test.go` files and on the package documentation.
+## What happens
 
-A `Client` is safe for concurrent use. Create one per process and share it. Every method takes a `context.Context` first, and durations are `time.Duration`. Optional settings whose unset state differs from their zero value are pointers; `abay.Ptr(v)` makes one, for example `RetryLimit: abay.Ptr(0)`.
+1. `Start` connects and, on first use, installs abay's tables in their own schema.
+2. `CreateQueue` creates the `welcome-email` queue. Creating it again does nothing.
+3. `WorkJob` starts a worker. It waits for jobs and calls the handler with each one.
+4. `Send` stores a job with `{"email": "ada@example.com"}`. The worker wakes, runs the handler, which prints `sending welcome email to ada@example.com`, and the job is completed because the handler returned nil.
+5. On Ctrl-C or SIGTERM, `Stop` lets a running handler finish and shuts down cleanly.
+
+## Good to know
+
+- **One client per process.** A `Client` is safe for concurrent use: create one and share it.
+- **Handlers can run twice.** If a worker dies mid-job, the job is retried, so make handlers safe to repeat.
+- **Conventions.** Every method takes a `context.Context` first, and durations are `time.Duration`.
+- **Optional settings are pointers** when their unset state differs from their zero value: `abay.Ptr(v)` makes one, for example `RetryLimit: abay.Ptr(0)`.
+- **This program is tested.** It is kept in [`example_quickstart_test.go`](https://github.com/dagimg-dot/abay/blob/main/example_quickstart_test.go), which the test suite runs against a real database, and a test checks that this block matches it. More examples, each run by the test suite, are in the `example_*_test.go` files and on the package documentation.
+
+Next: [Sending](/guides/sending/) and [Workers](/guides/workers/).

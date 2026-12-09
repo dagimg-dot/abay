@@ -157,3 +157,164 @@ func TestDocsPrograms(t *testing.T) {
 		t.Error("no docs page marks a block as the program of example_quickstart_test.go")
 	}
 }
+
+// exampleMarker precedes a Go code block in a docs page that shows part of an example function: the
+// lines between "// docs:begin <name>" and "// docs:end <name>" in the example file, with their
+// common indentation removed. <!-- example: example_flow_test.go flow -->
+var exampleMarker = regexp.MustCompile("<!-- example: ([A-Za-z0-9_]+_test\\.go) ([a-z0-9-]+) -->\\s*\n```go\n")
+
+// outputMarker precedes a text code block in a docs page that shows an example function's checked
+// output, its "// Output:" lines. <!-- output: example_flow_test.go ExampleClient_Flow -->
+var outputMarker = regexp.MustCompile("<!-- output: ([A-Za-z0-9_]+_test\\.go) (Example[A-Za-z0-9_]*) -->\\s*\n```text\n")
+
+// exampleRegion returns the lines of file between "// docs:begin name" and "// docs:end name",
+// without their common leading tabs and without any other docs: marker line.
+func exampleRegion(t *testing.T, file, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	in, found := false, false
+	for _, line := range strings.Split(string(b), "\n") {
+		switch strings.TrimSpace(line) {
+		case "// docs:begin " + name:
+			in, found = true, true
+			continue
+		case "// docs:end " + name:
+			in = false
+		}
+		if in && !strings.HasPrefix(strings.TrimSpace(line), "// docs:") {
+			lines = append(lines, line)
+		}
+	}
+	if !found {
+		t.Fatalf("%s has no region %q (// docs:begin %s)", file, name, name)
+	}
+	indent := -1
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		n := len(l) - len(strings.TrimLeft(l, "\t"))
+		if indent < 0 || n < indent {
+			indent = n
+		}
+	}
+	for i, l := range lines {
+		if len(l) >= indent && indent > 0 {
+			lines[i] = l[indent:]
+		}
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// exampleOutput returns the "// Output:" lines of the example function fn in file.
+func exampleOutput(t *testing.T, file, fn string) string {
+	t.Helper()
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	start := strings.Index(src, "\nfunc "+fn+"() {\n")
+	if start < 0 {
+		t.Fatalf("%s has no function %s", file, fn)
+	}
+	body := src[start:]
+	if end := strings.Index(body, "\n}\n"); end >= 0 {
+		body = body[:end]
+	}
+	_, out, ok := strings.Cut(body, "\t// Output:\n")
+	if !ok {
+		t.Fatalf("%s: %s has no // Output: block", file, fn)
+	}
+	var lines []string
+	for _, l := range strings.Split(out, "\n") {
+		if l == "\t//" {
+			lines = append(lines, "")
+			continue
+		}
+		text, ok := strings.CutPrefix(l, "\t// ")
+		if !ok {
+			break
+		}
+		lines = append(lines, text)
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// Every docs block marked as an example region or an example's output is that region or output,
+// byte for byte, so the guides show code the test suite runs and the output it checks.
+func TestDocsExamples(t *testing.T) {
+	err := filepath.WalkDir(docsDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !(strings.HasSuffix(path, ".md") || strings.HasSuffix(path, ".mdx")) {
+			return err
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		text := string(b)
+		check := func(re *regexp.Regexp, want func(file, name string) string) {
+			for _, loc := range re.FindAllStringSubmatchIndex(text, -1) {
+				file, name := text[loc[2]:loc[3]], text[loc[4]:loc[5]]
+				body := text[loc[1]:]
+				end := strings.Index(body, "```")
+				if end < 0 {
+					t.Fatalf("%s: block for %s %s is not closed", path, file, name)
+				}
+				if got, w := body[:end], want(file, name); got != w {
+					t.Errorf("%s: block for %s %s differs from the example file.\n--- page ---\n%s\n--- %s ---\n%s",
+						path, file, name, got, file, w)
+				}
+			}
+		}
+		check(exampleMarker, func(file, name string) string { return exampleRegion(t, file, name) })
+		check(outputMarker, func(file, name string) string { return exampleOutput(t, file, name) })
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Every guide has at least two section headings, so Starlight's "On this page" box lists its
+// sections. A bold-lead paragraph looks like a heading but does not appear there.
+func TestDocsGuideHeadings(t *testing.T) {
+	pages, err := filepath.Glob(filepath.Join(docsDir, "guides", "*.md"))
+	if err != nil || len(pages) == 0 {
+		t.Fatalf("no guide pages: %v", err)
+	}
+	for _, p := range pages {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, fenced := 0, false
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(line, "```") {
+				fenced = !fenced
+			}
+			if !fenced && strings.HasPrefix(line, "## ") {
+				n++
+			}
+		}
+		if n < 2 {
+			t.Errorf("%s has %d section headings (## ...), want at least 2", p, n)
+		}
+	}
+}
+
+// The SQL guide shows the trigger that Example_sqlTrigger runs, in a sql block the example markers
+// do not cover, so check it here.
+func TestDocsSQLTrigger(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(docsDir, "guides", "sql.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "```sql\n"+strings.TrimRight(enqueueOrderSQL, "\n")+"\n```") {
+		t.Errorf("guides/sql.md does not show enqueueOrderSQL from example_sql_test.go in a sql block")
+	}
+}

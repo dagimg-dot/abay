@@ -10,8 +10,13 @@ import (
 	"github.com/dagimg-dot/abay"
 )
 
+type digest struct {
+	Edition string `json:"edition"`
+}
+
 // Schedule stores a cron schedule in the database. Whichever started client holds the scheduler's
-// claim sends its jobs, once per occurrence across every instance.
+// claim sends its jobs, once per occurrence across every instance. PreviewSchedule shows when it
+// will run.
 func ExampleClient_Schedule() {
 	url, schema, cleanup := exampleDB()
 	defer cleanup()
@@ -29,28 +34,49 @@ func ExampleClient_Schedule() {
 	if err := abayClient.CreateQueue(ctx, "digest", abay.QueueOptions{}); err != nil {
 		log.Fatal(err)
 	}
+	sendDigest := func(context.Context, *abay.Job) error { return nil }
 
-	// 07:00 on weekdays, Berlin time. If every instance is down at 07:00, one job is sent for the
-	// missed occurrences when scheduling resumes.
-	err = abayClient.Schedule(ctx, "digest", "0 7 * * 1-5", map[string]string{"edition": "morning"}, abay.ScheduleOptions{
-		Key:      "weekday-morning",
+	// docs:begin cron
+	// 07:00 on weekdays, Berlin time.
+	err = abayClient.Schedule(ctx, "digest", "0 7 * * 1-5", digest{Edition: "morning"}, abay.ScheduleOptions{
+		Key:      "weekday-morning", // a queue can hold several schedules
 		TimeZone: "Europe/Berlin",
-		Missed:   abay.MissedOnce,
+		Missed:   abay.MissedOnce, // if every instance was down at 07:00, send one job when back
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	schedules, err := abayClient.GetSchedules(ctx, abay.GetSchedulesOptions{Queue: "digest"})
+	// The jobs it sends are ordinary jobs.
+	_, err = abayClient.WorkJob(ctx, "digest", func(ctx context.Context, job *abay.Job) error {
+		return sendDigest(ctx, job)
+	}, abay.WorkOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
-	for _, s := range schedules {
-		fmt.Printf("%s/%s: %q in %s, missed: %s\n", s.Queue, s.Key, s.Cron, s.TimeZone, s.Options.Missed)
+
+	// When will it run? The next three times after noon on Saturday 28 February 2026.
+	next, err := abayClient.PreviewSchedule("0 7 * * 1-5", abay.PreviewScheduleOptions{
+		TimeZone: "Europe/Berlin",
+		From:     time.Date(2026, 2, 28, 12, 0, 0, 0, time.UTC),
+		Count:    3,
+	})
+	if err != nil {
+		log.Fatal(err)
 	}
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, t := range next {
+		fmt.Println(t.In(berlin).Format("Mon 2006-01-02 15:04 MST"))
+	}
+	// docs:end cron
 
 	// Output:
-	// digest/weekday-morning: "0 7 * * 1-5" in Europe/Berlin, missed: once
+	// Mon 2026-03-02 07:00 CET
+	// Tue 2026-03-03 07:00 CET
+	// Wed 2026-03-04 07:00 CET
 }
 
 // PreviewSchedule lists the next occurrences of a cron expression or an RRULE without storing
@@ -113,6 +139,8 @@ func ExampleClient_Schedule_rrule() {
 		log.Fatal(err)
 	}
 
+	// docs:begin rrule
+	// 17:00 on the last weekday of every month, New York time.
 	err = abayClient.Schedule(ctx, "invoices", "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;BYHOUR=17;BYMINUTE=0", nil, abay.ScheduleOptions{
 		Key:      "month-end",
 		TimeZone: "America/New_York",
@@ -120,6 +148,7 @@ func ExampleClient_Schedule_rrule() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// docs:end rrule
 
 	schedules, err := abayClient.GetSchedules(ctx, abay.GetSchedulesOptions{Queue: "invoices"})
 	if err != nil {
@@ -155,10 +184,13 @@ func ExampleClient_ScheduleEvery() {
 	}
 	defer abayClient.Stop(ctx)
 
+	// docs:begin every
+	// Notify wakes workers at once; PolicyShort drops a tick instead of queueing it behind a slow one.
 	err = abayClient.CreateQueue(ctx, "dispatch.tick", abay.QueueOptions{Policy: abay.PolicyShort, Notify: true})
 	if err != nil {
 		log.Fatal(err)
 	}
+	// docs:end every
 
 	ticks := make(chan struct{}, 1)
 	_, err = abayClient.WorkJob(ctx, "dispatch.tick", func(ctx context.Context, job *abay.Job) error {
@@ -172,9 +204,11 @@ func ExampleClient_ScheduleEvery() {
 		log.Fatal(err)
 	}
 
+	// docs:begin every
 	if err := abayClient.ScheduleEvery(ctx, "dispatch.tick", 200*time.Millisecond, nil, abay.ScheduleOptions{}); err != nil {
 		log.Fatal(err)
 	}
+	// docs:end every
 	for range 3 {
 		<-ticks
 	}
@@ -202,16 +236,21 @@ func ExampleClient_Leader() {
 
 	var runs atomic.Int32
 	third := make(chan struct{})
-	l, err := abayClient.Leader(ctx, "dispatcher", 50*time.Millisecond, func(ctx context.Context) error {
-		// Re-read current state and act on it. ctx is cancelled if the lease is lost.
+	dispatch := func(context.Context) error {
 		if runs.Add(1) == 3 {
 			close(third)
 		}
 		return nil
+	}
+
+	// docs:begin leader
+	l, err := abayClient.Leader(ctx, "dispatcher", 50*time.Millisecond, func(ctx context.Context) error {
+		return dispatch(ctx) // re-read current state and act on it; ctx ends if the lease is lost
 	}, abay.LeaderOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
+	// docs:end leader
 
 	<-third
 	fmt.Println("leading:", l.IsLeader())

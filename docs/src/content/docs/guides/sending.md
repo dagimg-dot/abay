@@ -2,64 +2,94 @@
 title: "Sending"
 ---
 
-`Send` returns the new job's id. The payload is any value `encoding/json` can marshal.
+`Send` stores a job on a queue and returns its id. The payload is any value `encoding/json` can marshal.
 
+<!-- example: example_send_test.go send -->
 ```go
 id, err := abayClient.Send(ctx, "invoice.render", invoice{ID: 1001}, abay.SendOptions{
-	Priority:     10,               // higher is fetched first; default 0
-	StartAfter:   30 * time.Second, // or StartAt: a time.Time
-	SingletonKey: "invoice-1001",   // the key the queue's policy applies to
-	RetryLimit:   abay.Ptr(3),      // unset options inherit the queue's settings
+	Priority:   10,               // higher is fetched first; default 0
+	StartAfter: 30 * time.Second, // or StartAt: a time.Time
+	RetryLimit: abay.Ptr(3),      // unset options come from the queue
 })
 if err != nil {
-	return err
+	log.Fatal(err)
 }
-if id == "" {
-	// The queue's policy, a throttle slot or an existing id refused the job.
+
+job, err := abayClient.GetJob(ctx, "invoice.render", id, abay.GetJobOptions{})
+if err != nil {
+	log.Fatal(err)
 }
+fmt.Printf("%s, priority %d, %d retries\n", job.State, job.Priority, job.RetryLimit)
+fmt.Println("starts", job.StartAfter.Sub(job.CreatedOn).Round(time.Second), "after it was sent")
 ```
 
-Shorthands for common options:
+Output:
 
-```go
-abayClient.SendAfter(ctx, "reminder", data, time.Hour, abay.SendOptions{})
-abayClient.SendAt(ctx, "reminder", data, tomorrow9am, abay.SendOptions{})
-
-// At most one job per key in each one-minute slot (slots are aligned to the Unix epoch).
-abayClient.SendThrottled(ctx, "reindex", data, time.Minute, "account-42", abay.SendOptions{})
-
-// As SendThrottled, but a job refused by the current slot goes into the next one, deferred to its
-// start. It returns "" only when both slots are taken.
-abayClient.SendDebounced(ctx, "reindex", data, time.Minute, "account-42", abay.SendOptions{})
+<!-- output: example_send_test.go ExampleClient_Send -->
+```text
+created, priority 10, 3 retries
+starts 30s after it was sent
 ```
 
-`Insert` sends many jobs in one statement and returns the ids of those inserted. Jobs a policy refuses are skipped, so the ids can be fewer than the jobs and are not in their order.
+## What happens
 
+1. `Send` stores a job with the payload `{"id": 1001}` on the `invoice.render` queue, which must already exist.
+2. `Priority`, `StartAfter` and `RetryLimit` apply to this job only. Options left unset come from the queue.
+3. The job waits as `created` for 30 seconds. Then workers fetch it ahead of jobs with a lower priority.
+4. `GetJob` reads it back, with the settings it was sent with.
+
+## Good to know
+
+- **An empty id.** `""` with a nil error means no job was created: the queue's [policy](/guides/queues-and-policies/), a throttle slot or an existing job with the same `ID` refused it.
+- **Errors.** A queue that does not exist is `ErrQueueNotFound`. A bad option or payload is `ErrInvalidArgument`.
+- **Settings are copied.** A later `UpdateQueue` does not change jobs already sent. Durations must be whole seconds, except `StartAfter`.
+- **Shortcuts.** `SendAfter` and `SendAt` set the start time. `SendThrottled` allows one job per key in each time slot, and `SendDebounced` moves a job its slot refuses to the next slot.
+
+## Many jobs at once
+
+`Insert` sends many jobs in one statement:
+
+<!-- example: example_send_test.go insert -->
 ```go
 ids, err := abayClient.Insert(ctx, "thumbnails", []abay.JobInsert{
 	{Data: image{ID: 1}},
-	{Data: image{ID: 2}, Priority: 5},
+	{Data: image{ID: 2}, Priority: 5}, // each job takes its own options
 }, abay.InsertOptions{})
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println("inserted", len(ids), "jobs")
 ```
 
-**Sending inside your own transaction.** Pass a `pgx.Tx` (or any `abay.DB`: `*pgxpool.Pool`, `*pgx.Conn`, `pgx.Tx`) as `SendOptions.DB`. The job then exists only if your transaction commits, and it is never visible to workers before the data it refers to. abay never begins, commits or rolls back your transaction.
+It returns the ids of the jobs inserted. Refused jobs are skipped, so there can be fewer ids than jobs, and they are not in the jobs' order.
 
+## In your transaction
+
+Pass your transaction as `SendOptions.DB`, and the job exists only if it commits:
+
+<!-- example: example_send_test.go transaction -->
 ```go
 tx, err := pool.Begin(ctx)
 if err != nil {
-	return err
+	log.Fatal(err)
 }
-defer tx.Rollback(ctx)
+defer tx.Rollback(ctx) // does nothing after Commit
 
 if _, err := tx.Exec(ctx, `INSERT INTO invoices (id, total) VALUES ($1, $2)`, 1001, 4200); err != nil {
-	return err
+	log.Fatal(err)
 }
-if _, err := abayClient.Send(ctx, "invoice.email", invoice{ID: 1001}, abay.SendOptions{DB: tx}); err != nil {
-	return err
+// The email job commits, or rolls back, with the invoice.
+id, err := abayClient.Send(ctx, "invoice.email", invoice{ID: 1001}, abay.SendOptions{DB: tx})
+if err != nil {
+	log.Fatal(err)
 }
-return tx.Commit(ctx)
+if err := tx.Commit(ctx); err != nil {
+	log.Fatal(err)
+}
 ```
 
-`Insert`, `Fetch`, `Complete`, `Fail`, `Schedule` and the other data methods take the same `DB` option. A job sent in your transaction does not wake this process's workers directly, because abay cannot see when you commit; on a queue with `Notify` set, the NOTIFY sent at commit wakes them (see [Latency](/run/latency/)).
+- abay never commits or rolls back your transaction. `Insert`, `Fetch`, `Complete` and the other data methods take the same `DB` option.
+- Your commit wakes workers only on a queue with `Notify` set. Otherwise they find the job at their next poll (see [Latency](/run/latency/)).
+- With a policy other than `PolicyStandard`, two transactions that send several singleton keys can deadlock. Roll back and run yours again.
 
-**Deadlocks in your transaction.** On a queue with a policy other than `PolicyStandard`, every job takes an entry in the policy's unique index, and an entry not yet committed makes another writer of the same key wait. So two transactions that each send, `Insert` or `Fetch` jobs of several singleton keys can wait on each other's keys, and PostgreSQL ends one of them with a deadlock error (SQLSTATE `40P01`, `abay.IsTransient` is true). On abay's own pool `Send`, `Insert`, `Flow` and `Fetch` run again by themselves, since the aborted statement changed nothing. In your transaction abay cannot: the deadlock aborted the whole transaction, so the call returns the error and you roll back and run the transaction again. Two ways to make it rare: send each transaction's keys in one sorted order (one `Insert` with the jobs sorted by key, or `Send` calls in key order), and keep transactions that write a policy queue short.
+Throttle slots, transactions and deadlocks in detail: [How it works: sending](/run/how-it-works/#sending).

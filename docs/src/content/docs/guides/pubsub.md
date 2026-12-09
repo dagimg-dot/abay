@@ -2,29 +2,64 @@
 title: "Pub/sub"
 ---
 
-`Subscribe` stores that a queue receives a job whenever an event is published. `Publish` sends one job to every queue subscribed to the event.
+Send a job to every queue subscribed to an event. `Subscribe` adds a queue to an event, and `Publish` sends to all of them at once.
 
+<!-- example: example_pubsub_test.go publish -->
 ```go
+// crm.sync keeps at most one waiting job per SingletonKey.
+if err := abayClient.CreateQueue(ctx, "email.welcome", abay.QueueOptions{}); err != nil {
+	log.Fatal(err)
+}
+if err := abayClient.CreateQueue(ctx, "crm.sync", abay.QueueOptions{Policy: abay.PolicyShort}); err != nil {
+	log.Fatal(err)
+}
+
+// Both queues get a job whenever user.signed-up is published.
 for _, queue := range []string{"email.welcome", "crm.sync"} {
 	if err := abayClient.Subscribe(ctx, "user.signed-up", queue, abay.SubscribeOptions{}); err != nil {
-		return err
+		log.Fatal(err)
 	}
 }
 
-res, err := abayClient.Publish(ctx, "user.signed-up", signup{UserID: 7}, abay.SendOptions{SingletonKey: "user-7"})
+res, err := abayClient.Publish(ctx, "user.signed-up", userSignup{UserID: 7}, abay.SendOptions{SingletonKey: "user-7"})
 if err != nil {
-	return err
+	log.Fatal(err)
 }
 for _, job := range res.Jobs {
-	// job.Queue received the job job.ID.
+	fmt.Println("job in", job.Queue)
 }
-// res.Dropped names the queues whose policy, a throttle slot or an existing id refused the job.
+
+// The same event again: crm.sync still holds a waiting job for user-7, so it drops this one.
+res, err = abayClient.Publish(ctx, "user.signed-up", userSignup{UserID: 7}, abay.SendOptions{SingletonKey: "user-7"})
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Printf("created %d, dropped by %v\n", len(res.Jobs), res.Dropped)
 ```
 
-- **Each queue as `Send` would.** The job takes each queue's settings, policy and dead letter queue. The `SendOptions` apply to every queue; `ID`, when set, is the job's id in each of them. A queue that drops the job does not stop the others from getting it.
-- **One statement.** The jobs for all subscribed queues are created by one statement, so they commit together or not at all. With `SendOptions.DB` they commit with your transaction. pg-boss sends to each queue separately; this is an abay addition.
+Output:
+
+<!-- output: example_pubsub_test.go ExampleClient_Publish -->
+```text
+job in crm.sync
+job in email.welcome
+created 1, dropped by [crm.sync]
+```
+
+## What happens
+
+1. `crm.sync` has `PolicyShort`: at most one waiting job per `SingletonKey`.
+2. `Subscribe` stores each subscription in the database.
+3. `Publish` creates a job in each subscribed queue, as `Send` would, and lists them in `res.Jobs`.
+4. The second `Publish` adds a job to `email.welcome`. `crm.sync` already holds one for `user-7`, so it drops this one, and `res.Dropped` names it.
+
+## Good to know
+
+- **Each queue applies its own rules.** The job takes each queue's settings, policy and dead letter queue. The `SendOptions` apply to every queue.
+- **All or nothing.** The jobs commit together, and with `SendOptions.DB`, with your transaction.
 - **No subscribers.** Publishing an event no queue subscribes to is not an error. The result is empty.
-- **`PolicyKeyStrictFIFO` queues** need a `SingletonKey`. When one is subscribed and the key is unset, `Publish` creates no job in any queue and returns an error wrapping `ErrInvalidArgument`.
-- **Managing subscriptions.** Subscribing again is not an error. `Unsubscribe` removes one subscription, and `DeleteQueue` removes a queue's subscriptions with it. `GetSubscriptions` lists them in event and queue order, filtered by `Event` and paged with `Limit` and `After`. All of them take a `DB` option.
-- **Wake-ups.** Workers of the queues that received a job wake at once (see [Latency](/run/latency/)).
+- **`PolicyKeyStrictFIFO` queues** need a `SingletonKey`, or `Publish` creates no job in any queue and returns an error wrapping `ErrInvalidArgument`.
+- **Managing subscriptions.** `Unsubscribe` removes one, `GetSubscriptions` lists them, and `DeleteQueue` removes a queue's subscriptions with it.
 - **From SQL.** `abay.publish` does the same from a trigger or any client (see [Creating jobs from SQL](/guides/sql/)).
+
+How `Publish` creates the jobs, wakes workers and handles a queue deleted meanwhile: [How it works: pub/sub](/run/how-it-works/#pubsub).

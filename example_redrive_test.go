@@ -9,9 +9,13 @@ import (
 	"github.com/dagimg-dot/abay"
 )
 
+type outgoingEmail struct {
+	To string `json:"to"`
+}
+
 // A job that failed for the last time waits in the dead letter queue. Once the cause is fixed,
-// PreviewRedrive says what a redrive would move, and Redrive moves the jobs back to the queue each
-// came from as new jobs with fresh attempts.
+// Redrive moves the jobs back to the queue each came from as new jobs with fresh attempts, and the
+// queue's workers take them like any other job.
 func ExampleClient_Redrive() {
 	url, schema, cleanup := exampleDB() // the test database and a throwaway schema
 	defer cleanup()
@@ -29,10 +33,10 @@ func ExampleClient_Redrive() {
 	if err := abayClient.CreateQueue(ctx, "email.dead", abay.QueueOptions{}); err != nil {
 		log.Fatal(err)
 	}
-	if err := abayClient.CreateQueue(ctx, "email", abay.QueueOptions{RetryLimit: abay.Ptr(0), DeadLetter: "email.dead"}); err != nil {
+	if err := abayClient.CreateQueue(ctx, "email", abay.QueueOptions{RetryLimit: abay.Ptr(0), DeadLetter: "email.dead", Notify: true}); err != nil {
 		log.Fatal(err)
 	}
-	id, err := abayClient.Send(ctx, "email", map[string]string{"to": "ada@example.com"}, abay.SendOptions{})
+	id, err := abayClient.Send(ctx, "email", outgoingEmail{To: "ada@example.com"}, abay.SendOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -41,13 +45,9 @@ func ExampleClient_Redrive() {
 		log.Fatal(err)
 	}
 
-	// Drain the jobs that are in the dead letter queue now, 500 at a time.
+	// docs:begin redrive
+	// The mail server is back: move what is in email.dead now back to email, 500 jobs per call.
 	opts := abay.RedriveOptions{CreatedBefore: time.Now(), Limit: 500}
-	preview, err := abayClient.PreviewRedrive(ctx, "email.dead", opts)
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Printf("would move %d, unroutable %d\n", preview.Total-preview.Unroutable, preview.Unroutable)
 	for {
 		res, err := abayClient.Redrive(ctx, "email.dead", opts)
 		if err != nil {
@@ -61,7 +61,23 @@ func ExampleClient_Redrive() {
 		}
 	}
 
+	// The email worker takes the moved job as a new job, with the same data.
+	sent := make(chan string, 1)
+	_, err = abayClient.WorkJob(ctx, "email", func(ctx context.Context, job *abay.Job) error {
+		var m outgoingEmail
+		if err := job.Unmarshal(&m); err != nil {
+			return err
+		}
+		sent <- "sent to " + m.To
+		return nil
+	}, abay.WorkOptions{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(<-sent)
+	// docs:end redrive
+
 	// Output:
-	// would move 1, unroutable 0
 	// moved 1 to email
+	// sent to ada@example.com
 }

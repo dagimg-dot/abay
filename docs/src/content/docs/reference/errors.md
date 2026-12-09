@@ -2,6 +2,8 @@
 title: "Errors and warnings"
 ---
 
+## Errors
+
 Errors returned by abay wrap these sentinels. Test them with `errors.Is`.
 
 | Error | Meaning and what to do |
@@ -22,13 +24,23 @@ Errors returned by abay wrap these sentinels. Test them with `errors.Is`.
 | `ErrSchemaTooNew` | The schema was installed by a newer abay release, or by pg-boss. Use that release or another schema. |
 | `ErrSchemaCaseVariant` | Another schema whose name differs only by case holds abay. Check `Schema`, or set `AllowSchemaCaseVariant`. |
 
+## Payloads that do not decode
+
 A `TypedQueue` describes a payload that does not decode into its type with a `*abay.DecodeError`, which holds the queue, the type, the job as read and the `encoding/json` error. Its workers and `Fetch` fail that job for good, with the error as its output, and its reads set it on the job's `DecodeErr`; see [Typed queues](/guides/typed-queues/).
+
+## Why a handler's context ended
 
 A handler's context is cancelled with one of these causes, read with `context.Cause(ctx)`: `ErrHandlerTimeout` (the batch ran past its `ExpireIn`), `ErrClaimLost` (a heartbeat found the job no longer held), `ErrShutdown` (`Stop` ran out of time).
 
+## Transient errors
+
 `abay.IsTransient(err)` reports whether an error is a failure that clears up on its own: a lost or refused connection, a server shutdown, a deadlock or a serialization failure. Retrying the same call later is reasonable for those. Background errors reach `OnError` as `*abay.OpError`, which names the operation and the queue and has a `Transient` field; no background loop stops on an error.
 
-**A call cut short by its context.** When a call's context ends while its statement runs, the call returns the context's error at once, and pgx asks the server to cancel the statement in the background. The cancel lands a few milliseconds later, and until then the server can still finish the statement and commit it. So a `Send` that returned `context.DeadlineExceeded` may have created its job, and a `Complete` may have completed it. Treat that error as an unknown outcome, as after a lost connection: check, or repeat the call in a way that is safe to repeat (an `ID` or a singleton key on `Send`; settles are fenced to the attempt). How likely it is depends on pgx's query exec mode. With `exec` or `simple_protocol`, and with a statement already prepared on that connection, the server holds the whole statement, so one that was waiting on a lock runs as soon as the lock goes. abay itself runs a statement again on its own only after a deadlock or a serialization failure, where the server rolled it back, and settles again only fenced.
+## A call cut short by its context
+
+When a call's context ends while its statement runs, the call returns the context's error at once, and pgx asks the server to cancel the statement in the background. The cancel lands a few milliseconds later, and until then the server can still finish the statement and commit it. So a `Send` that returned `context.DeadlineExceeded` may have created its job, and a `Complete` may have completed it. Treat that error as an unknown outcome, as after a lost connection: check, or repeat the call in a way that is safe to repeat (an `ID` or a singleton key on `Send`; settles are fenced to the attempt). How likely it is depends on pgx's query exec mode. With `exec` or `simple_protocol`, and with a statement already prepared on that connection, the server holds the whole statement, so one that was waiting on a lock runs as soon as the lock goes. abay itself runs a statement again on its own only after a deadlock or a serialization failure, where the server rolled it back, and settles again only fenced.
+
+## Warnings
 
 Warnings reach `OnWarning` as `abay.Warning` with a `Type`, a message and data. The types are the `Warning*` constants: `WarningStartRetry`, `WarningJobIndexes`, `WarningSlowQuery`, `WarningClockSkew`, `WarningInvalidSchedule`, `WarningHandlerOverrun`, `WarningJobNotSettled`, `WarningWorkerQueueDeleted`, `WarningListenNotifyUnavailable`, and the supervisor's warnings below. The data of `WarningHandlerOverrun`, `WarningListenNotifyUnavailable` and the `WarningXminHorizon` that says the check is disabled carry `instance`, the client's `InstanceID()`, as pg-boss's do. In `WarningXminHorizon`, `self` is true when the holder is this client's own connection or another registered abay instance's.
 
@@ -41,7 +53,9 @@ Warnings reach `OnWarning` as `abay.Warning` with a `Type`, a message and data. 
 | `WarningAutovacuumDisabled` | A job table with `autovacuum_enabled = false` is over its autovacuum budget and its dead rows grew with no vacuum. | Once until no such table is over budget, then again. |
 | `WarningIndexBloat` | A job index is bloated and the pass did not rebuild it. The message names the reason. | Once per index while it stays bloated, then again if it bloats again. |
 
-**Warning history.** With `PersistWarnings: true`, abay also writes each warning to the schema's `warning` table, with its type, message, data as JSON and the time. `GetWarnings` reads them newest first, optionally of one type, and pages with `After`:
+## Warning history
+
+With `PersistWarnings: true`, abay also writes each warning to the schema's `warning` table, with its type, message, data as JSON and the time. `GetWarnings` reads them newest first, optionally of one type, and pages with `After`:
 
 ```go
 warnings, err := abayClient.GetWarnings(ctx, abay.GetWarningsOptions{Type: abay.WarningSlowQuery, Limit: 20})

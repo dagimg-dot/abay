@@ -2,13 +2,42 @@
 title: "Operations"
 ---
 
-**Supervision.** The supervisor counts each queue's jobs (see Queue statistics below), fails active jobs that ran past their `ExpireIn` or missed their heartbeat, so they are retried, and deletes jobs past their retention (`Retention`: how long a job may wait to start; `DeleteAfter`: how long a finished job is kept). It runs every `SuperviseInterval` in every started client unless `Supervise` is false, checks each queue at most every `MonitorInterval` for statistics and expiry and every `MaintenanceInterval` for retention, and deletes in batches, each in its own transaction. `abayClient.Supervise(ctx, queues...)` runs a pass on demand, and `abayClient.SuperviseWith` runs one with options for the index rebuild (see Index maintenance below).
+Run abay on several instances, watch its queues and instances, and keep its tables healthy. Most of the upkeep is done for you by the supervisor, which every started client runs by default.
 
-**Several instances.** Every instance may run supervision and scheduling. They coordinate through claims in the database (a conditional update on a timestamp column), so no job is failed or deleted twice and each schedule occurrence is sent once. You can turn either off on some instances, for example short-lived ones, with `Supervise: abay.Ptr(false)` or `Schedule: abay.Ptr(false)`.
+## What to watch
 
-**Connections.** With `ListenNotify` on (the default), each started client holds one dedicated connection for LISTEN, opened outside the pool from the same connection settings, or from `ListenConnString` when it is set. It checks every 10 seconds that it is still listening, and reconnects with backoff when it is not. Turn it off with `ListenNotify: abay.Ptr(false)`; workers then rely on local sends, timers and polling.
+| To see | Use |
+|---|---|
+| How many jobs each queue holds | `GetQueueStats`, `GetQueue` |
+| Throughput and wait times over time | `GetQueueStats` with `Config.PersistQueueStats` |
+| Trouble in the background | `Config.OnError`, `Config.OnWarning`, and `GetWarnings` with `Config.PersistWarnings` |
+| The running clients | `GetInstances` |
+| Single jobs | `FindJobs`, `GetJob`, or SQL on the job table |
 
-**Schema and versions.** `Config.Schema` names the schema (default `abay`). At `Start`:
+See [Errors and warnings](/reference/errors/) for every error and warning type.
+
+## Supervision
+
+The supervisor runs in every started client unless `Config.Supervise` is false. It:
+
+- fails active jobs that ran past their `ExpireIn` or missed their heartbeat, so they are retried;
+- deletes jobs past their retention (`Retention`: how long a job may wait to start; `DeleteAfter`: how long a finished job is kept);
+- counts each queue's jobs (see [Queue statistics](#queue-statistics)) and emits warnings;
+- rebuilds bloated job indexes (see [Index maintenance](#index-maintenance)).
+
+A pass runs every `SuperviseInterval` (60 seconds by default). It counts and checks each queue at most every `MonitorInterval` (60 seconds) and enforces retention every `MaintenanceInterval` (24 hours). `abayClient.Supervise(ctx, queues...)` runs a pass now.
+
+## Several instances
+
+Every instance may run supervision and scheduling. They coordinate through the database, so no job is failed or deleted twice and each schedule occurrence is sent once. You can turn either off on some instances, for example short-lived ones, with `Supervise: abay.Ptr(false)` or `Schedule: abay.Ptr(false)`. The flow resolver has its own switch, `ResolveFlows`.
+
+## Connections
+
+With `ListenNotify` on (the default), each started client holds one connection for LISTEN on top of its pool. Count it when you size the database's connection limit. It reconnects on its own when the connection drops. With `ListenNotify: abay.Ptr(false)`, workers rely on local sends, timers and polling (see [Latency](/run/latency/)).
+
+## Schema and versions
+
+`Config.Schema` names the schema (default `abay`). At `Start`:
 
 | The schema holds | `Start` does |
 |---|---|
@@ -19,75 +48,170 @@ title: "Operations"
 
 Several instances starting at once are safe: the install and upgrades run under one advisory lock.
 
-**Dead rows.** Every claim, completion and delete leaves dead rows that autovacuum must clean up, as in any PostgreSQL queue. In an early version of the benchmark below, one fetch and complete at a time on the shared table fell from about 2,000 to 370 jobs a second when earlier runs had filled the same table and deleted their queues, leaving dead rows behind. Keep autovacuum able to keep up (no long-running transactions on the same database) and consider `Partition` for a high-volume queue. The supervisor watches for this: on each pass it compares every job table's dead rows with its autovacuum budget, and warns with `WarningXminHorizon` when a vacuum ran but reclaimed nothing because something holds the transaction horizon back (it names the holder), or with `WarningAutovacuumDisabled` when a table with `autovacuum_enabled = false` keeps growing dead rows. `MonitorVacuum: abay.Ptr(false)` turns the check off.
+## Queue statistics
 
-**Index maintenance.** Autovacuum frees the dead rows of a job table but never shrinks a btree, so a job index keeps the size of the largest backlog its queue ever held, and every later vacuum reads all of its pages. The supervisor rebuilds such indexes. As the last step of a pass, at most once per `ReindexInterval` (default a day) across every instance, it reads the catalog statistics of the job indexes and finds the bloated ones: more than 128 pages, fewer than 5 live entries a page (a fresh job index holds 140 to 170), and more than 4 times the pages their live entries need. It rebuilds each with `REINDEX INDEX CONCURRENTLY`, which does not block sends, fetches or settles, after dropping any invalid `_ccnew` index an interrupted rebuild left. A healthy installation never rebuilds anything. On the test database the check took 0.4 ms on a schema with 22 job tables and 252 indexes. `ReindexOptions` changes the thresholds, and an index over `MaxIndexBytes` (default 2 GiB) is left to you.
+The supervisor counts each queue's jobs into the queue's row, and `GetQueueStats` reads those counts:
 
-Each bloated index the pass does not rebuild emits `WarningIndexBloat` once, with the reason: `Reindex` is false, the connected role does not own the index, the index is over `MaxIndexBytes`, or the rebuild failed. `GetReindexCommands` returns the statements to run by hand, for example as the owning role:
-
+<!-- example: example_ops_test.go stats -->
 ```go
-commands, err := abayClient.GetReindexCommands(ctx, abay.ReindexOptions{})
-if err != nil {
-	return err
+// Run a supervise pass now. The background pass counts each queue about once a minute.
+if err := abayClient.Supervise(ctx, "emails"); err != nil {
+	log.Fatal(err)
 }
-for _, sql := range commands {
-	fmt.Println(sql) // REINDEX INDEX CONCURRENTLY abay."job_common_i11", ...
-}
-```
 
-Each statement must run outside a transaction block. `abayClient.SuperviseWith(ctx, abay.SuperviseOptions{ReindexOptions: &abay.ReindexOptions{Force: true}})` rebuilds every job index now, bloated or not, whatever the interval.
-
-**Queue statistics.** Each monitor pass, every `MonitorInterval` per queue, counts the queue's jobs and writes the counts to its row: `QueuedCount` (created and retry), split into `DeferredCount`, `BlockedCount` and `ReadyCount`, then `ActiveCount`, `FailedCount` and `TotalCount`. `GetQueue` and `GetQueues` return the counts the last count wrote. `GetQueueStats` returns them with the time they were taken, and counts the queue again first when they are older than an hour, or than the longer of `MonitorInterval` and `SuperviseInterval`:
-
-```go
 stats, err := abayClient.GetQueueStats(ctx, "emails", abay.QueueStatsOptions{})
 if err != nil {
-	return err
+	log.Fatal(err)
 }
-fmt.Println(stats[0].ReadyCount, "ready, counted at", stats[0].CapturedOn)
+s := stats[0]
+fmt.Printf("%d queued: %d ready, %d deferred; %d active\n", s.QueuedCount, s.ReadyCount, s.DeferredCount, s.ActiveCount)
 ```
 
-`Force: true` recounts counts older than a minute. Only one count runs at a time across all instances; a count that finds another running skips, and `GetQueueStats` then returns the cached counts. A count holds back vacuum while it scans, so when one takes longer than a tenth of `autovacuum_naptime`, counting pauses on every instance for between twice the naptime and an hour, and the supervisor emits `WarningMonitorBackoff`. Expiry and retention go on meanwhile. A queue with more queued jobs than its `WarningQueueSize` (default `Config.WarningQueueSize`, 10000) emits `WarningQueueBacklog`, and a paused queue that holds jobs emits `WarningQueuePaused`.
+Output:
 
-**Statistics history.** Set `PersistQueueStats: true` to keep a history. Each count then also measures throughput over the window since the queue's previous count: `CreatedDelta`, `CompletedDelta` and `FailedDelta` (jobs created, completed and failed for good), `DeltaSeconds` (how long the window is), `WaitBins` and `RunBins` (how long the finished jobs waited and ran, as histograms of 48 log-spaced slots) and `ReadyOldestSeconds` (how long the oldest ready job has waited). `GetQueue` returns the latest of these. Each count also stores a snapshot of the queue's row in the `queue_stats` table, one partition per UTC day, and the supervisor drops a day's partition once it is more than `QueueStatRetentionDays` (default 7) days old. With the option on, `GetQueueStats` returns that history, newest first:
+<!-- output: example_ops_test.go ExampleClient_GetQueueStats -->
+```text
+3 queued: 2 ready, 1 deferred; 0 active
+```
 
+- **The counts.** `QueuedCount` is the jobs waiting to run (created and retry): `ReadyCount` can run now, `DeferredCount` waits for its start time, and the rest are flow jobs waiting for their parents (`BlockedCount` on `GetQueue`). Then `ActiveCount`, `FailedCount` and `TotalCount`.
+- **How fresh.** `CapturedOn` says when the counts were taken. Without `PersistQueueStats`, `GetQueueStats` usually counts the queue again first when they are older than an hour, or than the longer of `MonitorInterval` and `SuperviseInterval`. `Force: true` recounts counts older than a minute.
+- **Backlog warning.** A queue with more queued jobs than its `WarningQueueSize` (default `Config.WarningQueueSize`, 10000) emits `WarningQueueBacklog`, and a paused queue that holds jobs emits `WarningQueuePaused`.
+
+## Statistics history
+
+Set `PersistQueueStats: true`, on the instances that supervise and on those that read the history, to keep a history: each count also stores a snapshot and measures throughput since the previous count. `GetQueueStats` then returns the snapshots, newest first:
+
+<!-- example: example_ops_test.go history -->
 ```go
-// The last 24 hours, about 300 points, each the peak of its bucket, with the p95 wait and run.
+// The last 24 hours as at most 300 points, each the peak of its bucket.
 series, err := abayClient.GetQueueStats(ctx, "emails", abay.QueueStatsOptions{
 	From:          time.Now().Add(-24 * time.Hour),
 	MaxDataPoints: 300,
 	Aggregate:     abay.AggregateMax,
-	Percentiles:   []float64{95},
+	Percentiles:   []float64{95}, // the p95 wait and run time, in each point's Percentiles
 })
 if err != nil {
-	return err
+	log.Fatal(err)
 }
 for _, s := range series {
+	fmt.Println(s.QueuedCount, "queued")
+	// The throughput fields are nil until a count has measured them.
 	if s.CompletedDelta != nil && s.DeltaSeconds != nil && *s.DeltaSeconds > 0 {
-		fmt.Println(s.CapturedOn, float64(*s.CompletedDelta)/float64(*s.DeltaSeconds)*60, "jobs a minute")
+		fmt.Println(float64(*s.CompletedDelta)/float64(*s.DeltaSeconds)*60, "jobs a minute")
 	}
 }
 ```
 
-`From`, `To` and `Limit` (default 1000) bound the snapshots. `Bucket` (a whole number of seconds) or `MaxDataPoints` downsamples them into buckets aligned to the Unix epoch, with counts collapsed by `Aggregate` and deltas summed. A window ends 10 seconds behind its count, so a job committed a little late still lands in it, and a job committed later than that is added to its snapshot by a later count for up to an hour (or the queue's `DeleteAfter` or `Retention`, if shorter): recent snapshots can rise, never fall. Rates are delta over `DeltaSeconds`, since counts are not evenly spaced. The throughput fields are nil wherever no count measured them, including every result while the option is off on the calling client. `abay.Percentile` and `abay.AddBins` read a percentile over several snapshots or queues. Turn the option on for the instances that supervise and for the ones that read the history. The throughput part of a count costs more than the rest: on the test database, a count of two queues with 101,000 jobs took 38 ms with it and 11 ms without, when every job fell in the window.
+Output:
 
-**Instances.** Each started client records itself in the schema's instance registry: a row written at `Start`, refreshed every `InstanceHeartbeat` (default 30s), and marked stopped by `Stop`. The row says who the client is (`InstanceName`, host, pid, abay and Go versions), what it runs (`Supervise`, `Schedule` and the rest of its settings, and one entry per `Work` call with the jobs in hand and when it last fetched), its pool counts and its Go runtime figures (CPU, resident and heap memory, goroutines, scheduling latency). `GetInstances` lists every instance on the schema, oldest first:
+<!-- output: example_ops_test.go ExampleClient_GetQueueStats_history -->
+```text
+2 queued
+```
 
+- **Rates.** `CreatedDelta`, `CompletedDelta` and `FailedDelta` count jobs over `DeltaSeconds`; divide by it, since counts are not evenly spaced. `abay.Percentile` reads a percentile from `WaitBins` or `RunBins`, and `abay.AddBins` adds several first.
+- **Recent points can rise.** A job committed a little late is added to its snapshot by a later count, so recent snapshots can rise, never fall.
+- **Retention.** Snapshots are kept for `QueueStatRetentionDays` (default 7) days.
+
+## Warnings
+
+`OnWarning` receives each warning as it happens. With `PersistWarnings`, warnings are also stored, for `GetWarnings` to read later:
+
+<!-- example: example_ops_test.go warnings -->
+```go
+abayClient, err := abay.New(abay.Config{
+	ConnString:      url,
+	PersistWarnings: true, // also store warnings, for GetWarnings
+	OnWarning: func(w abay.Warning) {
+		log.Printf("abay warning %s: %s", w.Type, w.Message)
+	},
+})
+```
+
+Later, after a supervise pass found the `emails` queue over its `WarningQueueSize`, `GetWarnings` returns that warning:
+
+<!-- example: example_ops_test.go get-warnings -->
+```go
+warnings, err := abayClient.GetWarnings(ctx, abay.GetWarningsOptions{Type: abay.WarningQueueBacklog})
+if err != nil {
+	log.Fatal(err)
+}
+for _, w := range warnings {
+	fmt.Println(w.Type, w.Data["name"], w.Data["queuedCount"])
+}
+```
+
+Output:
+
+<!-- output: example_ops_test.go ExampleClient_GetWarnings -->
+```text
+queue_backlog emails 2
+```
+
+Stored warnings are kept for `WarningRetentionDays` (default 365). The ones an operator acts on most are `WarningQueueBacklog`, `WarningXminHorizon`, `WarningIndexBloat` and `WarningSlowQuery`.
+
+## Dead rows and vacuum
+
+Every claim, completion and delete leaves dead rows that autovacuum must clean up, as in any PostgreSQL queue, and a table full of them makes fetches slower. Keep autovacuum able to keep up (no long-running transactions on the same database) and consider `Partition` for a high-volume queue.
+
+The supervisor watches for this. It warns with `WarningXminHorizon` when a vacuum ran but reclaimed nothing because something holds the transaction horizon back (it names the holder), and with `WarningAutovacuumDisabled` when a table with `autovacuum_enabled = false` keeps growing dead rows. `MonitorVacuum: abay.Ptr(false)` turns the check off.
+
+## Index maintenance
+
+A job index never shrinks on its own after a large backlog. The supervisor finds bloated job indexes at most once a `ReindexInterval` (default a day) and rebuilds them with `REINDEX INDEX CONCURRENTLY`, which does not block sends, fetches or settles. A healthy installation never rebuilds anything.
+
+When the pass cannot rebuild an index (`Reindex` is false, the connected role does not own it, it is over `MaxIndexBytes`, default 2 GiB, or the rebuild failed), it emits `WarningIndexBloat`. `GetReindexCommands` then returns the statements to run by hand:
+
+<!-- example: example_ops_test.go reindex -->
+```go
+commands, err := abayClient.GetReindexCommands(ctx, abay.ReindexOptions{})
+if err != nil {
+	log.Fatal(err)
+}
+if len(commands) == 0 {
+	fmt.Println("no bloated indexes")
+}
+for _, sql := range commands {
+	fmt.Println(sql) // run each outside a transaction, as the indexes' owner
+}
+```
+
+Output:
+
+<!-- output: example_ops_test.go ExampleClient_GetReindexCommands -->
+```text
+no bloated indexes
+```
+
+Each statement must run outside a transaction block. `abayClient.SuperviseWith(ctx, abay.SuperviseOptions{ReindexOptions: &abay.ReindexOptions{Force: true}})` rebuilds every job index now, bloated or not, whatever the interval.
+
+## Instances
+
+Each started client records itself in the schema's instance registry: who it is, its settings, its `Work` calls, its pool and its Go runtime figures. The row is refreshed every `InstanceHeartbeat` (default 30 seconds). `GetInstances` lists every instance on the schema, oldest first:
+
+<!-- example: example_ops_test.go instances -->
 ```go
 instances, err := abayClient.GetInstances(ctx, abay.GetInstancesOptions{})
 if err != nil {
-	return err
+	log.Fatal(err)
 }
 for _, in := range instances {
-	if in.Live {
-		fmt.Println(in.Name, in.Host, in.PID, len(in.Workers), "work calls, last heard", in.HeartbeatOn)
-	}
+	// Also in Instance: Host, PID, versions, settings, Work calls, pool and runtime figures.
+	fmt.Printf("%s live=%t supervise=%t crash restarts=%d\n", in.Name, in.Live, in.Supervise, in.CrashRestarts)
 }
 ```
 
-A crashed process never marks its row stopped: `Live` turns false once it has missed three heartbeats, and `CrashRestarts` counts the lives in a row on the same name and host that ended that way. Call `Stop` on `SIGTERM` so a deploy reads as stopped rather than crashed. The supervise pass deletes rows whose heartbeat has not moved for 7 days and keeps the 1,000 newest dead rows; a registering client keeps the 20 newest dead rows of its name (of its host when it has no name). On a pool abay opens, its connections carry `application_name` `abay:` and the first 8 characters of `abayClient.InstanceID()`, so `pg_stat_activity` joins to the row, unless the connection string or `PGAPPNAME` names them. A `Pool` you pass keeps its own name. Set `RegisterInstance: abay.Ptr(false)` for short-lived processes. On the test database a heartbeat takes 0.1 to 0.3 ms and listing 1,000 instances 18 to 30 ms.
+Output:
 
-**Monitoring.** Use `GetQueueStats` or `GetQueue` for counts, `GetInstances` for the running clients, `FindJobs`, `GetJob`, or SQL on the job table to inspect jobs, `OnError` and `OnWarning` to see background trouble, and `GetWarnings` for past warnings when `PersistWarnings` is set (see [Errors and warnings](/reference/errors/)).
+<!-- output: example_ops_test.go ExampleClient_GetInstances -->
+```text
+billing-worker live=true supervise=true crash restarts=0
+```
+
+- **Crashes.** A crashed process never marks its row stopped: `Live` turns false once it has missed three heartbeats, and `CrashRestarts` counts the lives in a row on the same name and host that ended that way. Call `Stop` on `SIGTERM` so a deploy reads as stopped rather than crashed.
+- **`pg_stat_activity`.** On a pool abay opens, its connections are named `abay:` and the first 8 characters of `abayClient.InstanceID()`, unless the connection string or `PGAPPNAME` names them. A `Pool` you pass keeps its own name.
+- **Short-lived processes.** Set `RegisterInstance: abay.Ptr(false)`, so their rows do not read as crashes.
 
 ## PgBouncer
 
@@ -99,12 +223,8 @@ abay's full test suite ran behind PgBouncer 1.26.1 in each pool mode (see [`docs
 | Transaction | Yes, with settings | `ListenConnString` that reaches the database directly, or `ListenNotify: abay.Ptr(false)`. `default_query_exec_mode=cache_describe` in the connection string when `max_prepared_statements` is 0 or PgBouncer is older than 1.21. |
 | Statement | No | None works. abay runs multi-statement transactions, which statement mode refuses, so `Start` fails with `transaction blocks not allowed in statement pooling mode`. |
 
-abay keeps no session state on its pool. Its timeouts are `SET LOCAL`, its advisory locks are transaction-scoped, and `Leader` holds a lease row rather than a session lock. `REINDEX INDEX CONCURRENTLY` runs as a single statement outside a transaction, which both session and transaction mode allow. In session mode each client connection holds a server connection, so `default_pool_size` must cover every client's `pool_max_conns` plus one LISTEN connection per client.
+- **LISTEN in transaction mode.** Set `ListenConnString` to the same database reached directly, or through a session-mode pool. Without it, no notification arrives, and workers on `Notify` queues find new jobs only every `NotifyPollingInterval` (30 seconds).
+- **Session mode.** Each client connection holds a server connection, so `default_pool_size` must cover every client's `pool_max_conns` plus one LISTEN connection per client.
+- **Your own session settings.** In transaction mode, a session-level setting such as `SET ROLE` in an `AfterConnect` hook reaches other clients. Set those on the role with `ALTER ROLE ... SET` instead.
 
-In transaction mode:
-
-- **LISTEN.** Set `ListenConnString` to the same database reached directly, or through a session-mode pool. Without it, LISTEN through the pooler succeeds but no notification arrives. The listener's check can still pass, so workers on notify queues poll only every `NotifyPollingInterval`: measured pickups took 8 to 27 seconds instead of 2 to 8 ms with a direct LISTEN connection. `ListenNotify: abay.Ptr(false)` is the other choice, and workers then poll every `PollingInterval`.
-- **Prepared statements.** pgx prepares and caches named statements by default. PgBouncer 1.21 and later keeps them working in transaction mode while `max_prepared_statements` is above 0 (200 by default in 1.26.1). With `max_prepared_statements = 0` they fail with `prepared statement ... already exists` (SQLSTATE 42P05). Then set `default_query_exec_mode=cache_describe` in the connection string, which uses unnamed statements.
-- **Statements that fail to parse.** With named statements, a statement the server rejects while parsing (a missing table, a missing privilege) breaks it on that connection. Its next run there fails with `FATAL: prepared statement name is already in use` (SQLSTATE 08P01), and pgx closes the connection. `cache_describe` avoids this.
-- **application_name.** PgBouncer sets each client's `application_name` on the server connection for each transaction, so the registry records the right name. An idle server connection keeps the name of its last client in `pg_stat_activity`, so joining `GetInstances` to `pg_stat_activity` by name is approximate.
-- **Your own session settings.** A session-level setting, such as `SET ROLE` in an `AfterConnect` hook, stays on the server connection and reaches other clients. PgBouncer also refuses startup parameters it does not track, such as `default_transaction_isolation` in the URL; set those on the role with `ALTER ROLE ... SET` instead.
+How the supervisor's claims, counts and index checks work, and the PgBouncer details: [How it works: operations](/run/how-it-works/#operations).

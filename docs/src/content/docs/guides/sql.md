@@ -2,7 +2,68 @@
 title: "Creating jobs from SQL"
 ---
 
-Every abay schema has functions that create jobs with the same statements `Send`, `Insert`, `Publish` and `Upsert` run. A trigger, a `pg_cron` entry, `psql`, or a service in another language can use them to enqueue in its own transaction. Use them rather than inserting into the job table: they copy the queue's policy onto the job, inherit the queue's settings, compute throttle slots, skip a job a policy refuses instead of failing the transaction, and send NOTIFY on a notify queue.
+Create jobs from a trigger, `pg_cron`, `psql` or another language, in that client's own transaction, with the functions `send`, `send_batch`, `publish` and `upsert`. This trigger sends a job for each new order:
+
+```sql
+CREATE FUNCTION enqueue_order() RETURNS trigger AS $$
+BEGIN
+  PERFORM abay.send('orders.assign', jsonb_build_object('orderId', NEW.id),
+                    jsonb_build_object('singletonKey', NEW.id::text));
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER enqueue_order AFTER INSERT ON orders
+  FOR EACH ROW EXECUTE FUNCTION enqueue_order();
+```
+
+Any client's `INSERT` fires it. Here a Go program inserts an order, and a Go worker handles the job:
+
+<!-- example: example_sql_test.go sql -->
+```go
+// The trigger sends an orders.assign job in the same transaction as the row.
+_, err = pool.Exec(ctx, `INSERT INTO orders (id, item) VALUES ($1, $2)`, 42, "desk lamp")
+if err != nil {
+	log.Fatal(err)
+}
+
+// A Go worker handles it like any other job.
+assigned := make(chan int, 1)
+_, err = abayClient.WorkJob(ctx, "orders.assign", func(ctx context.Context, job *abay.Job) error {
+	var o orderAssignment
+	if err := job.Unmarshal(&o); err != nil {
+		return err
+	}
+	assigned <- o.OrderID
+	return nil
+}, abay.WorkOptions{})
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println("assigned order", <-assigned)
+```
+
+Output:
+
+<!-- output: example_sql_test.go Example_sqlTrigger -->
+```text
+assigned order 42
+```
+
+## What happens
+
+1. The `INSERT` fires `enqueue_order`, which calls `abay.send` with the queue, the payload `{"orderId": 42}` and options.
+2. `send` creates the job in the same transaction: the order and its job commit or roll back together.
+3. The job takes the queue's settings and policy, as with `Send`.
+4. The Go worker fetches it like any other job.
+
+## Good to know
+
+- **Use the functions, not `INSERT`.** Inserting into the job table yourself skips the queue's policy and settings, throttle slots and worker wake-ups.
+- **A refused job is not an error.** A job the queue's policy, a throttle slot or an existing id refuses is skipped, and your transaction goes on. Real [errors](#errors) abort it.
+- **Schema.** The functions live in the configured schema: `myschema.send` for `Schema: "myschema"`.
+
+## The functions
 
 ```sql
 abay.send(queue text, data jsonb DEFAULT NULL, options jsonb DEFAULT NULL) RETURNS uuid
@@ -19,7 +80,12 @@ SELECT queue, id FROM abay.publish('user.signed-up', '{"userId": 7}');
 SELECT id, inserted FROM abay.upsert('article.publish', '{"articleId": 42}', '{"singletonKey": "article-42"}');
 ```
 
-`send` returns the new job's id, or NULL when a policy, a throttle slot or an existing id refused the job. `send_batch` returns the ids it created, which may be fewer than the jobs and are not in their order. `publish` sends one job to every queue subscribed to the event, as [`Publish`](/guides/pubsub/) does, and returns one row per subscribed queue in name order, with `id` NULL where that queue refused the job. An event nobody subscribes to returns no rows. It returns the queue with each id because the `id` option, when given, is the job's id in every queue. `upsert` does what [`Upsert`](/guides/update-and-upsert/) does. It returns one row per job it edited, with `inserted` false, or one row for the job it inserted, with `inserted` true. It returns several rows with `match` `"all"`, and none when nothing matched and the queue refused the insert. The functions live in the configured schema: `myschema.send` for `Schema: "myschema"`.
+- `send` returns the job's id, or NULL if the job was refused.
+- `send_batch` takes a JSON array of job objects and returns the ids it created, in no particular order. Refused jobs have none.
+- `publish` works as [`Publish`](/guides/pubsub/) does: one row per subscribed queue, in name order, with `id` NULL where that queue refused the job.
+- `upsert` works as [`Upsert`](/guides/update-and-upsert/) does: one row per job it edited (`inserted` false), or one for the job it inserted (`inserted` true).
+
+## Options
 
 The options object of `send` and `publish`, and each job object of `send_batch`, take these keys. A missing key or a JSON null inherits the queue's setting, then the default. Durations are whole seconds.
 
@@ -44,33 +110,27 @@ The options object of `send` and `publish`, and each job object of `send_batch`,
 | `data` | the payload; `send_batch` job objects only | the `data` argument |
 | `match` | `"newest"` (default), `"oldest"` or `"all"`; `upsert` only, with `singletonKey` | `UpdateOptions.Match` |
 
-`upsert` takes these keys except `singletonSeconds` and `singletonNextSlot`, since an edit keeps the job's throttle slot. Exactly one of `id` and `singletonKey` selects the job; on a `key_strict_fifo` queue it must be `singletonKey`. On an edited job a key that is present is changed, and a missing key leaves the value as it is. A JSON null also leaves it, except in `deadLetter`, `heartbeatSeconds` and `retryDelayMax`: there it clears the value, as `Update` clears it with `DeadLetter: abay.Ptr("")`, `Heartbeat: abay.Ptr(time.Duration(0))` and `ClearRetryDelayMax`. A JSON null in `retryDelayMax` needs no `retryBackoff`. On an inserted job a JSON null inherits the queue's setting, as a missing key does. A `groupId` without `groupTier` clears the tier. A NULL `data` keeps an edited job's payload and inserts none; a JSON `null` clears it.
+### Upsert options
+
+- `upsert` takes the keys above except `singletonSeconds` and `singletonNextSlot`.
+- Exactly one of `id` and `singletonKey` selects the job; on a `key_strict_fifo` queue it must be `singletonKey`.
+- On an edited job, a missing key or a JSON null keeps the value. A JSON null clears `deadLetter`, `heartbeatSeconds` and `retryDelayMax` instead.
+- A `groupId` without `groupTier` clears the tier. A NULL `data` keeps an edited job's payload; a JSON `null` clears it.
+
+## Errors
 
 Errors raise and abort the statement, and with it the caller's transaction:
 
 | SQLSTATE | When |
 |---|---|
 | `QB001` | The queue, or the `deadLetter` queue, does not exist. |
-| `22023` (`invalid_parameter_value`) | An unknown key, a value of the wrong type or out of range, a missing required key, or a malformed argument. The message names the key. For `publish` also an empty event, or no `singletonKey` while a `key_strict_fifo` queue is subscribed; then no queue gets a job. For `upsert` also both or neither of `id` and `singletonKey`, or `match` without `singletonKey`. |
+| `22023` (`invalid_parameter_value`) | An invalid argument, such as an unknown key or a value out of range. The message says which. |
 
-A job a policy or throttle refuses never raises.
+## Permissions
 
-The functions run in the caller's transaction, so a job sent from a trigger commits or rolls back with the row that fired it:
+The functions run with the caller's privileges (`SECURITY INVOKER`). These are the minimal grants, for schema `abay` and role `app`. The `EXECUTE` grants matter only where `EXECUTE` was revoked from `PUBLIC`.
 
-```sql
-CREATE FUNCTION app.enqueue_order() RETURNS trigger AS $$
-BEGIN
-  PERFORM abay.send('orders.assign', jsonb_build_object('orderId', NEW.id),
-                    jsonb_build_object('singletonKey', NEW.id::text));
-  RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
-CREATE TRIGGER enqueue_order AFTER INSERT ON app.orders
-  FOR EACH ROW EXECUTE FUNCTION app.enqueue_order();
-```
-
-**Permissions.** The functions are `SECURITY INVOKER`, so they run with the caller's privileges. This is the minimal set a role needs to call `send` and `send_batch`, here for schema `abay` and role `app`. A test revokes each grant in turn and checks that the call then fails.
+### send and send_batch
 
 ```sql
 GRANT USAGE ON SCHEMA abay TO app;
@@ -81,14 +141,16 @@ GRANT SELECT ON abay.queue TO app;
 GRANT INSERT, SELECT (id, start_after) ON abay.job_common TO app;
 ```
 
-The `EXECUTE` grants matter only where `EXECUTE` was revoked from `PUBLIC`; PostgreSQL grants it to `PUBLIC` by default. The column-level `SELECT` is what the insert's `RETURNING` reads, so the role cannot read other jobs' data. `job_common` holds every queue created without `Partition`. A queue with `Partition` has its own table, which needs the same grant after `CreateQueue`:
+A queue created with `Partition` has its own table, which needs the same grant after `CreateQueue`:
 
 ```sql
 SELECT table_name FROM abay.queue WHERE name = 'orders.assign';
 GRANT INSERT, SELECT (id, start_after) ON abay.<table_name> TO app;
 ```
 
-`publish` needs the `USAGE`, `job_now` and `queue` grants above, and these three. It inserts through the parent job table, and PostgreSQL checks privileges only on that table, so `publish` needs no grant per partition. Its column `SELECT` is what its `RETURNING` reads. Through the parent it covers those three columns of every queue's jobs, never their data.
+### publish
+
+`publish` needs the `USAGE`, `job_now` and `queue` grants above, and these three, with none per partitioned queue:
 
 ```sql
 GRANT EXECUTE ON FUNCTION abay.publish(text, jsonb, jsonb) TO app;
@@ -96,7 +158,9 @@ GRANT SELECT ON abay.subscription TO app;
 GRANT INSERT, SELECT (name, id, start_after) ON abay.job TO app;
 ```
 
-`upsert` needs every grant `send` needs, on each table it upserts into, and the three below. Its update reads the columns it matches on and keeps, and writes the columns it edits, on the queue's own table. A queue with `Partition` needs the same `SELECT` and `UPDATE` on its table. `data` is written but never read, so the role still cannot read other jobs' data. It can change the listed columns of any job in that table directly, as `UPDATE` allows.
+### upsert
+
+`upsert` needs `send`'s grants and these, on each table it writes to (`job_common`, or a `Partition` queue's own table):
 
 ```sql
 GRANT EXECUTE ON FUNCTION abay.upsert(text, jsonb, jsonb) TO app;
@@ -108,4 +172,6 @@ GRANT UPDATE (data, priority, start_after, keep_until, expire_seconds, deletion_
   ON abay.job_common TO app;
 ```
 
-Jobs created this way are ordinary jobs, worked by Go workers like any other.
+None of these grants lets the role read other jobs' data, but the last one lets it change those columns of any job directly.
+
+Why use the functions rather than `INSERT`, and why each grant is needed: [How it works: creating jobs from SQL](/run/how-it-works/#creating-jobs-from-sql).

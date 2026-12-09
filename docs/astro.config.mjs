@@ -44,7 +44,7 @@ export default defineConfig({
         },
         {
           label: "Running in production",
-          items: ["run/delivery-guarantees", "run/latency", "run/operations"],
+          items: ["run/delivery-guarantees", "run/latency", "run/operations", "run/how-it-works"],
         },
         {
           label: "Reference",
