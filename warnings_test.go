@@ -935,6 +935,20 @@ func TestWarningWriteTimeout(t *testing.T) {
 		began := time.Now()
 		c.warn(Warning{Type: WarningClockSkew, Message: "m", Data: map[string]any{"seconds": 61.0}})
 		timedOut(t, rec, time.Since(began))
+		// pgx sends the server its cancel of the timed-out INSERT in the background, so the INSERT
+		// can still be waiting on the lock for a few milliseconds after warn returned. With
+		// default_query_exec_mode exec or simple_protocol the server holds the whole statement, and
+		// a lock released in that window lets it commit. Releasing the lock only once the server
+		// dropped it checks what abay promises: the write gives up and is cancelled at the server.
+		reader := testdb.Pool(t, 1)
+		waitFor(t, eventually, "the server to cancel the timed-out INSERT", func() bool {
+			var n int
+			if err := reader.QueryRow(bg, `SELECT count(*)::int FROM pg_stat_activity
+      WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO%' AND query LIKE '%' || $1 || '%warning%'`, c.Schema()).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n == 0
+		})
 		if err := tx.Rollback(bg); err != nil {
 			t.Fatal(err)
 		}
