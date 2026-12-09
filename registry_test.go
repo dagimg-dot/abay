@@ -287,10 +287,13 @@ func TestInstanceStopCancelsStuckHeartbeat(t *testing.T) {
 	if _, err := tx.Exec(bg, `SELECT 1 FROM `+cfg.Schema+`.instance WHERE id = $1 FOR UPDATE`, id); err != nil {
 		t.Fatal(err)
 	}
+	// Matched on the statement's start: pg_stat_activity keeps the first track_activity_query_size
+	// bytes (1 kB by default), and with simple_protocol the heartbeat's JSON parameters are written
+	// into the text before its ON CONFLICT clause.
 	waitFor(t, eventually, "a heartbeat waiting on the row lock", func() bool {
 		var n int
 		err := reader.QueryRow(bg, `SELECT count(*)::int FROM pg_stat_activity
-      WHERE wait_event_type = 'Lock' AND query LIKE '%ON CONFLICT (id) DO UPDATE%' AND query LIKE '%' || $1 || '%'`, cfg.Schema).Scan(&n)
+      WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO%' || $1 || '%instance (id, name%'`, cfg.Schema).Scan(&n)
 		if err != nil {
 			t.Fatal(err)
 		}
