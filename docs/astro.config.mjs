@@ -5,7 +5,7 @@ import starlight from "@astrojs/starlight";
 const repo = "https://github.com/dagimg-dot/abay";
 
 export default defineConfig({
-  site: "https://abay.netlify.app",
+  site: "https://abay-go.netlify.app",
   integrations: [
     starlight({
       title: "abay",

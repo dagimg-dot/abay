@@ -5,7 +5,7 @@
 
 A job queue for Go that keeps its queues and jobs in PostgreSQL. Send a job in the same transaction as your data, and workers in any of your processes pick it up. No broker, no extra service.
 
-**Docs: [abay.netlify.app](https://abay.netlify.app)**
+**Docs: [abay-go.netlify.app](https://abay-go.netlify.app)**
 
 ```sh
 go get github.com/dagimg-dot/abay
@@ -31,7 +31,7 @@ abayClient.WorkJob(ctx, "welcome-email", func(ctx context.Context, job *abay.Job
 abayClient.Send(ctx, "welcome-email", welcome{Email: "ada@example.com"}, abay.SendOptions{})
 ```
 
-The complete program is the [quick start](https://abay.netlify.app/start/quick-start/).
+The complete program is the [quick start](https://abay-go.netlify.app/start/quick-start/).
 
 ## Features
 
@@ -52,6 +52,6 @@ Pre-release. The API and the database schema may change before the first tagged 
 
 ## Credits and license
 
-abay's design and SQL are derived from [pg-boss](https://github.com/timgit/pg-boss) by Tim Jones (MIT). See [what abay changes](https://abay.netlify.app/improvements/) and the [design notes](docs/DESIGN.md).
+abay's design and SQL are derived from [pg-boss](https://github.com/timgit/pg-boss) by Tim Jones (MIT). See [what abay changes](https://abay-go.netlify.app/improvements/) and the [design notes](docs/DESIGN.md).
 
 MIT. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
