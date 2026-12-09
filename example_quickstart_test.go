@@ -74,9 +74,10 @@ func run(ctx context.Context, cfg abay.Config) error {
 	return nil
 }
 
-// Example runs the quick start program in the README against a throwaway schema: it cancels the
-// program's context, as a signal would, once the job has been completed. README.md shows this file
-// without this function, with "package main" as its first line.
+// Example runs the quick start program of the docs against a throwaway schema: it cancels the
+// program's context, as a signal would, once the job has been completed. The docs' quick start page
+// (docs/src/content/docs/start/quick-start.md) shows this file without this function, with
+// "package main" as its first line.
 func Example() {
 	url, schema, cleanup := exampleDB()
 	defer cleanup()

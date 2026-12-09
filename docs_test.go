@@ -6,36 +6,26 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 )
 
-// readme returns README.md's text.
-func readme(t *testing.T) string {
+// docsDir holds the pages of the docs site (docs/, built with Astro Starlight).
+const docsDir = "docs/src/content/docs"
+
+// docsPage returns the text of the docs page at docsDir/rel.
+func docsPage(t *testing.T, rel string) string {
 	t.Helper()
-	b, err := os.ReadFile("README.md")
+	b, err := os.ReadFile(filepath.Join(docsDir, rel))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return string(b)
-}
-
-// section returns the text of the README section under heading (a full "## ..." line), up to the
-// next heading of the same level.
-func section(t *testing.T, text, heading string) string {
-	t.Helper()
-	start := strings.Index(text, "\n"+heading+"\n")
-	if start < 0 {
-		t.Fatalf("README has no %q heading", heading)
-	}
-	rest := text[start+len(heading)+2:]
-	if end := strings.Index(rest, "\n## "); end >= 0 {
-		rest = rest[:end]
-	}
-	return rest
 }
 
 // configFields reads the exported fields of Config from config.go, with their types as written.
@@ -78,37 +68,37 @@ func configFields(t *testing.T) map[string]string {
 // tableRow matches a configuration table row: | `Name` | `type` | ...
 var tableRow = regexp.MustCompile("^\\| `([A-Za-z0-9_]+)` \\| `([^`]+)` \\|")
 
-// The README's configuration table lists exactly the exported fields of Config, each with the
-// type config.go declares.
-func TestReadmeConfigTable(t *testing.T) {
+// The configuration page's table lists exactly the exported fields of Config, each with the type
+// config.go declares.
+func TestDocsConfigTable(t *testing.T) {
 	want := configFields(t)
 	got := map[string]string{}
-	for _, line := range strings.Split(section(t, readme(t), "## Configuration reference"), "\n") {
+	for _, line := range strings.Split(docsPage(t, "reference/configuration.md"), "\n") {
 		m := tableRow.FindStringSubmatch(line)
 		if m == nil {
 			continue
 		}
 		if _, dup := got[m[1]]; dup {
-			t.Errorf("README lists Config.%s twice", m[1])
+			t.Errorf("the configuration page lists Config.%s twice", m[1])
 		}
 		got[m[1]] = m[2]
 	}
 	for name, typ := range want {
 		switch g, ok := got[name]; {
 		case !ok:
-			t.Errorf("README configuration table is missing Config.%s", name)
+			t.Errorf("the configuration page is missing Config.%s", name)
 		case g != typ:
-			t.Errorf("README gives Config.%s type %q, config.go has %q", name, g, typ)
+			t.Errorf("the configuration page gives Config.%s type %q, config.go has %q", name, g, typ)
 		}
 	}
 	for name := range got {
 		if _, ok := want[name]; !ok {
-			t.Errorf("README configuration table lists Config.%s, which config.go does not declare", name)
+			t.Errorf("the configuration page lists Config.%s, which config.go does not declare", name)
 		}
 	}
 }
 
-// programMarker precedes a Go code block in the README that is a complete program kept in an
+// programMarker precedes a Go code block in a docs page that is a complete program kept in an
 // example file: <!-- program: example_quickstart_test.go -->
 var programMarker = regexp.MustCompile("<!-- program: ([A-Za-z0-9_]+_test\\.go) -->\\s*\n```go\n")
 
@@ -132,30 +122,38 @@ func programFromExample(t *testing.T, file string) string {
 	return "package main\n" + strings.TrimRight(src[:end], "\n") + "\n"
 }
 
-// Every Go block in the README marked as a complete program is its example file's program, byte for
-// byte, so the README shows code that compiles and runs in the test suite.
-func TestReadmePrograms(t *testing.T) {
-	text := readme(t)
-	locs := programMarker.FindAllStringSubmatchIndex(text, -1)
-	if len(locs) == 0 {
-		t.Fatal("README marks no Go block as a complete program")
-	}
+// Every Go block in a docs page marked as a complete program is its example file's program, byte
+// for byte, so the docs show code that compiles and runs in the test suite.
+func TestDocsPrograms(t *testing.T) {
 	var files []string
-	for _, loc := range locs {
-		file := text[loc[2]:loc[3]]
-		body := text[loc[1]:]
-		end := strings.Index(body, "```")
-		if end < 0 {
-			t.Fatalf("README block for %s is not closed", file)
+	err := filepath.WalkDir(docsDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !(strings.HasSuffix(path, ".md") || strings.HasSuffix(path, ".mdx")) {
+			return err
 		}
-		got := body[:end]
-		if want := programFromExample(t, file); got != want {
-			t.Errorf("README block for %s differs from the example file's program.\n--- README ---\n%s\n--- %s ---\n%s",
-				file, got, file, want)
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
 		}
-		files = append(files, file)
+		text := string(b)
+		for _, loc := range programMarker.FindAllStringSubmatchIndex(text, -1) {
+			file := text[loc[2]:loc[3]]
+			body := text[loc[1]:]
+			end := strings.Index(body, "```")
+			if end < 0 {
+				t.Fatalf("%s: block for %s is not closed", path, file)
+			}
+			if got, want := body[:end], programFromExample(t, file); got != want {
+				t.Errorf("%s: block for %s differs from the example file's program.\n--- %s ---\n%s\n--- %s ---\n%s",
+					path, file, path, got, file, want)
+			}
+			files = append(files, file)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	if !slices.Contains(files, "example_quickstart_test.go") {
-		t.Error("README does not mark the quick start as the program of example_quickstart_test.go")
+		t.Error("no docs page marks a block as the program of example_quickstart_test.go")
 	}
 }

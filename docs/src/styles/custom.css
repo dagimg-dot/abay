@@ -1,0 +1,137 @@
+/* Starlight on abay's palette (tokens.css): zinc neutrals, one cobalt accent, Geist type. */
+:root {
+  --sl-font: var(--ab-sans);
+  --sl-font-mono: var(--ab-mono);
+  --sl-text-h1: 2.5rem;
+  --sl-content-width: 46rem;
+  --sl-nav-height: 4rem;
+
+  /* Dark (Starlight's default): white is the strongest text, black the page. */
+  --sl-color-white: #fafafa;
+  --sl-color-gray-1: #e4e4e7;
+  --sl-color-gray-2: #d4d4d8;
+  --sl-color-gray-3: #a1a1aa;
+  --sl-color-gray-4: #71717a;
+  --sl-color-gray-5: #3f3f46;
+  --sl-color-gray-6: #18181b;
+  --sl-color-black: #0b0b0d;
+  --sl-color-accent-low: #141d36;
+  --sl-color-accent: #6f94ff;
+  --sl-color-accent-high: #c3d3ff;
+  --sl-color-bg-nav: color-mix(in srgb, #0b0b0d 85%, transparent);
+  --sl-color-bg-sidebar: #0b0b0d;
+  --sl-color-hairline-light: #27272a;
+  --sl-color-hairline: #27272a;
+  --sl-color-hairline-shade: #18181b;
+}
+
+:root[data-theme="light"] {
+  --sl-color-white: #18181b;
+  --sl-color-gray-1: #27272a;
+  --sl-color-gray-2: #3f3f46;
+  --sl-color-gray-3: #52525b;
+  --sl-color-gray-4: #71717a;
+  --sl-color-gray-5: #d4d4d8;
+  --sl-color-gray-6: #f4f4f5;
+  --sl-color-gray-7: #fafafa;
+  --sl-color-black: #ffffff;
+  --sl-color-accent-low: #eaf0fd;
+  --sl-color-accent: #2453d4;
+  --sl-color-accent-high: #1a3d9e;
+  --sl-color-bg-nav: color-mix(in srgb, #ffffff 85%, transparent);
+  --sl-color-bg-sidebar: #fafafa;
+  --sl-color-hairline-light: #e4e4e7;
+  --sl-color-hairline: #e4e4e7;
+  --sl-color-hairline-shade: #d4d4d8;
+}
+
+body {
+  -webkit-font-smoothing: antialiased;
+}
+
+header.header {
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--sl-color-hairline);
+}
+
+.site-title {
+  font-weight: 600;
+  font-size: 1.25rem;
+  letter-spacing: -0.03em;
+  color: var(--sl-color-white);
+}
+
+/* Sidebar: quieter group labels, a tinted pill for the current page. */
+.sidebar-pane {
+  border-inline-end: 1px solid var(--sl-color-hairline);
+}
+.sidebar-content summary .group-label span,
+.sidebar-content .large {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--sl-color-white);
+}
+.sidebar-content a {
+  border-radius: 8px;
+  font-size: 0.875rem;
+  color: var(--sl-color-gray-3);
+  padding: 0.3rem 0.6rem;
+}
+.sidebar-content a:hover {
+  color: var(--sl-color-white);
+  background: var(--sl-color-gray-6);
+}
+.sidebar-content a[aria-current="page"],
+.sidebar-content a[aria-current="page"]:hover {
+  background: var(--sl-color-accent-low);
+  color: var(--sl-color-accent-high);
+  font-weight: 500;
+}
+
+/* Headings and prose */
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3,
+h1#_top {
+  letter-spacing: -0.025em;
+  font-weight: 600;
+}
+h1#_top {
+  letter-spacing: -0.035em;
+}
+.sl-markdown-content p,
+.sl-markdown-content li {
+  line-height: 1.75;
+}
+.sl-markdown-content :not(pre) > code {
+  font-size: 0.85em;
+  padding: 0.1em 0.35em;
+  border-radius: 6px;
+  background: var(--sl-color-gray-6);
+  border: 1px solid var(--sl-color-hairline);
+}
+
+/* Tables: no heavy grid, a soft header. */
+.sl-markdown-content table {
+  font-size: 0.875rem;
+  border-collapse: collapse;
+}
+.sl-markdown-content th {
+  background: var(--sl-color-gray-6);
+  font-weight: 600;
+}
+.sl-markdown-content th,
+.sl-markdown-content td {
+  border: 0;
+  border-bottom: 1px solid var(--sl-color-hairline);
+  padding: 0.55rem 0.8rem;
+}
+
+/* The search button reads as a field. */
+site-search button[data-open-modal] {
+  border-radius: 10px;
+}
+
+.right-sidebar {
+  border-inline-start: 1px solid var(--sl-color-hairline);
+}

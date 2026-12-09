@@ -1,0 +1,421 @@
+---
+// The landing page. The docs pages are Starlight's; this page shares their palette
+// (src/styles/tokens.css) and their stored light/dark choice.
+import { Code } from "astro:components";
+import "../styles/tokens.css";
+import iconArrow from "@tabler/icons/outline/arrow-right.svg?raw";
+import iconGithub from "@tabler/icons/outline/brand-github.svg?raw";
+import iconCopy from "@tabler/icons/outline/copy.svg?raw";
+import iconCheck from "@tabler/icons/outline/check.svg?raw";
+import iconSun from "@tabler/icons/outline/sun.svg?raw";
+import iconMoon from "@tabler/icons/outline/moon.svg?raw";
+import iconRefresh from "@tabler/icons/outline/refresh.svg?raw";
+import iconBolt from "@tabler/icons/outline/bolt.svg?raw";
+import iconClock from "@tabler/icons/outline/clock-hour-4.svg?raw";
+import iconMerge from "@tabler/icons/outline/git-merge.svg?raw";
+import iconSql from "@tabler/icons/outline/sql.svg?raw";
+import iconLock from "@tabler/icons/outline/lock.svg?raw";
+
+const repo = "https://github.com/dagimg-dot/abay";
+const themes = { light: "github-light-default", dark: "github-dark-default" };
+
+const heroCode = `tx, err := pool.Begin(ctx)
+if err != nil {
+	return err
+}
+defer tx.Rollback(ctx)
+
+_, err = tx.Exec(ctx,
+	\`INSERT INTO invoices (id, total) VALUES ($1, $2)\`, 1001, 4200)
+if err != nil {
+	return err
+}
+
+// The job exists only if the invoice does.
+_, err = abayClient.Send(ctx, "invoice.email", invoice{ID: 1001},
+	abay.SendOptions{DB: tx})
+if err != nil {
+	return err
+}
+return tx.Commit(ctx)`;
+
+const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>abay: background jobs for Go, in PostgreSQL</title>
+    <meta name="description" content="A job queue for Go that keeps its queues and jobs in PostgreSQL. Send jobs in your own transactions, with retries, schedules, flows and dead letter queues." />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <script is:inline>
+      // Same key as Starlight's theme picker, so the landing page and the docs agree.
+      (() => {
+        const saved = localStorage.getItem("starlight-theme");
+        const theme = saved === "light" || saved === "dark" ? saved : matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+        document.documentElement.dataset.theme = theme;
+      })();
+    </script>
+  </head>
+  <body>
+    <header class="nav">
+      <div class="wrap nav-row">
+        <a class="brand" href="/">abay</a>
+        <nav class="nav-links" aria-label="Main">
+          <a href="/start/introduction/">Docs</a>
+          <a href="/improvements/">vs pg-boss</a>
+          <a class="icon-link" href={repo} aria-label="abay on GitHub"><span class="ic" set:html={iconGithub} /></a>
+          <button class="icon-link theme-toggle" type="button" aria-label="Switch light or dark theme">
+            <span class="ic show-dark" set:html={iconSun} />
+            <span class="ic show-light" set:html={iconMoon} />
+          </button>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero wrap">
+        <div class="hero-copy">
+          <h1 class="rise" style="--i: 0">Background jobs for Go, in PostgreSQL.</h1>
+          <p class="lede rise" style="--i: 1">Send a job in the same transaction as your data. Workers in any of your processes pick it up.</p>
+          <div class="ctas rise" style="--i: 2">
+            <a class="btn btn-primary" href="/start/quick-start/">Get started <span class="ic" set:html={iconArrow} /></a>
+            <a class="btn btn-ghost" href={repo}><span class="ic" set:html={iconGithub} /> GitHub</a>
+          </div>
+        </div>
+        <figure class="hero-code rise" style="--i: 1">
+          <figcaption class="code-head"><span>invoice.go</span><span class="code-tag">pgx.Tx</span></figcaption>
+          <Code code={heroCode} lang="go" themes={themes} defaultColor={false} />
+        </figure>
+      </section>
+
+      <section class="lifecycle wrap reveal" aria-labelledby="lifecycle-title">
+        <h2 id="lifecycle-title">How a job moves</h2>
+        <p class="section-lede">Every state is a row in your database, so you can query, retry or redrive any job with SQL.</p>
+        <ol class="track">
+          <li class="node node-start"><code>Send</code><span>in your transaction</span></li>
+          <li class="node"><code>created</code><span>waiting to run</span></li>
+          <li class="node node-accent"><code>active</code><span>a handler holds it</span></li>
+          <li class="node"><code>completed</code><span>handler returned nil</span></li>
+        </ol>
+        <ol class="track track-fail">
+          <li class="node node-note"><span class="ic" set:html={iconRefresh} /><span>handler returned an error</span></li>
+          <li class="node"><code>retry</code><span>backoff, then active again</span></li>
+          <li class="node"><code>failed</code><span>retries spent</span></li>
+          <li class="node"><code>dead letter</code><span>copied, ready to redrive</span></li>
+        </ol>
+      </section>
+
+      <section class="features wrap reveal" aria-labelledby="features-title">
+        <h2 id="features-title">Built for work that has to happen</h2>
+        <div class="bento">
+          <article class="cell cell-wake">
+            <span class="ic ic-lg" set:html={iconBolt} />
+            <h3>Workers wake when there is work</h3>
+            <p>Polling is only the fallback. A worker wakes the moment one of these happens:</p>
+            <ul class="chips">
+              <li>a local send</li><li>NOTIFY from another process</li><li>the next job comes due</li>
+              <li>a group slot frees up</li><li>a retry or resume</li><li>a flow parent completes</li>
+            </ul>
+            <dl class="stats">
+              <div><dt>Send in the same process</dt><dd>3 to 12 ms</dd></div>
+              <div><dt>NOTIFY from another client</dt><dd>6 to 43 ms</dd></div>
+              <div><dt>Flow child after its parent</dt><dd>1 to 14 ms</dd></div>
+            </dl>
+            <a class="more" href="/run/latency/">How these were measured <span class="ic" set:html={iconArrow} /></a>
+          </article>
+
+          <article class="cell cell-sched">
+            <span class="ic ic-lg" set:html={iconClock} />
+            <h3>Schedules in the database</h3>
+            <ul class="exprs">
+              <li><code>0 7 * * 1-5</code><span>cron, 07:00 on weekdays</span></li>
+              <li><code>FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;<wbr />BYSETPOS=-1</code><span>RRULE, the last weekday of each month</span></li>
+              <li><code>ScheduleEvery(250 * time.Millisecond)</code><span>interval, down to 100 ms</span></li>
+            </ul>
+            <a class="more" href="/guides/scheduling/">Scheduling <span class="ic" set:html={iconArrow} /></a>
+          </article>
+
+          <article class="cell cell-flow">
+            <span class="ic ic-lg" set:html={iconMerge} />
+            <h3>Flows</h3>
+            <div class="dag" aria-label="Two extract jobs, then a load job that waits for both">
+              <div class="dag-in"><code>extract-a</code><code>extract-b</code></div>
+              <div class="dag-join" aria-hidden="true"></div>
+              <code class="dag-out">load</code>
+            </div>
+            <p>A child runs within milliseconds of its last parent completing.</p>
+            <a class="more" href="/guides/flows/">Flows <span class="ic" set:html={iconArrow} /></a>
+          </article>
+
+          <article class="cell cell-sql">
+            <span class="ic ic-lg" set:html={iconSql} />
+            <h3>Enqueue from SQL</h3>
+            <p>Triggers, <code>pg_cron</code> and services in other languages create jobs with the same statements Go runs.</p>
+            <div class="mini-code"><Code code={sqlCode} lang="sql" themes={themes} defaultColor={false} /></div>
+            <a class="more" href="/guides/sql/">SQL functions <span class="ic" set:html={iconArrow} /></a>
+          </article>
+
+          <article class="cell cell-policy">
+            <span class="ic ic-lg" set:html={iconLock} />
+            <h3>Queue policies</h3>
+            <p>Unique indexes decide which jobs may coexist for a key, across every process.</p>
+            <ul class="chips chips-mono">
+              <li>short</li><li>singleton</li><li>stately</li><li>exclusive</li><li>key_strict_fifo</li>
+            </ul>
+            <a class="more" href="/guides/queues-and-policies/">Policies <span class="ic" set:html={iconArrow} /></a>
+          </article>
+        </div>
+      </section>
+
+      <section class="fixes wrap reveal" aria-labelledby="fixes-title">
+        <div class="fixes-head">
+          <h2 id="fixes-title">A port of pg-boss, with its rough edges fixed</h2>
+          <p>The design and SQL come from pg-boss 12.41.0. These are the changes that matter most in production.</p>
+          <a class="more" href="/improvements/">All improvements <span class="ic" set:html={iconArrow} /></a>
+        </div>
+        <ul class="fix-list">
+          <li>
+            <h3>A job given back never runs twice</h3>
+            <p>pg-boss can reset a job another worker claimed meanwhile. abay gives back only the attempt its own fetch claimed.</p>
+          </li>
+          <li>
+            <h3>Stop always returns</h3>
+            <p>Handlers get a bounded wait, then <code>ErrHandlersRunning</code> names them. Even a frozen database cannot hold Stop.</p>
+          </li>
+          <li>
+            <h3>Settling nothing is an error</h3>
+            <p><code>Complete</code> and <code>Fail</code> return <code>ErrNotSettled</code> instead of a silent zero, so your transaction rolls back.</p>
+          </li>
+        </ul>
+      </section>
+
+      <section class="install wrap reveal" aria-labelledby="install-title">
+        <h2 id="install-title">Add it to your service</h2>
+        <div class="cmd">
+          <code id="go-get">go get github.com/dagimg-dot/abay</code>
+          <button class="copy" type="button" data-copy="go-get" aria-label="Copy the install command">
+            <span class="ic when-idle" set:html={iconCopy} /><span class="ic when-done" set:html={iconCheck} />
+          </button>
+        </div>
+        <p class="reqs">Go 1.25 or later. PostgreSQL 13 to 18, no extension. One dependency: pgx v5.</p>
+        <a class="btn btn-primary" href="/start/quick-start/">Get started <span class="ic" set:html={iconArrow} /></a>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <div class="wrap foot-row">
+        <span>MIT licensed. Design and SQL derived from <a href="https://github.com/timgit/pg-boss">pg-boss</a> (MIT).</span>
+        <span class="foot-links"><a href="/start/introduction/">Docs</a><a href={repo}>GitHub</a></span>
+      </div>
+    </footer>
+
+    <script>
+      const root = document.documentElement;
+      document.querySelector(".theme-toggle")?.addEventListener("click", () => {
+        const next = root.dataset.theme === "dark" ? "light" : "dark";
+        root.dataset.theme = next;
+        localStorage.setItem("starlight-theme", next);
+      });
+
+      document.querySelectorAll<HTMLButtonElement>("[data-copy]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const text = document.getElementById(btn.dataset.copy ?? "")?.textContent ?? "";
+          try {
+            await navigator.clipboard.writeText(text);
+            btn.dataset.state = "done";
+            btn.setAttribute("aria-label", "Copied");
+            setTimeout(() => {
+              delete btn.dataset.state;
+              btn.setAttribute("aria-label", "Copy the install command");
+            }, 1600);
+          } catch {
+            btn.setAttribute("aria-label", "Copy failed: select the command instead");
+          }
+        });
+      });
+
+      // Sections fade in as they enter the viewport; with reduced motion they are shown at once.
+      const items = document.querySelectorAll(".reveal");
+      if (matchMedia("(prefers-reduced-motion: reduce)").matches || !("IntersectionObserver" in window)) {
+        items.forEach((el) => el.classList.add("in"));
+      } else {
+        const seen = new IntersectionObserver(
+          (entries) => entries.forEach((e) => {
+            if (e.isIntersecting) {
+              e.target.classList.add("in");
+              seen.unobserve(e.target);
+            }
+          }),
+          { threshold: 0.15 },
+        );
+        items.forEach((el) => seen.observe(el));
+      }
+    </script>
+  </body>
+</html>
+
+<style is:global>
+  *, *::before, *::after { box-sizing: border-box; }
+  html { background: var(--ab-bg); }
+  body {
+    margin: 0;
+    font-family: var(--ab-sans);
+    color: var(--ab-text);
+    background: var(--ab-bg);
+    -webkit-font-smoothing: antialiased;
+    line-height: 1.6;
+  }
+  a { color: inherit; }
+  code { font-family: var(--ab-mono); font-size: 0.875em; }
+  h1, h2, h3 { margin: 0; letter-spacing: -0.02em; }
+  .wrap { width: 100%; max-width: 1200px; margin: 0 auto; padding: 0 24px; }
+
+  .ic { display: inline-flex; line-height: 0; }
+  .ic svg { width: 18px; height: 18px; stroke-width: 1.75; }
+  .ic-lg svg { width: 22px; height: 22px; color: var(--ab-accent); }
+
+  [data-theme="dark"] .show-light, [data-theme="light"] .show-dark { display: none; }
+
+  /* Code blocks: Shiki's dual theme, the variable picked by the page theme. */
+  .astro-code { margin: 0; padding: 18px 20px; overflow-x: auto; tab-size: 4; font-size: 13px; line-height: 1.7; background: var(--ab-code-bg) !important; }
+  .astro-code code { font-size: inherit; }
+  [data-theme="light"] .astro-code span { color: var(--shiki-light); }
+  [data-theme="dark"] .astro-code span { color: var(--shiki-dark); }
+
+  /* Nav */
+  .nav { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--ab-bg) 82%, transparent); backdrop-filter: blur(12px); border-bottom: 1px solid var(--ab-border); }
+  .nav-row { height: 64px; display: flex; align-items: center; justify-content: space-between; }
+  .brand { font-weight: 600; font-size: 20px; letter-spacing: -0.03em; text-decoration: none; }
+  .nav-links { display: flex; align-items: center; gap: 6px; }
+  .nav-links a, .icon-link { color: var(--ab-muted); text-decoration: none; font-size: 14px; padding: 8px 10px; border-radius: 10px; transition: color 0.2s, background 0.2s; }
+  .nav-links a:hover, .icon-link:hover { color: var(--ab-text); background: var(--ab-surface-2); }
+  .icon-link { display: inline-flex; border: 0; background: none; cursor: pointer; }
+
+  /* Buttons */
+  .btn { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 18px; border-radius: 10px; font-size: 15px; font-weight: 500; text-decoration: none; white-space: nowrap; transition: background 0.2s, border-color 0.2s, transform 0.1s; }
+  .btn:active { transform: translateY(1px); }
+  .btn-primary { background: var(--ab-accent); color: var(--ab-on-accent); }
+  .btn-primary:hover { background: var(--ab-accent-hover); }
+  .btn-ghost { border: 1px solid var(--ab-border-strong); color: var(--ab-text); background: var(--ab-surface); }
+  .btn-ghost:hover { border-color: var(--ab-subtle); }
+  .btn:focus-visible, .nav a:focus-visible, .icon-link:focus-visible, .copy:focus-visible, .more:focus-visible { outline: 2px solid var(--ab-accent); outline-offset: 2px; }
+
+  /* Hero: copy left, real code right */
+  .hero { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 7fr); gap: 56px; align-items: center; padding-top: 72px; padding-bottom: 96px; }
+  .hero h1 { font-size: clamp(2.4rem, 3.9vw, 3.35rem); line-height: 1.05; font-weight: 600; letter-spacing: -0.035em; }
+  .lede { font-size: 18px; color: var(--ab-muted); max-width: 34ch; margin: 20px 0 32px; }
+  .ctas { display: flex; gap: 12px; flex-wrap: wrap; }
+  .hero-code { margin: 0; border: 1px solid var(--ab-border); border-radius: 14px; overflow: hidden; background: var(--ab-code-bg); box-shadow: var(--ab-shadow); }
+  .code-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--ab-border); font-family: var(--ab-mono); font-size: 12px; color: var(--ab-subtle); background: var(--ab-surface); }
+  .code-tag { color: var(--ab-accent-text); background: var(--ab-accent-soft); padding: 2px 8px; border-radius: 999px; }
+
+  section h2 { font-size: clamp(1.75rem, 3vw, 2.25rem); font-weight: 600; line-height: 1.15; }
+  .section-lede { color: var(--ab-muted); max-width: 60ch; margin: 12px 0 0; }
+
+  /* Lifecycle */
+  .lifecycle { padding-top: 24px; padding-bottom: 96px; }
+  .track { list-style: none; padding: 0; margin: 40px 0 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; }
+  .track-fail { margin-top: 16px; }
+  .node { position: relative; display: flex; flex-direction: column; gap: 4px; padding: 16px 18px; margin-right: 28px; border: 1px solid var(--ab-border); border-radius: 14px; background: var(--ab-surface); }
+  .node code { font-size: 15px; font-weight: 500; color: var(--ab-text); }
+  .node span { font-size: 13px; color: var(--ab-subtle); }
+  .node:not(:last-child)::after { content: ""; position: absolute; top: 50%; right: -29px; width: 28px; height: 1px; background: var(--ab-border-strong); transform-origin: left; }
+  .node:not(:last-child)::before { content: ""; position: absolute; top: calc(50% - 3px); right: -29px; width: 6px; height: 6px; border-top: 1px solid var(--ab-border-strong); border-right: 1px solid var(--ab-border-strong); transform: rotate(45deg); }
+  .node:last-child { margin-right: 0; }
+  .node-start code { color: var(--ab-accent-text); }
+  .node-accent { border-color: var(--ab-accent); background: var(--ab-accent-soft); }
+  .node-accent code { color: var(--ab-accent-text); }
+  .node-note { border-style: dashed; background: transparent; flex-direction: row; align-items: center; gap: 10px; }
+  .node-note .ic { color: var(--ab-subtle); }
+
+  /* Bento */
+  .features { padding-bottom: 96px; }
+  .bento { margin-top: 40px; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 16px; }
+  .cell { display: flex; flex-direction: column; gap: 12px; padding: 28px; border: 1px solid var(--ab-border); border-radius: 14px; background: var(--ab-surface); }
+  .cell h3 { font-size: 19px; font-weight: 600; }
+  .cell p { margin: 0; color: var(--ab-muted); font-size: 15px; }
+  .cell-wake { grid-column: span 4; background: var(--ab-accent-soft); border-color: color-mix(in srgb, var(--ab-accent) 30%, var(--ab-border)); }
+  .cell-wake h3 { font-size: 24px; }
+  .cell-sched { grid-column: span 2; }
+  .cell-flow, .cell-sql, .cell-policy { grid-column: span 2; }
+  .more { margin-top: auto; padding-top: 8px; display: inline-flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 500; color: var(--ab-accent-text); text-decoration: none; width: fit-content; }
+  .more .ic { transition: transform 0.2s; }
+  .more:hover .ic { transform: translateX(3px); }
+  .chips { list-style: none; padding: 0; margin: 4px 0 0; display: flex; flex-wrap: wrap; gap: 8px; }
+  .chips li { font-size: 13px; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--ab-border-strong); background: var(--ab-surface); color: var(--ab-text); }
+  .chips-mono li { font-family: var(--ab-mono); font-size: 12px; }
+  .exprs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+  .exprs li { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 10px; background: var(--ab-surface-2); }
+  .exprs code { font-size: 12px; overflow-wrap: anywhere; }
+  .exprs span { font-size: 12px; color: var(--ab-subtle); }
+  .dag { display: grid; grid-template-columns: auto 28px auto; align-items: center; justify-content: start; margin: 4px 0; }
+  .dag code, .dag-out { font-size: 12px; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--ab-border-strong); background: var(--ab-surface-2); }
+  .dag-in { display: flex; flex-direction: column; gap: 10px; }
+  .dag-join { height: 46px; border: 1px solid var(--ab-border-strong); border-left: 0; border-radius: 0 10px 10px 0; margin-right: 10px; position: relative; }
+  .dag-join::after { content: ""; position: absolute; top: 50%; right: -11px; width: 10px; height: 1px; background: var(--ab-border-strong); }
+  .dag-out { border-color: var(--ab-accent); color: var(--ab-accent-text); background: var(--ab-accent-soft); }
+  .stats { margin: 12px 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; padding-top: 20px; border-top: 1px solid color-mix(in srgb, var(--ab-accent) 25%, transparent); }
+  .stats dt { font-size: 13px; color: var(--ab-muted); }
+  .stats dd { margin: 4px 0 0; font-size: 26px; font-weight: 600; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; color: var(--ab-text); }
+  .mini-code { border: 1px solid var(--ab-border); border-radius: 10px; overflow: hidden; }
+  .mini-code .astro-code { padding: 12px 14px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+  /* pg-boss fixes */
+  .fixes { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 64px; padding-bottom: 96px; }
+  .fixes-head p { color: var(--ab-muted); margin: 16px 0 20px; max-width: 40ch; }
+  .fix-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 32px; }
+  .fix-list li { padding-left: 20px; border-left: 2px solid var(--ab-accent); }
+  .fix-list h3 { font-size: 20px; font-weight: 600; }
+  .fix-list p { margin: 6px 0 0; color: var(--ab-muted); max-width: 60ch; }
+
+  /* Install */
+  .install { display: flex; flex-direction: column; align-items: center; text-align: center; padding-top: 72px; padding-bottom: 96px; border-top: 1px solid var(--ab-border); }
+  .cmd { margin-top: 28px; display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 20px; border: 1px solid var(--ab-border-strong); border-radius: 14px; background: var(--ab-surface); max-width: 100%; }
+  .cmd code { font-size: 15px; overflow-x: auto; white-space: nowrap; }
+  .copy { display: inline-flex; padding: 9px; border-radius: 10px; border: 0; background: var(--ab-surface-2); color: var(--ab-muted); cursor: pointer; transition: color 0.2s, background 0.2s; }
+  .copy:hover { color: var(--ab-text); }
+  .copy .when-done { display: none; }
+  .copy[data-state="done"] { color: var(--ab-accent-text); background: var(--ab-accent-soft); }
+  .copy[data-state="done"] .when-idle { display: none; }
+  .copy[data-state="done"] .when-done { display: inline-flex; }
+  .reqs { color: var(--ab-subtle); font-size: 14px; margin: 16px 0 28px; }
+
+  /* Footer */
+  .foot { border-top: 1px solid var(--ab-border); }
+  .foot-row { display: flex; justify-content: space-between; gap: 16px; padding-top: 28px; padding-bottom: 28px; font-size: 14px; color: var(--ab-subtle); }
+  .foot a { color: var(--ab-muted); }
+  .foot-links { display: flex; gap: 20px; }
+
+  /* Motion: the hero rises in order, sections fade in once, the lifecycle arrows draw in sequence. */
+  @media (prefers-reduced-motion: no-preference) {
+    .rise { animation: rise 0.7s cubic-bezier(0.16, 1, 0.3, 1) both; animation-delay: calc(var(--i) * 90ms); }
+    .reveal { opacity: 0; transform: translateY(16px); transition: opacity 0.7s cubic-bezier(0.16, 1, 0.3, 1), transform 0.7s cubic-bezier(0.16, 1, 0.3, 1); }
+    .reveal.in { opacity: 1; transform: none; }
+    .lifecycle .node::after { transform: scaleX(0); transition: transform 0.4s ease-out; }
+    .lifecycle.in .node::after { transform: scaleX(1); }
+    .lifecycle.in .node:nth-child(2)::after { transition-delay: 0.15s; }
+    .lifecycle.in .node:nth-child(3)::after { transition-delay: 0.3s; }
+  }
+  @keyframes rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
+
+  /* Below 900px every multi-column layout becomes one column. */
+  @media (max-width: 900px) {
+    .hero { grid-template-columns: minmax(0, 1fr); gap: 40px; padding-top: 48px; padding-bottom: 72px; }
+    .track { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .node { padding: 14px; }
+    .node { margin-right: 0; }
+    .node:not(:last-child)::after, .node:not(:last-child)::before { display: none; }
+    .bento { grid-template-columns: minmax(0, 1fr); }
+    .stats { grid-template-columns: minmax(0, 1fr); }
+    .cell-wake, .cell-sched, .cell-flow, .cell-sql, .cell-policy { grid-column: auto; }
+    .fixes { grid-template-columns: minmax(0, 1fr); gap: 32px; }
+    .foot-row { flex-direction: column; }
+  }
+  @media (max-width: 480px) {
+    .wrap { padding-left: 16px; padding-right: 16px; }
+    .cell { padding: 22px; }
+  }
+</style>

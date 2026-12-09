@@ -8,3 +8,9 @@ coverage.*
 
 # Node packages of the side-by-side tests (compat/), installed with npm ci
 compat/node_modules/
+
+# Docs site (docs/): its packages, Astro's cache and the built site
+docs/node_modules/
+docs/.astro/
+docs/dist/
+.netlify/

@@ -1,0 +1,4 @@
+# Netlify builds the site from this folder (the site's base directory is docs/).
+[build]
+  command = "bun run build"
+  publish = "dist"
