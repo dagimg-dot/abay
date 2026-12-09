@@ -4,6 +4,8 @@ import (
 	"errors"
 	"slices"
 	"testing"
+
+	"github.com/dagimg-dot/abay/internal/pgdb"
 )
 
 // fetchTest.
@@ -151,4 +153,85 @@ func TestFetchPartitionedQueue(t *testing.T) {
 	if got := wantState(t, c, "q", id, JobCompleted); string(got.Output) != `{"ok": "yes"}` {
 		t.Fatalf("output %s", got.Output)
 	}
+}
+
+// Two fetches that claim jobs of several policy keys can deadlock on the policy's unique index. A
+// trigger stands in for the other fetch: it raises a deadlock (40P01) for each job that turns active
+// until a sequence, which a rollback does not reset, passes deadlock_limit. On abay's own pool the
+// fetch claims again, fetchDeadlockAttempts times in all, and one that keeps deadlocking is empty,
+// not an error. In a caller's transaction the deadlock aborted the transaction, so Fetch returns it.
+func TestFetchDeadlockClaimsAgain(t *testing.T) {
+	t.Parallel()
+	c := jobsClient(t, QueueOptions{})
+	q, err := c.GetQueue(bg, "q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, pool := c.Schema(), poolOf(t, c)
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(bg, sql, args...); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	exec(`CREATE SEQUENCE ` + s + `.deadlock_seq`)
+	exec(`CREATE TABLE ` + s + `.deadlock_limit (n bigint NOT NULL)`)
+	exec(`INSERT INTO ` + s + `.deadlock_limit VALUES (0)`)
+	exec(`CREATE FUNCTION ` + s + `.deadlock() RETURNS trigger LANGUAGE plpgsql AS $$
+	  BEGIN
+	    IF NEW.state = 'active' AND OLD.state <> 'active'
+	      AND nextval('` + s + `.deadlock_seq') <= (SELECT n FROM ` + s + `.deadlock_limit) THEN
+	      RAISE EXCEPTION 'deadlock stand-in' USING ERRCODE = '40P01';
+	    END IF;
+	    RETURN NEW;
+	  END $$`)
+	exec(`CREATE TRIGGER deadlock BEFORE UPDATE ON ` + s + `.` + q.Table + ` FOR EACH ROW EXECUTE FUNCTION ` + s + `.deadlock()`)
+	// deadlocks makes the next n claims deadlock and returns how many claims ran since.
+	deadlocks := func(n int) func() int {
+		exec(`SELECT setval('` + s + `.deadlock_seq', 1, false)`)
+		exec(`UPDATE `+s+`.deadlock_limit SET n = $1`, n)
+		return func() int {
+			return queryInt(t, c, `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM `+s+`.deadlock_seq`)
+		}
+	}
+
+	t.Run("claims again", func(t *testing.T) {
+		id := mustSend(t, c, "q", nil, SendOptions{})
+		claims := deadlocks(fetchDeadlockAttempts - 1)
+		jobs := mustFetch(t, c, "q", FetchOptions{})
+		if len(jobs) != 1 || jobs[0].ID != id {
+			t.Fatalf("fetched %v, want job %s", jobs, id)
+		}
+		if n := claims(); n != fetchDeadlockAttempts {
+			t.Fatalf("%d claims, want %d", n, fetchDeadlockAttempts)
+		}
+	})
+	t.Run("empty after the last attempt", func(t *testing.T) {
+		id := mustSend(t, c, "q", nil, SendOptions{})
+		claims := deadlocks(fetchDeadlockAttempts)
+		if jobs := mustFetch(t, c, "q", FetchOptions{}); len(jobs) != 0 {
+			t.Fatalf("fetched %d jobs, want an empty fetch", len(jobs))
+		}
+		if n := claims(); n != fetchDeadlockAttempts {
+			t.Fatalf("%d claims, want %d", n, fetchDeadlockAttempts)
+		}
+		wantState(t, c, "q", id, JobCreated)
+		deadlocks(0)
+		fetchOne(t, c, "q", id)
+	})
+	t.Run("caller transaction", func(t *testing.T) {
+		mustSend(t, c, "q", nil, SendOptions{})
+		claims := deadlocks(1)
+		tx, err := pool.Begin(bg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(bg) }()
+		if _, err := c.Fetch(bg, "q", FetchOptions{DB: tx}); pgdb.SQLState(err) != pgdb.CodeDeadlockDetected {
+			t.Fatalf("Fetch in a transaction: %v, want the deadlock", err)
+		}
+		if n := claims(); n != 1 {
+			t.Fatalf("%d claims, want 1", n)
+		}
+	})
 }

@@ -381,6 +381,7 @@ About half of pg-boss's 2026 concurrency fixes live in its JavaScript, not its S
 | Wait for an overrunning handler before fetching again, with a warning | #555 | M2 |
 | LISTEN on a dedicated connection with keepalive, a periodic `pg_listening_channels()` check, reconnect with backoff, and a wake-up of every worker after reconnect | #850, #1028 | M2 |
 | After each fetch on a notify queue, read the next future `start_after` and arm one timer, so deferred jobs do not wait for the next poll (pg-boss has accepted this but not built it) | #969 | M2 |
+| A fetch on the client's own pool that deadlocks with another fetch (jobs of several policy keys added to the policy's unique index in different orders) claims again, three attempts in all, then counts as an empty fetch, as a unique violation does. The aborted statement claimed nothing. In a caller's transaction the deadlock is returned | abay | M2 |
 | `Stop` waits a bounded time (`StopHandlerWait`, 3 s) for handlers it cancelled, then returns `ErrHandlersRunning` naming them and stops everything else. pg-boss waits without a bound | abay | M2 |
 | Wake local workers after a fail, `Retry` or `Resume` on the client's own pool, including the dead letter queue's workers after a fail; the fail, retry and resume statements also send NOTIFY (see "What wakes a worker") | abay | M2 |
 | The scheduler's lease holder reads its schedules again when a schedule is stored, changed or removed, instead of at the next claim (see D8) | abay | M4 |

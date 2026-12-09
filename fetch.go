@@ -212,12 +212,26 @@ const giveBackAttempts = 3
 // again, so fetches that raced do not race again (pg-boss: Math.random() * 50 ms).
 const giveBackJitter = 50 * time.Millisecond
 
+// fetchDeadlockAttempts bounds how often a fetch on abay's own pool claims again after a deadlock.
+const fetchDeadlockAttempts = 3
+
 // fetch claims a batch on override, or on the runtime's pool when override is nil. With group
 // concurrency it then gives back what it claimed past a limit (pg-boss manager.ts #fetch).
 func (f *queueFetcher) fetch(ctx context.Context, c *Client, rt *runtime, override DB, q *Queue, spec fetchSpec) ([]*Job, error) {
 	db := rt.db(override)
 	for attempt := 1; ; attempt++ {
 		jobs, err := f.claim(ctx, c, db, q, spec)
+		// Two fetches that claim jobs of several policy keys add their entries to the policy's unique
+		// index in different orders, and can deadlock. On abay's own pool the aborted statement
+		// claimed nothing, so it runs again; one that keeps deadlocking is an empty fetch, as a
+		// unique violation is. In a caller's transaction the deadlock aborted the transaction, so it
+		// is returned.
+		for try := 1; err != nil && override == nil && pgdb.SQLState(err) == pgdb.CodeDeadlockDetected; try++ {
+			if try == fetchDeadlockAttempts {
+				return nil, nil
+			}
+			jobs, err = f.claim(ctx, c, db, q, spec)
+		}
 		if err != nil || spec.group == nil {
 			return jobs, err
 		}
