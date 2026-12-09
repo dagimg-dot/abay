@@ -36,33 +36,35 @@ func (w *stressWorld) installAudit() {
       policy text, skey text, grp text, tier text,
       o_blocked bool, n_blocked bool,
       dead_letter text, src_id uuid, src_rc int,
-      output text, start_after timestamptz, created_on timestamptz
+      output text, start_after timestamptz, created_on timestamptz,
+      o_flow text, n_flow text
     )`, `
     CREATE FUNCTION ` + s + `.stress_audit_row() RETURNS trigger LANGUAGE plpgsql AS $f$
     BEGIN
       IF TG_OP = 'INSERT' THEN
         INSERT INTO ` + s + `.stress_audit (op, name, id, n_state, n_rc, n_started, n_limit, retry_delay, retry_backoff,
-          retry_delay_max, policy, skey, grp, tier, n_blocked, dead_letter, src_id, src_rc, output, start_after, created_on)
+          retry_delay_max, policy, skey, grp, tier, n_blocked, dead_letter, src_id, src_rc, output, start_after, created_on, n_flow)
         VALUES ('I', NEW.name, NEW.id, NEW.state::text, NEW.retry_count, NEW.started_on IS NOT NULL, NEW.retry_limit,
           NEW.retry_delay, NEW.retry_backoff, NEW.retry_delay_max, NEW.policy, NEW.singleton_key, NEW.group_id,
           NEW.group_tier, NEW.blocked, NEW.dead_letter, NEW.source_id, NEW.source_retry_count, NEW.output::text,
-          NEW.start_after, NEW.created_on);
+          NEW.start_after, NEW.created_on, format('blocking=%s pending=%s', NEW.blocking, NEW.pending_dependencies));
       ELSIF TG_OP = 'UPDATE' THEN
         INSERT INTO ` + s + `.stress_audit (op, name, id, o_state, n_state, o_rc, n_rc, o_started, n_started, o_limit,
           n_limit, retry_delay, retry_backoff, retry_delay_max, policy, skey, grp, tier, o_blocked, n_blocked,
-          dead_letter, src_id, src_rc, output, start_after, created_on)
+          dead_letter, src_id, src_rc, output, start_after, created_on, o_flow, n_flow)
         VALUES ('U', NEW.name, NEW.id, OLD.state::text, NEW.state::text, OLD.retry_count, NEW.retry_count,
           OLD.started_on IS NOT NULL, NEW.started_on IS NOT NULL, OLD.retry_limit, NEW.retry_limit, NEW.retry_delay,
           NEW.retry_backoff, NEW.retry_delay_max, NEW.policy, NEW.singleton_key, NEW.group_id, NEW.group_tier,
           OLD.blocked, NEW.blocked, NEW.dead_letter, NEW.source_id, NEW.source_retry_count, NEW.output::text,
-          NEW.start_after, NEW.created_on);
+          NEW.start_after, NEW.created_on, format('blocking=%s pending=%s', OLD.blocking, OLD.pending_dependencies),
+          format('blocking=%s pending=%s', NEW.blocking, NEW.pending_dependencies));
       ELSE
         INSERT INTO ` + s + `.stress_audit (op, name, id, o_state, o_rc, o_started, o_limit, retry_delay, retry_backoff,
-          retry_delay_max, policy, skey, grp, tier, o_blocked, dead_letter, src_id, src_rc, output, start_after, created_on)
+          retry_delay_max, policy, skey, grp, tier, o_blocked, dead_letter, src_id, src_rc, output, start_after, created_on, o_flow)
         VALUES ('D', OLD.name, OLD.id, OLD.state::text, OLD.retry_count, OLD.started_on IS NOT NULL, OLD.retry_limit,
           OLD.retry_delay, OLD.retry_backoff, OLD.retry_delay_max, OLD.policy, OLD.singleton_key, OLD.group_id,
           OLD.group_tier, OLD.blocked, OLD.dead_letter, OLD.source_id, OLD.source_retry_count, OLD.output::text,
-          OLD.start_after, OLD.created_on);
+          OLD.start_after, OLD.created_on, format('blocking=%s pending=%s', OLD.blocking, OLD.pending_dependencies));
       END IF;
       RETURN NULL;
     END
@@ -145,6 +147,7 @@ type auditRow struct {
 	srcRC                 int
 	output                string
 	startAfter, createdOn time.Time
+	oFlow, nFlow          string // blocking and pending_dependencies, before and after
 }
 
 // jobImage is a job row as an event left or found it.
@@ -197,10 +200,17 @@ func (c *stressCheck) timeline(id string) string {
 	fmt.Fprintf(&b, "\n      job %s:", id)
 	for _, e := range c.events[id] {
 		r := e.row
-		fmt.Fprintf(&b, "\n        seq %d tx %d %s %s %s->%s rc %d->%d started %v->%v blocked %v->%v created %s start %s out %s",
+		fmt.Fprintf(&b, "\n        seq %d tx %d %s %s %s->%s rc %d->%d started %v->%v blocked %v->%v flow [%s]->[%s] created %s start %s out %s",
 			e.seq, e.tx, e.at.Format("15:04:05.000000"), e.kind, e.old.state, e.new.state, e.old.rc, e.new.rc,
-			e.old.started, e.new.started, e.old.blocked, e.new.blocked, r.createdOn.Format("15:04:05.000000"),
-			r.startAfter.Format("15:04:05.000000"), r.output)
+			e.old.started, e.new.started, e.old.blocked, e.new.blocked, e.oldRow.oFlow, r.nFlow,
+			r.createdOn.Format("15:04:05.000000"), r.startAfter.Format("15:04:05.000000"), r.output)
+	}
+	for _, f := range c.w.ledger.flows {
+		if f.child == id {
+			fmt.Fprintf(&b, "\n        flow child of %v", f.parents)
+		} else if slices.Contains(f.parents, id) {
+			fmt.Fprintf(&b, "\n        flow parent of %s", f.child)
+		}
 	}
 	if ops := c.w.ledger.ops[id]; len(ops) > 0 {
 		fmt.Fprintf(&b, "\n        ops by id: %v", ops)
@@ -328,7 +338,7 @@ func (c *stressCheck) readAudit() (map[string][]*jobEvent, int) {
       COALESCE(n_limit, -1), COALESCE(retry_delay, 0), COALESCE(retry_backoff, false), COALESCE(retry_delay_max, -1),
       COALESCE(policy, ''), COALESCE(skey, ''), COALESCE(grp, ''), COALESCE(tier, ''), COALESCE(o_blocked, false),
       COALESCE(n_blocked, false), COALESCE(dead_letter, ''), COALESCE(src_id::text, ''), COALESCE(src_rc, -1),
-      COALESCE(output, ''), start_after, created_on
+      COALESCE(output, ''), start_after, created_on, COALESCE(o_flow, ''), COALESCE(n_flow, '')
     FROM `+w.schema+`.stress_audit ORDER BY seq`)
 	if err != nil {
 		w.t.Fatalf("read audit: %v", err)
@@ -340,7 +350,7 @@ func (c *stressCheck) readAudit() (map[string][]*jobEvent, int) {
 		if err := rows.Scan(&r.seq, &r.tx, &r.at, &r.op, &r.name, &r.id, &r.oState, &r.nState, &r.oRC, &r.nRC,
 			&r.oStarted, &r.nStarted, &r.oLimit, &r.nLimit, &r.delay, &r.backoff, &r.delayMax, &r.policy, &r.key,
 			&r.group, &r.tier, &r.oBlocked, &r.nBlocked, &r.deadLetter, &r.srcID, &r.srcRC, &r.output,
-			&r.startAfter, &r.createdOn); err != nil {
+			&r.startAfter, &r.createdOn, &r.oFlow, &r.nFlow); err != nil {
 			w.t.Fatalf("read audit: %v", err)
 		}
 		byJob[r.id] = append(byJob[r.id], r)
@@ -1167,7 +1177,12 @@ func (c *stressCheck) checkFlows(events map[string][]*jobEvent) {
 			}
 		}
 		if !explained {
-			c.fail("flow", "child %s is still blocked, and all its parents completed: %v", f.child, f.parents)
+			var lines strings.Builder
+			lines.WriteString(c.timeline(f.child))
+			for _, p := range f.parents {
+				lines.WriteString(c.timeline(p))
+			}
+			c.fail("flow", "child %s is still blocked, and all its parents completed: %v%s", f.child, f.parents, lines.String())
 		}
 	}
 	c.w.counts["flow_children_released"] = released
