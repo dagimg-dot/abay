@@ -450,6 +450,17 @@ func (b *batch) loseClaim(j *Job) {
 	}
 }
 
+// failApart fails one job of the batch for good, fenced as the batch's settle is, and leaves it out
+// of the batch: it is neither touched by heartbeats nor settled when the handler returns. A
+// TypedQueue uses it for a job whose payload does not decode, before the handler runs; a retry
+// would fail the same way, so the job skips its retries and goes to its dead letter queue.
+func (b *batch) failApart(j *Job, output any) {
+	b.mu.Lock()
+	b.lost[j] = true
+	b.mu.Unlock()
+	b.w.settle(settleFailFinal, []*Job{j}, output)
+}
+
 func (b *batch) outputValue() any {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -720,6 +731,9 @@ func (w *worker) settleOnce(kind settleKind, jobs []*Job, output any) (SettleRes
 	case settleFail:
 		sql = plans.FailJobsByID(s, q.Table, true)
 		args = append(args, out)
+	case settleFailFinal:
+		sql = plans.FailJobsByIDFinal(s, q.Table, true)
+		args = append(args, out)
 	case settleTouch:
 		sql = plans.TouchJobs(s, q.Table, true)
 	default:
@@ -737,7 +751,7 @@ func (w *worker) settleOnce(kind settleKind, jobs []*Job, output any) (SettleRes
 	}
 	res.Affected = int(count)
 	switch {
-	case kind == settleFail && res.Affected > 0:
+	case kind.fails() && res.Affected > 0:
 		w.m.failed(q, jobs)
 	case freed:
 		// A completed job of a group, or of a singleton, stately or key_strict_fifo queue, may let

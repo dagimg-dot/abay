@@ -30,6 +30,7 @@ export default defineConfig({
             "guides/queues-and-policies",
             "guides/sending",
             "guides/workers",
+            "guides/typed-queues",
             "guides/retries",
             "guides/redrive",
             "guides/manual-fetch",

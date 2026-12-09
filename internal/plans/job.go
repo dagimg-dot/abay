@@ -905,13 +905,24 @@ func DeleteJobsByID(s, table string, fenced, notify bool) string {
 // "count" and "ids". A retry due at once and a dead letter copy send a NOTIFY on a queue with
 // notify set (failNotified).
 func FailJobsByID(s, table string, fenced bool) string {
+	return failJobsByID(s, table, fenced, false)
+}
+
+// FailJobsByIDFinal is FailJobsByID without retries: every job it fails ends failed, and is copied
+// to its dead letter queue, whatever retries it has left (abay addition, for a payload that cannot
+// decode and would fail the same way on every attempt).
+func FailJobsByIDFinal(s, table string, fenced bool) string {
+	return failJobsByID(s, table, fenced, true)
+}
+
+func failJobsByID(s, table string, fenced, final bool) string {
 	fence := ""
 	if fenced {
 		fence = attemptFence(4)
 	}
 	where := `name = $1 AND id = ANY($2::uuid[]) AND state < '` + StateCompleted + `' ` + fence
 	return `
-    WITH ` + failJobsBody(s, table, where, "$3::text::jsonb", false) + `
+    WITH ` + failJobsBody(s, table, where, "$3::text::jsonb", final) + `
     ` + settledCountAndIds + notifiedRef + `
   `
 }

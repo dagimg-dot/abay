@@ -8,6 +8,7 @@ abay's design and SQL come from [pg-boss](https://github.com/timgit/pg-boss) 12.
 ## New features
 
 - **SQL functions for creating jobs.** `abay.send`, `send_batch`, `publish` and `upsert` create jobs correctly from triggers, `pg_cron` or any language. pg-boss tells other clients to `INSERT` into its job table directly, which goes wrong in ways that only show in production. See [Creating jobs from SQL](/guides/sql/).
+- **Typed payloads.** `TypedQueue[T]` ties a queue to one Go type: what you send is checked by the compiler, and handlers get the payload decoded. A payload another writer put there that does not decode fails that job alone, not its batch, and for good instead of burning its retries. pg-boss payloads are untyped JavaScript values. See [Typed queues](/guides/typed-queues/).
 - **Schedules faster than once a second.** Interval schedules go down to 100 ms. See [Scheduling](/guides/scheduling/).
 - **Workers wake up instead of waiting for the next poll:** at once on a local send, on a timer for the next deferred job (pg-boss accepted this as issue #969 but has not built it), when a slot frees up, and on fail, retry, resume, redrive and flow release. In pg-boss a job mostly waits for the polling interval, and a chain of jobs waits at every step. See [Latency](/run/latency/).
 - **Flows release children within milliseconds** of their last parent completing. pg-boss's resolver emits an event and wakes nobody. See [Flows](/guides/flows/).

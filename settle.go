@@ -39,18 +39,23 @@ type settleKind int
 const (
 	settleComplete settleKind = iota
 	settleFail
+	settleFailFinal // a fail with no retry, for a payload that does not decode
 	settleCancel
 	settleTouch
 	settleDelete
 )
 
 var settleOps = map[settleKind]string{
-	settleComplete: "complete",
-	settleFail:     "fail",
-	settleCancel:   "cancel",
-	settleTouch:    "touch",
-	settleDelete:   "delete job",
+	settleComplete:  "complete",
+	settleFail:      "fail",
+	settleFailFinal: "fail",
+	settleCancel:    "cancel",
+	settleTouch:     "touch",
+	settleDelete:    "delete job",
 }
+
+// fails reports whether the kind fails jobs.
+func (k settleKind) fails() bool { return k == settleFail || k == settleFailFinal }
 
 // settleCall is one settle: its statement, its jobs and, when fenced, the attempt of each.
 type settleCall struct {
@@ -184,7 +189,7 @@ func (c *Client) settleIDs(ctx context.Context, kind settleKind, name string, id
 }
 
 func settleOutput(kind settleKind, output any) (*string, error) {
-	if kind != settleComplete && kind != settleFail {
+	if kind != settleComplete && !kind.fails() {
 		return nil, nil
 	}
 	return outputJSON(output)
@@ -235,6 +240,9 @@ func (c *Client) runSettle(ctx context.Context, call settleCall) (SettleResult, 
 	case settleFail:
 		sql = plans.FailJobsByID(s, q.Table, fenced)
 		args = append(args, call.output)
+	case settleFailFinal:
+		sql = plans.FailJobsByIDFinal(s, q.Table, fenced)
+		args = append(args, call.output)
 	case settleCancel:
 		sql = plans.CancelJobs(s, q.Table, fenced, q.Notify)
 	case settleTouch:
@@ -276,7 +284,7 @@ func (c *Client) runSettle(ctx context.Context, call settleCall) (SettleResult, 
 	// sends on a notify queue wakes workers then.
 	if call.db == nil {
 		switch {
-		case call.kind == settleFail && res.Affected > 0:
+		case call.kind.fails() && res.Affected > 0:
 			c.workers.failed(q, call.jobs)
 		case freed:
 			c.workers.wakeQueue(q.Name)

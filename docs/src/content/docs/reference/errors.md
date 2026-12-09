@@ -22,6 +22,8 @@ Errors returned by abay wrap these sentinels. Test them with `errors.Is`.
 | `ErrSchemaTooNew` | The schema was installed by a newer abay release, or by pg-boss. Use that release or another schema. |
 | `ErrSchemaCaseVariant` | Another schema whose name differs only by case holds abay. Check `Schema`, or set `AllowSchemaCaseVariant`. |
 
+A `TypedQueue` describes a payload that does not decode into its type with a `*abay.DecodeError`, which holds the queue, the type, the job as read and the `encoding/json` error. Its workers and `Fetch` fail that job for good, with the error as its output, and its reads set it on the job's `DecodeErr`; see [Typed queues](/guides/typed-queues/).
+
 A handler's context is cancelled with one of these causes, read with `context.Cause(ctx)`: `ErrHandlerTimeout` (the batch ran past its `ExpireIn`), `ErrClaimLost` (a heartbeat found the job no longer held), `ErrShutdown` (`Stop` ran out of time).
 
 `abay.IsTransient(err)` reports whether an error is a failure that clears up on its own: a lost or refused connection, a server shutdown, a deadlock or a serialization failure. Retrying the same call later is reasonable for those. Background errors reach `OnError` as `*abay.OpError`, which names the operation and the queue and has a `Transient` field; no background loop stops on an error.
