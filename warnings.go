@@ -25,9 +25,6 @@ const (
 	// overrunSampleJobs is how many job ids a tallied row carries (HANDLER_OVERRUN_SAMPLE_JOBS,
 	// manager.ts:111).
 	overrunSampleJobs = 10
-	// warningFlushTimeout bounds how long Stop waits for the warning writes in flight once every
-	// component has stopped, whatever Stop's context says. pg-boss waits without a bound.
-	warningFlushTimeout = 5 * time.Second
 	// warningWriteTimeout bounds each warning write, the pool acquire included, so a database that
 	// hangs holds the code that warned for at most this long. Several warnings fire exactly when the
 	// database is unhealthy (a lost LISTEN connection, a slow query). pg-boss sets no bound.
@@ -283,9 +280,9 @@ func (s *warningSink) beginStop() {
 }
 
 // flush writes what each open window has counted, closes the sink and waits for the writes in
-// flight, for at most warningFlushTimeout (manager.ts #flushOverruns). Stop calls it once every
-// component has stopped, while the pool is still open.
-func (s *warningSink) flush() {
+// flight until ctx ends (manager.ts #flushOverruns; pg-boss waits without a bound). Stop calls it once
+// every component has stopped, while the pool is still open, with the budget of its last steps.
+func (s *warningSink) flush(ctx context.Context) {
 	s.mu.Lock()
 	s.stopping = true
 	open := make(map[tallyKey]*tally, len(s.tallies))
@@ -304,11 +301,9 @@ func (s *warningSink) flush() {
 		s.writes.Wait()
 		close(done)
 	}()
-	t := time.NewTimer(warningFlushTimeout)
-	defer t.Stop()
 	select {
 	case <-done:
-	case <-t.C:
+	case <-ctx.Done():
 	}
 }
 

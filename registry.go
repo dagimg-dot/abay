@@ -26,10 +26,9 @@ import (
 
 // Timeouts of the registry's statements (abay choice; pg-boss sets none).
 const (
-	// registryOpTimeout bounds each registration, heartbeat and crash count.
+	// registryOpTimeout bounds each registration, heartbeat and crash count. The stop mark is bounded
+	// by Stop's stopFinalTimeout instead.
 	registryOpTimeout = 30 * time.Second
-	// registryStopTimeout bounds the statement that marks the row stopped.
-	registryStopTimeout = 5 * time.Second
 )
 
 // abayModule is the module path whose version the registry records.
@@ -375,23 +374,20 @@ func (g *registry) start(c *Client, rt *runtime) error {
 // (registrar.ts stop). pg-boss waits for the beat in flight; abay cancels it, so a database that does
 // not answer cannot hold Stop for the beat's own timeout. A beat that still lands after the mark
 // leaves stopped_on alone. The mark is best effort and silent, as in pg-boss: a row that misses it
-// goes quiet after three heartbeats, as a crashed one does. It runs even when ctx has ended, bounded
-// by registryStopTimeout.
-func (g *registry) stop(ctx context.Context) error {
+// goes quiet after three heartbeats, as a crashed one does. The mark runs until ctx ends: Stop passes
+// the budget of its last steps, which runs even when Stop's own context has ended.
+func (g *registry) stop(ctx context.Context) {
 	g.mu.Lock()
 	r := g.run
 	g.run = nil
 	g.mu.Unlock()
 	if r == nil {
-		return nil
+		return
 	}
 	close(r.quit)
 	r.cancel()
 	<-r.done
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), registryStopTimeout)
-	defer cancel()
-	_, _ = r.rt.pool.Exec(sctx, plans.StopInstance(r.c.cfg.schema), r.c.instanceID)
-	return nil
+	_, _ = r.rt.pool.Exec(ctx, plans.StopInstance(r.c.cfg.schema), r.c.instanceID)
 }
 
 // loop beats every Config.InstanceHeartbeat and counts crash restarts again when a count asked

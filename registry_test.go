@@ -270,7 +270,7 @@ func TestInstanceHeartbeatFailureRecovers(t *testing.T) {
 }
 
 // Stop with context.Background() does not wait for a heartbeat that gets no answer: the beat in
-// flight is cancelled, and only the stop mark, bounded by registryStopTimeout, is waited for. Here
+// flight is cancelled, and only the stop mark, bounded by stopFinalTimeout, is waited for. Here
 // both wait on a row lock that the test holds.
 func TestInstanceStopCancelsStuckHeartbeat(t *testing.T) {
 	t.Parallel()
@@ -300,7 +300,7 @@ func TestInstanceStopCancelsStuckHeartbeat(t *testing.T) {
 	stopped := make(chan error, 1)
 	go func() { stopped <- c.Stop(bg) }()
 	// Waiting for the beat would take until registryOpTimeout ends it; the stop mark alone takes
-	// registryStopTimeout.
+	// stopFinalTimeout.
 	limit := registryOpTimeout / 2
 	select {
 	case err := <-stopped:

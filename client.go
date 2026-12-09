@@ -104,6 +104,9 @@ type runtime struct {
 
 	// running are the components started so far, in start order.
 	running []component
+	// registered is set once the instance registry has started on this runtime. shutdown stops it
+	// after every component, within stopFinalTimeout.
+	registered bool
 
 	// warnings writes this runtime's warnings to the warning table; nil without
 	// Config.PersistWarnings.
@@ -201,8 +204,8 @@ func New(cfg Config) (*Client, error) {
 	// statements (the hand-back of unfinished maintenance claims) still need the pool. The listener
 	// only wakes workers, so it can go after both.
 	//
-	// The instance registry is not in this list: startOnce starts it after them all and puts it
-	// first in the running list, so it stops after them all and marks the row stopped last.
+	// The instance registry is not in this list: startOnce starts it after them all, and shutdown
+	// stops it after them all, so it marks the row stopped last.
 	c.components = []component{
 		&loop{name: "queue cache", interval: s.queueCacheInterval, run: (*Client).refreshQueueCache},
 		&notifier{},
@@ -362,7 +365,7 @@ func (c *Client) startOnce(ctx context.Context, attempt int) (err error) {
 	if err := c.registry.start(c, rt); err != nil {
 		return err
 	}
-	rt.running = append([]component{c.registry}, rt.running...)
+	rt.registered = true
 
 	c.rt.Store(rt)
 	return nil
@@ -419,7 +422,11 @@ func (c *Client) checkJobIndexes(ctx context.Context, rt *runtime) {
 // are left in their goroutines, everything else is stopped and the pool closed as usual, and Stop
 // returns a *HandlersRunningError (errors.Is ErrHandlersRunning) naming how many and on which
 // queues; it also wraps ctx's error when ctx ended first. So Stop(context.Background()) returns
-// within StopTimeout plus StopHandlerWait, plus at most a few seconds for statements in flight.
+// within StopTimeout plus StopHandlerWait, plus a few seconds for statements in flight. While the
+// database answers nothing that is at most a Leader's LeaseTTL, 5 seconds for the workers' last
+// statements, 5 for the supervisor's hand-back and 5 shared by the registry's stop mark, the
+// warning writes and the closing of a pool abay opened. A pool that is not closed by then finishes
+// closing in the background.
 //
 // A ctx that is already done is a fast path: Stop skips the grace period, fails the held jobs at
 // once, cancels the handlers and does not wait for them. The context of signal.NotifyContext is done
@@ -485,15 +492,43 @@ func (c *Client) shutdown(ctx context.Context, rt *runtime) error {
 		}
 	}
 	rt.running = nil
+	// The steps after the components share one budget, whatever ctx says, so a database that does
+	// not answer holds Stop here for stopFinalTimeout once rather than once per step.
+	fctx, fcancel := context.WithTimeout(context.WithoutCancel(ctx), stopFinalTimeout)
+	defer fcancel()
+	if rt.registered {
+		c.registry.stop(fctx)
+	}
 	if rt.warnings != nil {
-		rt.warnings.flush()
+		rt.warnings.flush(fctx)
 		c.warnings.CompareAndSwap(rt.warnings, nil)
 	}
 	rt.cancel()
 	if rt.ownsPool {
-		rt.pool.Close()
+		closePool(fctx, rt.pool)
 	}
 	return errors.Join(errs...)
+}
+
+// stopFinalTimeout bounds the last steps of Stop together: the registry's stop mark, the warning
+// writes in flight and the closing of abay's own pool. They run even when Stop's context has ended.
+const stopFinalTimeout = 5 * time.Second
+
+// closePool closes pool and waits for it until ctx ends. pgxpool's Close waits until every
+// connection is released and closed. A connection to a server that does not answer takes up to 15
+// seconds to close (pgconn sends a cancel request and drains it), and up to a minute more while a
+// ping of an abandoned Acquire still holds it. Past ctx the pool finishes closing in the
+// background; nothing uses it again.
+func closePool(ctx context.Context, pool *pgxpool.Pool) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pool.Close()
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // runtime returns the live runtime, or ErrNotStarted.

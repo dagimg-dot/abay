@@ -131,7 +131,7 @@ func TestServerPause(t *testing.T) {
 	var stopErr error
 	stopReturned := false
 	stopTook := time.Duration(0)
-	stopTimer := time.NewTimer(frozenStopBound)
+	stopTimer := time.NewTimer(stopBound)
 	defer stopTimer.Stop()
 	freezeTimer := time.NewTimer(minFreeze)
 	defer freezeTimer.Stop()
@@ -167,7 +167,7 @@ func TestServerPause(t *testing.T) {
 	if !stopReturned {
 		stopErr = <-stopped
 		t.Errorf("Stop(context.Background()) of a client with workers and a Leader did not return within %s while the server was frozen; "+
-			"it returned %s after the thaw", frozenStopBound, time.Since(thawAt).Round(time.Millisecond))
+			"it returned %s after the thaw", stopBound, time.Since(thawAt).Round(time.Millisecond))
 	} else {
 		t.Logf("Stop(context.Background()) of d returned after %s while the server was frozen", stopTook.Round(time.Millisecond))
 	}

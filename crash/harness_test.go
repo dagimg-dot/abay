@@ -36,27 +36,12 @@ const (
 	leaderInterval = 100 * time.Millisecond
 )
 
-// stopBound is how long Stop may take with context.Background(): the README promises StopTimeout
-// plus StopHandlerWait plus a few seconds for statements in flight. The few seconds are the bounds
-// of the steps that run one after another: a Leader's release (LeaseTTL), 5s each for the workers'
-// flush, the supervisor's hand-back, the registry's stop mark and the warning writes, and
-// pgxPoolClose for the pool.
-const stopBound = leaseTTL + stopTimeout + abay.StopHandlerWait + 4*5*time.Second + pgxPoolClose
-
-// pgxPoolClose is how long pgxpool's Close can wait for a connection to a server that does not
-// answer: pgx v5 sends it a cancel request and drains it in the background with a 15s deadline, and
-// Close waits for that.
-const pgxPoolClose = 15 * time.Second
-
-// frozenStopBound is stopBound while the server does not answer at all. pgxpool's Acquire pings a
-// connection that sat idle for a second, and the ping does not end when the Acquire's context is
-// cancelled: it runs to that context's deadline, at most abay's one-minute bound on a worker
-// statement, or a minute when there is none. The connection stays checked out meanwhile and Close
-// waits for it, then for pgxPoolClose.
-const frozenStopBound = stopBound + pgxAbandonedPing
-
-// pgxAbandonedPing is how long pgxpool lets a ping of an abandoned Acquire run.
-const pgxAbandonedPing = time.Minute
+// stopBound is how long Stop may take with context.Background(), also while the server does not
+// answer: a Leader's release (LeaseTTL), StopTimeout and StopHandlerWait for the handlers, 5s each
+// for the workers' flush and the supervisor's hand-back, and 5s shared by the last steps (the
+// registry's stop mark, the warning writes and the closing of the pool, which abay does not wait
+// for past that).
+const stopBound = leaseTTL + stopTimeout + abay.StopHandlerWait + 3*5*time.Second
 
 // env is one scenario's world: a server, the schema, the clients and what they did.
 type env struct {
