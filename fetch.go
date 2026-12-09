@@ -338,7 +338,7 @@ func (f *queueFetcher) claim(ctx context.Context, c *Client, db DB, q *Queue, sp
 // committed, so of two racing fetches at least the later count sees both. It walks the batch from
 // the end, so where the jobs came back in claim order the first-ranked are kept (pg-boss
 // manager.ts #fetch).
-func overLimit(ctx context.Context, c *Client, db DB, q *Queue, g *groupSpec, jobs []*Job) ([]string, error) {
+func overLimit(ctx context.Context, c *Client, db DB, q *Queue, g *groupSpec, jobs []*Job) ([]*Job, error) {
 	var groups []string
 	for _, j := range jobs {
 		if j.GroupID != "" && !slices.Contains(groups, j.GroupID) {
@@ -361,48 +361,54 @@ func overLimit(ctx context.Context, c *Client, db DB, q *Queue, g *groupSpec, jo
 	}); err != nil {
 		return nil, err
 	}
-	var excess []string
+	var excess []*Job
 	for _, j := range slices.Backward(jobs) {
 		if j.GroupID == "" {
 			continue
 		}
 		if n := active[j.GroupID]; n > g.limit(j.GroupTier) {
-			excess = append(excess, j.ID)
+			excess = append(excess, j)
 			active[j.GroupID] = n - 1
 		}
 	}
 	return excess, nil
 }
 
-// giveBack restores claimed jobs to created without spending an attempt, and returns the ids that
-// went back. A policy index can refuse a job its way back (a stately key whose created slot filled
-// after the claim), and one refusal fails the whole statement, so on a unique violation each id is
-// tried alone and the refused ones stay claimed (pg-boss manager.ts #giveBack).
+// giveBack restores claimed jobs to created without spending an attempt, at the attempt they were
+// claimed at, and returns the ids that went back. A policy index can refuse a job its way back (a
+// stately key whose created slot filled after the claim), and one refusal fails the whole
+// statement, so on a unique violation each job is tried alone and the refused ones stay claimed
+// (pg-boss manager.ts #giveBack).
 //
 // On a caller's DB that can begin a transaction (a pgx.Tx begins a savepoint), each restore runs
 // inside its own, so a refusal rolls back only that restore and the caller's transaction stays
 // usable. abay addition: pg-boss runs the restore on the caller's transaction itself, where the
 // first refusal aborts it. A caller's DB that cannot begin one gets that refusal back as an error,
 // since a surrounding transaction is aborted by then.
-func (c *Client) giveBack(ctx context.Context, db DB, callerDB bool, q *Queue, ids []string) (map[string]bool, error) {
+func (c *Client) giveBack(ctx context.Context, db DB, callerDB bool, q *Queue, jobs []*Job) (map[string]bool, error) {
 	sql := plans.RestoreJobs(c.cfg.schema, q.Table)
 	beginner, nested := db.(pgdb.Beginner)
 	nested = nested && callerDB
-	restore := func(ids []string) error {
+	restore := func(js []*Job) error {
+		ids, attempts := make([]string, len(js)), make([]int, len(js))
+		for i, j := range js {
+			ids[i], attempts[i] = j.ID, j.RetryCount
+		}
+		pairs := plans.AttemptPairs(ids, attempts)
 		if nested {
 			return pgdb.InTx(ctx, beginner, func(tx pgx.Tx) error {
-				_, err := tx.Exec(ctx, sql, q.Name, ids)
+				_, err := tx.Exec(ctx, sql, q.Name, ids, pairs)
 				return err
 			})
 		}
-		_, err := db.Exec(ctx, sql, q.Name, ids)
+		_, err := db.Exec(ctx, sql, q.Name, ids, pairs)
 		return err
 	}
-	given := make(map[string]bool, len(ids))
-	err := restore(ids)
+	given := make(map[string]bool, len(jobs))
+	err := restore(jobs)
 	if err == nil {
-		for _, id := range ids {
-			given[id] = true
+		for _, j := range jobs {
+			given[j.ID] = true
 		}
 		return given, nil
 	}
@@ -413,13 +419,13 @@ func (c *Client) giveBack(ctx context.Context, db DB, callerDB bool, q *Queue, i
 		return nil, fmt.Errorf("abay: fetch: giving back jobs claimed past a group limit failed, "+
 			"and a transaction around the fetch is aborted: %w", err)
 	}
-	if len(ids) == 1 {
+	if len(jobs) == 1 {
 		return given, nil
 	}
-	for _, id := range ids {
-		switch err := restore([]string{id}); {
+	for _, j := range jobs {
+		switch err := restore([]*Job{j}); {
 		case err == nil:
-			given[id] = true
+			given[j.ID] = true
 		case !pgdb.IsUniqueViolation(err):
 			return given, err
 		}

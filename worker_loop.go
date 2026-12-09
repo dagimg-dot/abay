@@ -373,7 +373,7 @@ func (w *worker) startLocal(jobs []*Job) []*Job {
 	q, err := w.c.resolveQueue(ctx, rt, w.queue)
 	var given map[string]bool
 	if err == nil {
-		given, err = w.c.giveBack(ctx, rt.pool, false, q, jobIDList(excess))
+		given, err = w.c.giveBack(ctx, rt.pool, false, q, excess)
 	}
 	if err != nil {
 		w.c.reportError(opError("work: give back", w.queue, err))

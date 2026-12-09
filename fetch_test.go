@@ -54,7 +54,7 @@ func TestFetchRetryCountRule(t *testing.T) {
 	if j.RetryCount != 1 {
 		t.Fatalf("claim after a failure RetryCount = %d, want 1", j.RetryCount)
 	}
-	if err := c.restore(bg, "q", []string{id}, nil); err != nil {
+	if err := c.restore(bg, "q", []*Job{j}, nil); err != nil {
 		t.Fatal(err)
 	}
 	r := wantState(t, c, "q", id, JobCreated)

@@ -821,9 +821,12 @@ func ResumeJobs(s, table string) string {
 }
 
 // RestoreJobs gives jobs back to created without spending an attempt: started_on is cleared, so the
-// next claim does not increment retry_count. $1 is the queue name, $2 the ids. It is for jobs
-// claimed but not yet handed to a handler. Only active jobs go back, so a job cancelled, completed
-// or failed by id after the claim stays as it was; pg-boss's restoreJobs has no state guard. A
+// next claim does not increment retry_count. $1 is the queue name, $2 the ids, $3 the attempt pairs
+// of the claim (AttemptPairs). It is for jobs claimed but not yet handed to a handler. Only the
+// attempt that was claimed goes back, fenced as a settle is (attemptFence): a job cancelled,
+// completed or failed by id after the claim stays as it was, and so does one that was retried or
+// resumed and claimed again meanwhile. Only a restore clears started_on, so every claim after this
+// one raises retry_count and the fence tells them apart. pg-boss's restoreJobs has no guard. A
 // policy index can refuse a job its way back (23505).
 func RestoreJobs(s, table string) string {
 	return `
@@ -834,7 +837,7 @@ func RestoreJobs(s, table string) string {
         upsert_by_key = NULL
     WHERE name = $1
       AND id = ANY($2::uuid[])
-      AND state = '` + StateActive + `'
+      ` + attemptFence(3) + `
   `
 }
 

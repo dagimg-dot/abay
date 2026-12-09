@@ -372,12 +372,12 @@ func (c *Client) wakeMoved(callerDB DB, queue string, affected int) {
 	}
 }
 
-// restore gives claimed jobs back to created without spending an attempt (pg-boss's internal
-// restore()). It is for jobs claimed but not yet handed to a handler. The group concurrency
-// give-back runs the same statement through giveBack. A policy index can refuse a job its way back,
-// which fails the call with a unique violation.
-func (c *Client) restore(ctx context.Context, name string, ids []string, db DB) error {
-	ids, err := canonicalIDs("restore", ids)
+// restore gives fetched jobs back to created without spending an attempt (pg-boss's internal
+// restore()), at the attempt they were fetched at. It is for jobs claimed but not yet handed to a
+// handler. The group concurrency give-back runs the same statement through giveBack. A policy index
+// can refuse a job its way back, which fails the call with a unique violation.
+func (c *Client) restore(ctx context.Context, name string, jobs []*Job, db DB) error {
+	ids, tries, err := attempts("restore", jobs)
 	if err != nil {
 		return err
 	}
@@ -389,6 +389,6 @@ func (c *Client) restore(ctx context.Context, name string, ids []string, db DB) 
 	if err != nil {
 		return err
 	}
-	_, err = rt.db(db).Exec(ctx, plans.RestoreJobs(c.cfg.schema, q.Table), name, ids)
+	_, err = rt.db(db).Exec(ctx, plans.RestoreJobs(c.cfg.schema, q.Table), name, ids, plans.AttemptPairs(ids, tries))
 	return err
 }
