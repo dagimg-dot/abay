@@ -224,6 +224,8 @@ return tx.Commit(ctx)
 
 `Insert`, `Fetch`, `Complete`, `Fail`, `Schedule` and the other data methods take the same `DB` option. A job sent in your transaction does not wake this process's workers directly, because abay cannot see when you commit; on a queue with `Notify` set, the NOTIFY sent at commit wakes them (see [Latency](#latency)).
 
+**Deadlocks in your transaction.** On a queue with a policy other than `PolicyStandard`, every job takes an entry in the policy's unique index, and an entry not yet committed makes another writer of the same key wait. So two transactions that each send, `Insert` or `Fetch` jobs of several singleton keys can wait on each other's keys, and PostgreSQL ends one of them with a deadlock error (SQLSTATE `40P01`, `abay.IsTransient` is true). On abay's own pool `Send`, `Insert`, `Flow` and `Fetch` run again by themselves, since the aborted statement changed nothing. In your transaction abay cannot: the deadlock aborted the whole transaction, so the call returns the error and you roll back and run the transaction again. Two ways to make it rare: send each transaction's keys in one sorted order (one `Insert` with the jobs sorted by key, or `Send` calls in key order), and keep transactions that write a policy queue short.
+
 ### Workers
 
 `Work` starts workers that fetch jobs, call your handler and settle the jobs by what it returns: `nil` completes them, an error fails them, and a panic is recovered and fails them with a `*abay.PanicError`.
