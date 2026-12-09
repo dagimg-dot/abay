@@ -1,15 +1,15 @@
 name: CI
 
+# CI runs on release tags (v0.1.0 and the like), and by hand from the Actions tab.
 on:
   push:
-    branches: [main]
-  pull_request:
+    tags: ["v*.*.*"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to the same branch or pull request cancels the run it replaces.
+# A newer run for the same tag cancels the run it replaces.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

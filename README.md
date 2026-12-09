@@ -1,6 +1,6 @@
 # abay
 
-[![CI](https://github.com/dagimg-dot/abay/actions/workflows/ci.yml/badge.svg)](https://github.com/dagimg-dot/abay/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/dagimg-dot/abay)](https://github.com/dagimg-dot/abay/releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/dagimg-dot/abay.svg)](https://pkg.go.dev/github.com/dagimg-dot/abay)
 
 A job queue for Go that keeps its queues and jobs in PostgreSQL. Send a job in the same transaction as your data, and workers in any of your processes pick it up. No broker, no extra service.
@@ -48,7 +48,7 @@ Requires Go 1.25+ and PostgreSQL 13 to 18. The only dependency is [pgx v5](https
 
 ## Status
 
-Pre-release. The API and the database schema may change before the first tagged release, and abay has not run in production yet.
+v0.1.0 is the first release. Until v1.0.0 the API and the database schema may change in a minor release (v0.2.0, v0.3.0), and the release notes will say how to upgrade. abay has not run in production yet.
 
 ## Credits and license
 

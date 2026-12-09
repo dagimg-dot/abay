@@ -11,7 +11,7 @@ The design and SQL are derived from the Node.js library [pg-boss](https://github
 ## Requirements and install
 
 - Go 1.25 or later.
-- PostgreSQL 13 to 18. The test suite passes on each of them, and CI runs it on each.
+- PostgreSQL 13 to 18. The test suite passes on each of them, and CI runs it on each for every release.
 - No PostgreSQL extension is needed, so managed services such as Amazon RDS work.
 - The only dependency is [pgx v5](https://github.com/jackc/pgx).
 
