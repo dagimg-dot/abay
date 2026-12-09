@@ -197,7 +197,9 @@ func TestMoreRules(t *testing.T) {
 }
 
 // Rules with no occurrence at all, or none left, are spent, and the search that finds out stays
-// within MaxSteps.
+// within MaxSteps. The last ones are dense in candidates and empty of occurrences, which never
+// proves before any search: their steps never land on a time of day BYHOUR, BYMINUTE or BYSECOND
+// allows, or BYSETPOS asks for more candidates than a period holds. A search alone would give up.
 func TestSpent(t *testing.T) {
 	for _, expr := range []string{
 		"FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30",
@@ -206,24 +208,63 @@ func TestSpent(t *testing.T) {
 		"FREQ=SECONDLY;BYMONTH=11;BYMONTHDAY=31;BYHOUR=3",
 		"DTSTART:20250101T000000Z\nRRULE:FREQ=YEARLY;INTERVAL=4;BYMONTH=2;BYMONTHDAY=29",
 		"DTSTART:20200101T000000Z\nRRULE:FREQ=MINUTELY;COUNT=0",
+		"DTSTART:20260101T000000Z\nRRULE:FREQ=SECONDLY;INTERVAL=2;BYSECOND=1",
+		"DTSTART:20250510T084500Z\nRRULE:FREQ=SECONDLY;BYSECOND=25,40,46;INTERVAL=96",
+		"DTSTART:20010913T050000Z\nRRULE:FREQ=MINUTELY;INTERVAL=22;BYMINUTE=31,35",
+		"DTSTART:20260101T000000Z\nRRULE:FREQ=HOURLY;INTERVAL=2;BYHOUR=1,3,5",
+		"DTSTART:20140131T120000Z\nRRULE:FREQ=HOURLY;BYSETPOS=4;BYSECOND=35,40,43",
+		"FREQ=SECONDLY;BYMONTH=1,7;BYSETPOS=2,-2",
+		"DTSTART;TZID=America/New_York:20260101T000000\nRRULE:FREQ=MINUTELY;INTERVAL=2;BYMINUTE=1",
 	} {
 		r := mustNew(t, expr, "UTC")
 		start := time.Now()
 		if err := r.CheckSends(ts("2026-01-01T00:00:00Z")); !errors.Is(err, ErrSpent) {
 			t.Errorf("CheckSends(%q) = %v, want ErrSpent", expr, err)
 		}
-		// The step limit, not the clock, ends the search; the bound only catches a search that
-		// runs on. The time is logged: under the race detector on a slow runner it varies widely.
+		// The time is logged: under the race detector on a slow runner it varies widely. The bound
+		// only catches a search that runs on.
 		d := time.Since(start)
-		t.Logf("CheckSends(%q) gave up after %v", expr, d)
+		t.Logf("CheckSends(%q) answered after %v", expr, d)
 		if d > 10*time.Second {
 			t.Errorf("CheckSends(%q) took %v", expr, d)
 		}
 	}
-	// A rule whose candidates never meet its filters by phase gives up rather than running on.
-	r := mustNew(t, "DTSTART:20260101T000000Z\nRRULE:FREQ=SECONDLY;INTERVAL=2;BYSECOND=1", "UTC")
+}
+
+// never proves a rule empty only when it is: a step that misses BYHOUR in one offset from UTC
+// can meet it in another. Every two hours from midnight New York time lands on even local hours
+// in winter (UTC-5) and odd ones in summer (UTC-4), so BYHOUR=1 has occurrences, at 01:00 EDT.
+// In UTC the same rule has none.
+func TestNeverAcrossOffsets(t *testing.T) {
+	ny := mustNew(t, "DTSTART;TZID=America/New_York:20260101T000000\nRRULE:FREQ=HOURLY;INTERVAL=2;BYHOUR=1", "UTC")
+	got, ok, err := ny.Next(ts("2026-01-01T00:00:00Z"))
+	if err != nil || !ok || got.In(ny.Location()).Format("2006-01-02T15:04:05-07:00") != "2026-03-09T01:00:00-04:00" {
+		t.Fatalf("New York: Next = %v %v %v, want 2026-03-09T01:00:00-04:00", got.In(ny.Location()), ok, err)
+	}
+	if ny.never() {
+		t.Error("New York rule proved empty")
+	}
+	utc := mustNew(t, "DTSTART:20260101T000000Z\nRRULE:FREQ=HOURLY;INTERVAL=2;BYHOUR=1", "UTC")
+	if !utc.never() {
+		t.Error("UTC rule not proved empty")
+	}
+	// BYSETPOS within what a period holds is no proof: three seconds an hour, the third of them.
+	if r := mustNew(t, "DTSTART:20140131T120000Z\nRRULE:FREQ=HOURLY;BYSETPOS=3;BYSECOND=35,40,43", "UTC"); r.never() {
+		t.Error("BYSETPOS=3 of three candidates proved empty")
+	}
+}
+
+// A rule with occurrences that are too far apart for MaxSteps still gives up rather than running
+// on: never cannot prove it empty, since it is not. Dublin kept local mean time, UTC-0:25:21,
+// until 1916, so a step of two seconds from 00:00:01 lands on odd local seconds until then and on
+// even ones after. Its occurrences end in 1916, and a search from 2026 walks a minute a step.
+func TestSearchLimitWithOccurrences(t *testing.T) {
+	r := mustNew(t, "DTSTART;TZID=Europe/Dublin:19100101T000001\nRRULE:FREQ=SECONDLY;INTERVAL=2;BYSECOND=1", "UTC")
+	if got, ok, err := r.Next(ts("1909-01-01T00:00:00Z")); err != nil || !ok || !got.Equal(ts("1910-01-01T00:25:22Z")) {
+		t.Fatalf("first occurrence %v %v %v", got, ok, err)
+	}
 	if err := r.CheckSends(ts("2026-01-01T00:00:00Z")); !errors.Is(err, ErrSearchLimit) {
-		t.Errorf("phase-impossible rule: %v, want ErrSearchLimit", err)
+		t.Errorf("CheckSends from 2026: %v, want ErrSearchLimit", err)
 	}
 }
 

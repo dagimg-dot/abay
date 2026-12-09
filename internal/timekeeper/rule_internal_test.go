@@ -179,11 +179,13 @@ func TestRuleMissedOnce(t *testing.T) {
 
 // scheduleMissedTest.ts 'sends the due occurrence and warns when the catch-up read fails on its own': a
 // catch-up that gives up costs the gap's job and not the one due now. abay's rule is one whose
-// backwards read over three years exceeds rrule.MaxSteps while its due window reads at once.
+// backwards read over three years exceeds rrule.MaxSteps while its due window reads at once: every
+// two seconds on an odd local second, which in Dublin happened only under local mean time
+// (UTC-0:25:21, until 1916), so the rule has occurrences and cannot be proved empty.
 func TestRuleMissedReadFailureKeepsTheDueOccurrence(t *testing.T) {
 	now := ruleMinute.Add(30 * time.Second)
 	rdate := now.Add(-10 * time.Second)
-	r := mustRule(t, "RRULE:FREQ=SECONDLY;INTERVAL=2;BYSECOND=1\nRDATE:"+ical(rdate))
+	r := mustRule(t, "DTSTART;TZID=Europe/Dublin:19100101T000001\nRRULE:FREQ=SECONDLY;INTERVAL=2;BYSECOND=1\nRDATE:"+ical(rdate))
 	p := cron.Pass{Now: now, LastPass: now.Add(-3 * 365 * day)}
 	send, ok, skip, missedErr := ruleSend(r, p, cron.State{Missed: cron.MissedOnce})
 	if skip != nil || !errors.Is(missedErr, rrule.ErrSearchLimit) {

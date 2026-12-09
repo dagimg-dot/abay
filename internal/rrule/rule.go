@@ -24,9 +24,11 @@ const MaxSteps = 1_000_000
 const horizon int64 = 401 * 366 * secondsPerDay
 
 // ErrSearchLimit is wrapped by the error a query returns when it gave up after MaxSteps steps,
-// which takes a rule that is dense in candidates and sparse in occurrences (FREQ=SECONDLY with an
-// INTERVAL whose phase no BYSECOND value meets), or a COUNT so large that counting it from DTSTART
-// costs more than that.
+// which takes a rule that is dense in candidates and sparse in occurrences without being provably
+// empty (one whose steps meet its BYSECOND only in an offset its zone used long ago), or a COUNT
+// so large that counting it from DTSTART costs more than that. A rule that is dense in candidates
+// and has no occurrence at all (FREQ=SECONDLY with an INTERVAL whose phase no BYSECOND value
+// meets) is proved empty instead and answers that it has none.
 var ErrSearchLimit = errors.New("rrule evaluation gave up")
 
 // ErrSpent is wrapped by the error CheckSends returns for a rule with nothing left to send.
@@ -75,6 +77,9 @@ type Rule struct {
 		any  bool  // false when the rule has no occurrence at all
 		err  error
 	}
+
+	// empty caches never.
+	empty emptiness
 }
 
 // New parses expr and binds it to tz, resolved with cron.LoadLocation as a cron schedule's zone is.
@@ -372,7 +377,7 @@ func (r *Rule) periodOf(x int64) int64 {
 }
 
 func (r *Rule) cursor(from, limit int64, steps *int64) *cursor {
-	return &cursor{r: r, k: r.periodOf(from), from: from, limit: limit, steps: steps}
+	return &cursor{r: r, k: r.periodOf(from), from: from, limit: limit, steps: steps, done: r.knownNever()}
 }
 
 func (c *cursor) next() (int64, bool, error) {
@@ -403,6 +408,12 @@ func (c *cursor) fill() error {
 	r := c.r
 	for {
 		if *c.steps >= MaxSteps {
+			// A rule that is dense in candidates and has no occurrence at all reaches the limit
+			// without an answer; one that provably generates nothing has none to find.
+			if r.never() {
+				c.done = true
+				return nil
+			}
 			return fmt.Errorf("%w after %d steps without an answer", ErrSearchLimit, MaxSteps)
 		}
 		*c.steps++
@@ -824,9 +835,12 @@ func (r *Rule) Latest(after, upTo time.Time) (time.Time, bool, error) {
 
 // CheckSends is pg-boss assertRruleSends (rrule.ts): it rejects a rule with no occurrence after
 // from, which is the one failure a caller storing a schedule cannot see, since the row would sit in
-// the table and never send a job. A spent COUNT and a passed UNTIL both land here, and the error
-// wraps ErrSpent. An evaluation that gives up returns its own error, wrapping ErrSearchLimit.
+// the table and never send a job. A spent COUNT, a passed UNTIL and a rule that provably generates
+// nothing (never) all land here, and the error wraps ErrSpent. never is worked out first, so such a
+// rule is refused at once rather than after MaxSteps steps. An evaluation that gives up returns its
+// own error, wrapping ErrSearchLimit.
 func (r *Rule) CheckSends(from time.Time) error {
+	r.never()
 	_, ok, err := r.Next(from)
 	if err != nil {
 		return err

@@ -165,14 +165,16 @@ func TestRRuleMissedOnceWithRDATE(t *testing.T) {
 
 // scheduleMissedTest.ts 'sends the due occurrence and warns when the catch-up read fails on its
 // own'. The rule's backwards read over a three-year outage gives up (rrule.MaxSteps), its due
-// window does not: the RDATE due now is sent, and the gap is warned about once.
+// window does not: the RDATE due now is sent, and the gap is warned about once. The rule has
+// occurrences, so it is not proved empty: odd local seconds every two seconds, which Dublin's local
+// mean time (UTC-0:25:21, until 1916) produced and no later offset does.
 func TestRRuleMissedReadFailureWarnsAndSendsTheDueOccurrence(t *testing.T) {
 	T0 := time.Date(2026, 1, 1, 12, 0, 15, 0, time.UTC)
 	T1 := T0.AddDate(3, 0, 0)
 	e := newEnv(t, T0)
 	e.createQueue("q", abay.QueueOptions{})
 	// Written straight into the table: storing refuses a rule whose forward read gives up.
-	e.insertRow("q", "", "rrule", "RRULE:FREQ=SECONDLY;INTERVAL=2;BYSECOND=1\nRDATE:"+icalUTC(T1.Add(-10*time.Second)), "UTC", `{"missed": "once"}`)
+	e.insertRow("q", "", "rrule", "DTSTART;TZID=Europe/Dublin:19100101T000001\nRRULE:FREQ=SECONDLY;INTERVAL=2;BYSECOND=1\nRDATE:"+icalUTC(T1.Add(-10*time.Second)), "UTC", `{"missed": "once"}`)
 	e.exec(`UPDATE `+e.schema+`.schedule SET created_on = $1`, T0)
 	x := e.newTK()
 	e.start(x)

@@ -52,7 +52,11 @@
 // # Bounds
 //
 // Every query is bounded. A query that examines more than MaxSteps periods, days or candidates
-// fails with an error wrapping ErrSearchLimit. Rule.Next looks 401 years ahead and reports a rule
-// with nothing in that span as having no occurrence left, which CheckSends turns into ErrSpent. A
-// COUNT rule counts its occurrences from DTSTART once per Rule, under the same step bound.
+// fails with an error wrapping ErrSearchLimit, unless the rule provably generates nothing: no day
+// passes its day filters, its steps never land on a time of day BYHOUR, BYMINUTE and BYSECOND
+// allow in any offset of its zone, or every BYSETPOS lies beyond what a period holds. Such a rule
+// has no occurrence, and CheckSends proves it before searching. Rule.Next looks 401 years ahead
+// and reports a rule with nothing in that span as having no occurrence left, which CheckSends
+// turns into ErrSpent. A COUNT rule counts its occurrences from DTSTART once per Rule, under the
+// same step bound.
 package rrule

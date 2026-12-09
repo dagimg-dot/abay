@@ -134,6 +134,7 @@ func TestDateutilCorpus(t *testing.T) {
 		msg := results[i].msg
 		if results[i].gaveUp {
 			gaveUp++
+			t.Errorf("case %d, tz %s: gave up (ErrSearchLimit) where dateutil finds no occurrence:\n%s", c.ID, c.TZ, c.Expr)
 		}
 		if msg != "" {
 			failed++
@@ -149,13 +150,16 @@ func TestDateutilCorpus(t *testing.T) {
 	if failed > 0 {
 		t.Errorf("%d of %d cases disagree with dateutil", failed, len(corpus.Cases))
 	}
-	t.Logf("%d empty rules where abay gave up (ErrSearchLimit) instead of finding none", gaveUp)
+	if gaveUp > 0 {
+		t.Errorf("%d empty rules where abay gave up (ErrSearchLimit) instead of finding none", gaveUp)
+	}
 }
 
 // checkDateutilCase runs the case through Next, Between and Latest and describes any disagreement.
-// A rule dateutil finds no occurrence of may make abay give up with ErrSearchLimit instead, which
-// is its documented answer for a rule dense in candidates and empty of occurrences (FREQ=SECONDLY
-// with a BYSETPOS no period reaches, or a BYSECOND the INTERVAL never lands on); gaveUp reports it.
+// gaveUp reports a rule dateutil finds no occurrence of that made abay give up with ErrSearchLimit
+// instead. The corpus has seven such rules, dense in candidates and empty of occurrences (a
+// BYSETPOS no period reaches, a BYMINUTE or BYSECOND the INTERVAL never lands on). Rule.never
+// proves each empty, so none may give up.
 func checkDateutilCase(c dateutilCase) (msg string, gaveUp bool) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -165,6 +169,10 @@ func checkDateutilCase(c dateutilCase) (msg string, gaveUp bool) {
 	r, err := New(c.Expr, c.TZ)
 	if err != nil {
 		return fmt.Sprintf("New: %v", err), false
+	}
+	// never must not call a rule with occurrences empty; dateutil's say which have some.
+	if len(c.Want) > 0 && r.never() {
+		return "never proves a rule with occurrences empty", false
 	}
 	if r.start != c.From {
 		return fmt.Sprintf("DTSTART is %s, dateutil's %s", stamp(time.Unix(r.start, 0)), stamp(time.Unix(c.From, 0))), false
