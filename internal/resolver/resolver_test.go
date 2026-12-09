@@ -269,6 +269,9 @@ func TestHint(t *testing.T) {
 	waitFor(t, "every child's release", func() bool {
 		return !e.blocked(ids["c/1"]) && !e.blocked(ids["c/2"]) && !e.blocked(ids["c/3"])
 	})
+	// The claim at Start runs on the timer's goroutine, so the hinted passes can finish before it
+	// reports; Stop before then would cancel it unreported.
+	waitFor(t, "the claim's failure", func() bool { return len(log.errors()) > 0 })
 	r.Stop()
 	// The claim at Start failed (reported), the first hinted pass, and one pass for the rest.
 	if n := passes.Load(); n != 2 {
