@@ -31,6 +31,60 @@ A pass runs every `SuperviseInterval` (60 seconds by default). It counts and che
 
 Every instance may run supervision and scheduling. They coordinate through the database, so no job is failed or deleted twice and each schedule occurrence is sent once. You can turn either off on some instances, for example short-lived ones, with `Supervise: abay.Ptr(false)` or `Schedule: abay.Ptr(false)`. The flow resolver has its own switch, `ResolveFlows`.
 
+## Process roles
+
+Many services split API servers, which only send jobs, from worker processes, which run them. These are the three usual `Config`s; every one of them still calls `Start`, and any of them may install or upgrade the schema.
+
+An API server sends jobs, often in its own `pgx.Tx`, on the pool it already has:
+
+<!-- example: example_config_test.go api -->
+```go
+// An API server that sends jobs, often inside its own pgx.Tx, and runs no workers.
+api := abay.Config{
+	Pool:         pool,            // the server's own *pgxpool.Pool
+	InstanceName: "api",           // its row in GetInstances
+	Supervise:    abay.Ptr(false), // leave the upkeep to the workers
+	Schedule:     abay.Ptr(false), // and the schedules
+	ResolveFlows: abay.Ptr(false), // and the flow resolver
+	ListenNotify: abay.Ptr(false), // no workers here, so no LISTEN connection
+}
+```
+
+A worker process runs everything, and its `StopTimeout` fits the platform's shutdown grace period:
+
+<!-- example: example_config_test.go worker -->
+```go
+// A worker process: everything on, with errors and warnings logged.
+worker := abay.Config{
+	ConnString:   databaseURL,
+	InstanceName: "billing-worker",
+	// Kubernetes kills a pod 30 s after SIGTERM by default. Stop lets handlers run 20 s, then
+	// fails their jobs and waits at most abay.StopHandlerWait (3 s) more.
+	StopTimeout: 20 * time.Second,
+	OnError:     func(err error) { slog.Error("abay", "err", err) },
+	OnWarning: func(w abay.Warning) {
+		slog.Warn("abay", "type", w.Type, "msg", w.Message, "data", w.Data)
+	},
+}
+```
+
+A command-line tool or cron job leaves no instance row behind:
+
+<!-- example: example_config_test.go cli -->
+```go
+// A command-line tool or cron job that sends a few jobs and exits.
+cli := abay.Config{
+	ConnString:       databaseURL,
+	Supervise:        abay.Ptr(false),
+	Schedule:         abay.Ptr(false),
+	ResolveFlows:     abay.Ptr(false),
+	ListenNotify:     abay.Ptr(false),
+	RegisterInstance: abay.Ptr(false), // its short-lived rows would read as crashed instances
+}
+```
+
+`databaseURL` stands for your connection string, for example `os.Getenv("DATABASE_URL")`. Run at least one process with `Supervise`, `Schedule` and `ResolveFlows` on, and create the queues that take sends from other processes with `Notify: true`, so their workers hear about new jobs at once. On a shutdown signal, call `Stop` with a fresh context that outlasts `StopTimeout` plus `abay.StopHandlerWait`, as the [quick start](/start/quick-start/) does.
+
 ## Connections
 
 With `ListenNotify` on (the default), each started client holds one connection for LISTEN on top of its pool. Count it when you size the database's connection limit. It reconnects on its own when the connection drops. With `ListenNotify: abay.Ptr(false)`, workers rely on local sends, timers and polling (see [Latency](/run/latency/)).
