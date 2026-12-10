@@ -73,7 +73,9 @@ const (
 const takeoverBeat = 10 * time.Millisecond
 
 // RenewPeriod is how often the holder renews a lease of ttl, and how often a non-holder tries to
-// claim it: a third of ttl, so a renewal can fail once and be retried before the lease runs out.
+// claim it: a third of ttl. A renewal that fails ends the term at once (see "Losing the lease"),
+// but the row stays this holder's until the lease runs out, so its next claim, one RenewPeriod
+// later, wins it back before another instance can take it over.
 func RenewPeriod(ttl time.Duration) time.Duration { return ttl / 3 }
 
 // SafetyMargin is how long before a lease of ttl runs out, on this process's clock, the holder
