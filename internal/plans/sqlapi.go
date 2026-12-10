@@ -363,7 +363,11 @@ func sendFunction(s string) string {
 // sendBatchFunction is <schema>.send_batch(queue, jobs): it creates the jobs of a JSON array in one
 // statement and returns the ids created, which may be fewer than the jobs and are not aligned with
 // them, as Go's Insert returns them. Each job is an object of SendBatchJobKeys; an id given twice
-// raises.
+// raises, naming the later job.
+//
+// The jobs and ids are gathered in arrays, which PL/pgSQL appends to in place, and the duplicate
+// ids are found by one query after the loop, so the work grows with the batch rather than with its
+// square, as appending to a jsonb value and scanning the ids for each job did.
 func sendBatchFunction(s string) string {
 	return `
     CREATE OR REPLACE FUNCTION ` + q(s, "send_batch") + `(queue text, jobs jsonb)
@@ -371,9 +375,11 @@ func sendBatchFunction(s string) string {
     $$
     DECLARE
       v_ctx text := 'abay send_batch';` + apiDeclare + `
-      v_jobs jsonb := '[]'::jsonb;
+      v_jobs jsonb[] := '{}'::jsonb[];
       v_ids uuid[] := '{}'::uuid[];
+      v_at int[] := '{}'::int[];
       v_i int := 0;
+      v_dup int;
     BEGIN` + apiLookupQueue(s, "send_batch.queue") + `
       IF jsonb_typeof(send_batch.jobs) IS DISTINCT FROM 'array' THEN
         ` + raiseInvalid(`jobs must be a JSON array, got %`, "send_batch.jobs") + `
@@ -385,18 +391,28 @@ func sendBatchFunction(s string) string {
           ` + raiseInvalid(`a job must be a JSON object, got %`, "v_job") + `
         END IF;` + apiValidate(s, batchKeys()) + `
         IF jsonb_typeof(v_job->'id') = 'string' THEN
-          IF (v_job->>'id')::uuid = ANY (v_ids) THEN
-            ` + raiseInvalid(`duplicate job id %`, "v_job->>'id'") + `
-          END IF;
-          v_ids := v_ids || (v_job->>'id')::uuid;
+          v_ids := array_append(v_ids, (v_job->>'id')::uuid);
+          v_at := array_append(v_at, v_i);
         END IF;
-        v_jobs := v_jobs || jsonb_build_array(v_job);
+        v_jobs := array_append(v_jobs, v_job);
       END LOOP;
       IF v_i = 0 THEN
         RETURN;
+      END IF;
+      SELECT d.at INTO v_dup
+      FROM (
+        SELECT u.at, row_number() OVER (PARTITION BY u.id ORDER BY u.at) AS rn
+        FROM unnest(v_ids, v_at) AS u(id, at)
+      ) d
+      WHERE d.rn > 1
+      ORDER BY d.at
+      LIMIT 1;
+      IF v_dup IS NOT NULL THEN
+        v_ctx := 'abay send_batch: job ' || v_dup;
+        ` + raiseInvalid(`duplicate job id %`, "send_batch.jobs->(v_dup - 1)->>'id'") + `
       END IF;` + apiChooseInsert(s) + `
 
-      RETURN QUERY EXECUTE v_sql USING v_jobs::text, send_batch.queue;
+      RETURN QUERY EXECUTE v_sql USING to_jsonb(v_jobs)::text, send_batch.queue;
     END;
     $$
     LANGUAGE plpgsql VOLATILE SECURITY INVOKER

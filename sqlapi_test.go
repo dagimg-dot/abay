@@ -144,6 +144,9 @@ type sendCase struct {
 
 const caseID = "5b0c7a52-3c1e-4f36-9a51-2b8f0b6e4d11"
 
+// otherID is a second fixed id, for batches that hold two.
+const otherID = "0f7a2c61-9d4e-4b8a-8e15-6c3d2a1b9f40"
+
 func sendCases() []sendCase {
 	return []sendCase{
 		{name: "defaults", data: map[string]any{"a": 1, "b": []any{true, nil, "x"}}},
@@ -723,7 +726,10 @@ func TestSQLSendErrors(t *testing.T) {
 		{[]any{1}, "job 1: a job must be a JSON object"},
 		{[]any{map[string]any{}, map[string]any{"prority": 1}}, "job 2: unknown option prority"},
 		{[]any{map[string]any{"singletonNextSlot": true}}, "unknown option singletonNextSlot"},
-		{[]any{map[string]any{"id": caseID}, map[string]any{"id": strings.ToUpper(caseID)}}, "duplicate job id"},
+		{[]any{map[string]any{"id": caseID}, map[string]any{"id": strings.ToUpper(caseID)}}, "job 2: duplicate job id " + strings.ToUpper(caseID)},
+		// The later job of the first pair is named, with the id as it was given.
+		{[]any{map[string]any{"id": otherID}, map[string]any{}, map[string]any{"id": caseID}, map[string]any{"id": strings.ToUpper(caseID)}, map[string]any{"id": otherID}},
+			"job 4: duplicate job id " + strings.ToUpper(caseID)},
 		{[]any{map[string]any{"priority": "high"}}, "priority"},
 	} {
 		_, err := sqlSendBatch(t, c, "q", tc.jobs)
@@ -739,6 +745,31 @@ func TestSQLSendErrors(t *testing.T) {
 	}
 	if n := countJobs(t, c, "fifo"); n != 0 {
 		t.Errorf("%d jobs left by failed calls", n)
+	}
+}
+
+// send_batch takes a large batch in one call: every job is created, with the id it was given.
+func TestSQLSendBatchLarge(t *testing.T) {
+	t.Parallel()
+	c, _ := startNew(t)
+	mustCreate(t, c, "q", QueueOptions{})
+	const n = 5000
+	jobs := make([]any, n)
+	want := make([]string, n)
+	for i := range jobs {
+		want[i] = newID()
+		jobs[i] = map[string]any{"id": want[i], "data": map[string]any{"i": i}, "priority": i % 3}
+	}
+	began := time.Now()
+	got, err := sqlSendBatch(t, c, "q", jobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("send_batch of %d jobs took %s", n, time.Since(began).Round(time.Millisecond))
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("send_batch created %d of %d jobs, or other ids", len(got), n)
 	}
 }
 
