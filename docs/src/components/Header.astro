@@ -1,7 +1,7 @@
 ---
 // The docs header: the same links as the landing page's, then search, GitHub and the theme toggle.
 import Search from "virtual:starlight/components/Search";
-import SiteTitle from "virtual:starlight/components/SiteTitle";
+import LogoMark from "./LogoMark.astro";
 import ThemeSelect from "virtual:starlight/components/ThemeSelect";
 import iconGithub from "@tabler/icons/outline/brand-github.svg?raw";
 
@@ -15,7 +15,7 @@ const links = [
 ---
 
 <div class="ab-header">
-  <div class="ab-title"><SiteTitle /></div>
+  <div class="ab-title"><a class="site-title ab-brand" href="/"><LogoMark />abay</a></div>
   <nav class="ab-links" aria-label="Main">
     {links.map((l) => <a href={l.href} aria-current={path === l.href ? "page" : undefined}>{l.label}</a>)}
   </nav>
@@ -36,6 +36,16 @@ const links = [
   .ab-title {
     min-width: 0;
     overflow: clip;
+  }
+  .ab-brand {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    text-decoration: none;
+  }
+  .ab-brand :global(.ab-mark) {
+    width: 1.5rem;
+    height: 1.5rem;
   }
   .ab-links {
     display: none;

@@ -3,6 +3,7 @@
 // (src/styles/tokens.css) and their stored light/dark choice.
 import { Code } from "astro:components";
 import "../styles/tokens.css";
+import LogoMark from "../components/LogoMark.astro";
 import iconGithub from "@tabler/icons/outline/brand-github.svg?raw";
 import iconCopy from "@tabler/icons/outline/copy.svg?raw";
 import iconCheck from "@tabler/icons/outline/check.svg?raw";
@@ -55,7 +56,7 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
   <body>
     <header class="nav">
       <div class="wrap nav-row">
-        <a class="brand" href="/">abay</a>
+        <a class="brand" href="/"><LogoMark />abay</a>
         <nav class="nav-links" aria-label="Main">
           <a href="/start/introduction/">Docs</a>
           <a class="nav-wide" href="/start/quick-start/">Quick start</a>
@@ -267,7 +268,8 @@ extract-b ──┘</pre>
   /* Nav */
   .nav { position: sticky; top: 0; z-index: 10; background: var(--ab-bg); border-bottom: 1px solid var(--ab-border); }
   .nav-row { height: 64px; display: flex; align-items: center; justify-content: space-between; }
-  .brand { font-weight: 600; font-size: 20px; letter-spacing: -0.03em; text-decoration: none; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 20px; letter-spacing: -0.03em; text-decoration: none; }
+  .brand .ab-mark { width: 24px; height: 24px; }
   .nav-links { display: flex; align-items: center; gap: 6px; }
   .nav-links a, .icon-link { white-space: nowrap; color: var(--ab-muted); text-decoration: none; font-size: 14px; padding: 8px 10px; border-radius: 10px; transition: color 0.2s, background 0.2s; }
   .nav-links a:hover, .icon-link:hover { color: var(--ab-text); background: var(--ab-surface-2); }
