@@ -1,7 +1,8 @@
 ---
-// Starlight's "On this page" list, with a line down its left edge that fills as the reader moves
-// through the page: to the end of the current section's entry, and between two entries in step
-// with the scroll between their headings.
+// Starlight's "On this page" list, with a stream down its left edge: a gentle meander, thin at
+// the top and wider at the bottom like the abay mark. Its water fills as the reader moves through
+// the page: to the end of the current section's entry, and between two entries in step with the
+// scroll between their headings.
 import Default from "@astrojs/starlight/components/TableOfContents.astro";
 ---
 
@@ -37,18 +38,46 @@ import Default from "@astrojs/starlight/components/TableOfContents.astro";
       list.style.setProperty("--ab-toc-fill", `${fill}px`);
     };
 
+    // The stream: a bed for the whole list, and water over it shown down to the fill line.
+    const SVG = "http://www.w3.org/2000/svg";
+    const stream = document.createElementNS(SVG, "svg");
+    stream.classList.add("ab-toc-stream");
+    stream.setAttribute("aria-hidden", "true");
+    list.prepend(stream);
+    let builtFor = -1;
+    const draw = () => {
+      const h = list.offsetHeight;
+      if (h === builtFor) return;
+      builtFor = h;
+      const left: string[] = [], right: string[] = [];
+      const steps = Math.max(8, Math.round(h / 4));
+      for (let k = 0; k <= steps; k++) {
+        const t = k / steps, y = h * t;
+        const x = 4 + 1.8 * Math.sin((y / 64) * 2 * Math.PI) * Math.min(1, t * 6);
+        const w = (1 + 1.6 * t) / 2;
+        left.push(`${(x - w).toFixed(2)},${y.toFixed(1)}`);
+        right.unshift(`${(x + w).toFixed(2)},${y.toFixed(1)}`);
+      }
+      const d = `M${left.join(" L")} L${right.join(" L")}Z`;
+      stream.setAttribute("viewBox", `0 0 10 ${h}`);
+      stream.setAttribute("height", String(h));
+      stream.innerHTML = `<path class="bed" d="${d}"/><path class="water" d="${d}"/>`;
+    };
+
     let queued = false;
     const schedule = () => {
       if (queued) return;
       queued = true;
       requestAnimationFrame(() => {
         queued = false;
+        draw();
         update();
       });
     };
     addEventListener("scroll", schedule, { passive: true });
     addEventListener("resize", schedule);
     new ResizeObserver(schedule).observe(document.body);
+    draw();
     update();
   }
 </script>
@@ -57,24 +86,21 @@ import Default from "@astrojs/starlight/components/TableOfContents.astro";
   .right-sidebar starlight-toc nav > ul {
     position: relative;
   }
-  /* The track, and over it the part read so far. */
-  .right-sidebar starlight-toc nav > ul::before,
-  .right-sidebar starlight-toc nav > ul::after {
-    content: "";
+  .ab-toc-stream {
     position: absolute;
-    inset-inline-start: 0;
+    inset-inline-start: -4px;
     top: 0;
-    width: 1px;
+    width: 10px;
+    overflow: visible;
     pointer-events: none;
   }
-  .right-sidebar starlight-toc nav > ul::before {
-    height: 100%;
-    background: var(--sl-color-hairline);
+  .ab-toc-stream .bed {
+    fill: var(--sl-color-hairline-light, var(--sl-color-hairline));
   }
-  .right-sidebar starlight-toc nav > ul::after {
-    width: 2px;
-    height: var(--ab-toc-fill, 0px);
-    background: var(--sl-color-accent);
+  /* The part read so far: clipped at the fill line the script sets. */
+  .ab-toc-stream .water {
+    fill: var(--sl-color-accent);
+    clip-path: inset(0 0 calc(100% - var(--ab-toc-fill, 0px)) 0);
   }
   .right-sidebar starlight-toc a {
     padding-inline-start: calc(1rem * var(--depth) + 0.875rem);
