@@ -12,6 +12,8 @@ import iconCopy from "@tabler/icons/outline/copy.svg?raw";
 import iconCheck from "@tabler/icons/outline/check.svg?raw";
 import iconSun from "@tabler/icons/outline/sun.svg?raw";
 import iconMoon from "@tabler/icons/outline/moon.svg?raw";
+import iconMenu from "@tabler/icons/outline/menu-2.svg?raw";
+import iconClose from "@tabler/icons/outline/x.svg?raw";
 
 const repo = "https://github.com/dagimg-dot/abay";
 const themes = { light: "github-light-default", dark: "github-dark-default" };
@@ -72,17 +74,29 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
       <div class="wrap nav-row">
         <a class="brand" href="/"><LogoMark />abay</a>
         <nav class="nav-links" aria-label="Main">
-          <a href="/start/introduction/">Docs</a>
-          <a class="nav-wide" href="/start/quick-start/">Quick start</a>
-          <a href="/vs-river/">vs River</a>
-          <a href="/improvements/">vs pg-boss</a>
+          <a class="nav-text" href="/start/introduction/">Docs</a>
+          <a class="nav-text" href="/start/quick-start/">Quick start</a>
+          <a class="nav-text" href="/vs-river/">vs River</a>
+          <a class="nav-text" href="/improvements/">vs pg-boss</a>
           <a class="icon-link" href={repo} aria-label="abay on GitHub"><span class="ic" set:html={iconGithub} /></a>
           <button class="icon-link theme-toggle" type="button" aria-label="Switch light or dark theme">
             <span class="ic show-dark" set:html={iconSun} />
             <span class="ic show-light" set:html={iconMoon} />
           </button>
+          <button class="icon-link menu-toggle" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav-menu">
+            <span class="ic menu-open" set:html={iconMenu} />
+            <span class="ic menu-close" set:html={iconClose} />
+          </button>
         </nav>
       </div>
+      <nav class="nav-menu" id="nav-menu" aria-label="Main" hidden>
+        <div class="wrap">
+          <a href="/start/introduction/">Docs</a>
+          <a href="/start/quick-start/">Quick start</a>
+          <a href="/vs-river/">vs River</a>
+          <a href="/improvements/">vs pg-boss</a>
+        </div>
+      </nav>
     </header>
 
     <main>
@@ -236,6 +250,29 @@ extract-b ──┘</pre>
         localStorage.setItem("starlight-theme", next);
       });
 
+      // Phones: the text links move into a panel under the header, opened by the menu button.
+      const menuButton = document.querySelector<HTMLButtonElement>(".menu-toggle");
+      const menu = document.getElementById("nav-menu");
+      if (menuButton && menu) {
+        const setOpen = (open: boolean) => {
+          menu.hidden = !open;
+          menuButton.setAttribute("aria-expanded", String(open));
+          menuButton.setAttribute("aria-label", open ? "Close menu" : "Menu");
+        };
+        menuButton.addEventListener("click", () => setOpen(menu.hidden));
+        menu.addEventListener("click", (e) => (e.target as Element).closest("a") && setOpen(false));
+        document.addEventListener("click", (e) => {
+          if (!menu.hidden && !(e.target as Element).closest(".nav")) setOpen(false);
+        });
+        document.addEventListener("keydown", (e) => {
+          if (e.key === "Escape" && !menu.hidden) {
+            setOpen(false);
+            menuButton.focus();
+          }
+        });
+        matchMedia("(min-width: 601px)").addEventListener("change", (e) => e.matches && setOpen(false));
+      }
+
       document.querySelectorAll<HTMLButtonElement>("[data-copy]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const text = document.getElementById(btn.dataset.copy ?? "")?.textContent ?? "";
@@ -294,6 +331,14 @@ extract-b ──┘</pre>
   .nav-links a, .icon-link { white-space: nowrap; color: var(--ab-muted); text-decoration: none; font-size: 14px; padding: 8px 10px; border-radius: 10px; transition: color 0.2s, background 0.2s; }
   .nav-links a:hover, .icon-link:hover { color: var(--ab-text); background: var(--ab-surface-2); }
   .icon-link { display: inline-flex; border: 0; background: none; cursor: pointer; }
+  /* The phone menu: a button that swaps to a close icon, and a panel of links under the header. */
+  .menu-toggle { display: none; }
+  .menu-toggle[aria-expanded="true"] .menu-open, .menu-toggle[aria-expanded="false"] .menu-close { display: none; }
+  .nav-menu { position: absolute; top: 100%; left: 0; right: 0; background: var(--ab-bg); border-top: 1px solid var(--ab-border); border-bottom: 1px solid var(--ab-border); }
+  .nav-menu[hidden] { display: none; }
+  .nav-menu .wrap { display: flex; flex-direction: column; padding-top: 8px; padding-bottom: 8px; }
+  .nav-menu a { padding: 12px 0; font-size: 16px; color: var(--ab-text); text-decoration: none; }
+  .nav-menu a + a { border-top: 1px solid var(--ab-border); }
 
   /* Buttons */
   .btn { display: inline-flex; align-items: center; gap: 8px; height: 42px; padding: 0 18px; border-radius: 10px; font-size: 15px; font-weight: 500; text-decoration: none; white-space: nowrap; transition: background 0.2s, border-color 0.2s, transform 0.1s; }
@@ -389,7 +434,11 @@ extract-b ──┘</pre>
     .foot-row { flex-direction: column; align-items: flex-start; }
   }
   @media (max-width: 600px) {
-    .nav-wide { display: none; }
+    .nav-text { display: none; }
+    .menu-toggle { display: inline-flex; }
+  }
+  @media (min-width: 601px) {
+    .nav-menu { display: none !important; }
   }
   @media (max-width: 480px) {
     .wrap { padding-left: 16px; padding-right: 16px; }
