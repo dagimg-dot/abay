@@ -12,7 +12,6 @@ Coding agents such as Claude Code, Cursor and Codex can read every page of these
 | [`/llms.txt`](/llms.txt) | What abay is, the rules below, and a link to every page's Markdown, in the order of the sidebar. |
 | [`/llms-full.txt`](/llms-full.txt) | Every page in one file. |
 | A page's URL with `.md` instead of the trailing slash | That page as Markdown, for example [`/guides/workers.md`](/guides/workers.md). |
-| Any page, requested with `Accept: text/markdown` | That page as Markdown. Claude Code, Cursor and OpenCode send this header. |
 
 Each HTML page also names its Markdown in a `<link rel="alternate" type="text/markdown">`. Go's own documentation is on [pkg.go.dev](https://pkg.go.dev/github.com/dagimg-dot/abay), and `go doc github.com/dagimg-dot/abay` prints it in a terminal. Runnable examples are the `example_*_test.go` files in the repository; the test suite runs every one.
 
