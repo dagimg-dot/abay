@@ -68,18 +68,25 @@ third send created a job: true
 
 ## Policies
 
-A policy limits the jobs of each singleton key (`SendOptions.SingletonKey`):
+A policy limits the jobs of each singleton key (`SendOptions.SingletonKey`). A send the policy refuses creates nothing: `Send` returns `""` and no error.
 
-| Policy | Per key |
-|---|---|
-| `PolicyStandard` | No limit. The default. |
-| `PolicyShort` | At most one created (waiting) job. |
-| `PolicySingleton` | At most one active job. |
-| `PolicyStately` | At most one job in each of the created, retry and active states. |
-| `PolicyExclusive` | At most one job across those three states. |
-| `PolicyKeyStrictFIFO` | One job at a time, in creation order. A failed job blocks the key. Every job needs a key. |
+| Policy | Per key | Pick it when you want to |
+|---|---|---|
+| `PolicyStandard` | No limit. The default. | Run every job you send. |
+| `PolicyShort` | At most one created (waiting) job. | Not queue duplicates: a send while one is already waiting is dropped, but one may wait while another runs. |
+| `PolicySingleton` | At most one active job. | Run the jobs of a key one at a time, and keep every one you send. |
+| `PolicyStately` | At most one job in each of the created, retry and active states. | Coalesce bursts: while one runs, keep at most one more waiting, for example a refresh. |
+| `PolicyExclusive` | At most one job across those three states. | Never overlap two runs for a key, and drop new sends until the current one finishes. |
+| `PolicyKeyStrictFIFO` | One job at a time, in creation order. A failed job blocks the key. Every job needs a key. | Process a key's events strictly in order, and stop that key when one fails for good. |
 
 - Jobs without a singleton key all count as one key.
 - With `PolicySingleton` and `PolicyStately`, a waiting job is not fetched while another job of its key is active.
+
+## `Notify` and `Partition`
+
+Two queue options are worth deciding when you create the queue:
+
+- **`Notify: true`** makes every send to the queue, from any process or from the SQL functions, send a PostgreSQL NOTIFY at commit, so idle workers in every process fetch it within milliseconds. Without it, a job sent from another process, or in your own `pgx.Tx`, waits for the next poll (2 seconds by default). Set it on queues where pickup latency matters; `ScheduleEvery` requires it. See [Latency](/run/latency/).
+- **`Partition: true`** gives the queue its own job table instead of the shared `job_common` table. Consider it for a high-volume queue, so its dead rows and vacuuming stay apart from the other queues; deleting the queue then drops the table. It cannot change later.
 
 How policies hold across instances, and the finer rules: [How it works: queues and policies](/run/how-it-works/#queues-and-policies).

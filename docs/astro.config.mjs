@@ -27,11 +27,11 @@ export default defineConfig({
         {
           label: "Guides",
           items: [
-            "guides/queues-and-policies",
             "guides/sending",
             "guides/workers",
             "guides/typed-queues",
             "guides/retries",
+            "guides/queues-and-policies",
             "guides/redrive",
             "guides/manual-fetch",
             "guides/group-concurrency",
