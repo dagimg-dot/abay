@@ -1,0 +1,255 @@
+---
+// "How a job moves" on the landing page, as a river. The arrows between states become short tapered
+// streams. When the section scrolls into view, a job (a drop) flows through each row once:
+// each state lights up while the job is in it, and the stream it has passed through fills in.
+// In the failure row the job circles an eddy at "retry" (each loop a retry after its delay)
+// before it flows on to "failed". Afterwards the page is still: filled streams, no motion.
+//
+// Wide layouts only (three columns); the plain arrows stay where JavaScript does not run or
+// the rows stack. With reduced motion the finished state is drawn at once.
+---
+
+<script>
+  const SVG = "http://www.w3.org/2000/svg";
+  type Pt = [number, number];
+  type Seg = { line: SVGPathElement; masks: SVGPathElement[]; len: number };
+  type Track = { el: HTMLElement; codes: HTMLElement[]; segs: Seg[]; eddy: Seg | null; dot: SVGCircleElement };
+
+  const section = document.querySelector<HTMLElement>(".lifecycle");
+  const wide = matchMedia("(min-width: 901px)");
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  const EDDY_AT = 1; // in the failure row, the eddy is at the second state (retry)
+  const EDDY_R = 7;
+  const EDDY_LOOPS = 2;
+
+  let tracks: Track[] = [];
+  let state: "idle" | "running" | "done" = "idle";
+
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const ease = (t: number) => (t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2);
+
+  // A tapered ribbon around a sampled centerline, thin at its start and wider at its end.
+  function ribbon(pts: Pt[], w0: number, w1: number) {
+    const l: Pt[] = [], r: Pt[] = [];
+    pts.forEach((p, i) => {
+      const a = pts[Math.max(i - 1, 0)], b = pts[Math.min(i + 1, pts.length - 1)];
+      const d = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+      const nx = -(b[1] - a[1]) / d, ny = (b[0] - a[0]) / d;
+      const w = (w0 + (w1 - w0) * (i / (pts.length - 1))) / 2;
+      l.push([p[0] + nx * w, p[1] + ny * w]);
+      r.push([p[0] - nx * w, p[1] - ny * w]);
+    });
+    return "M" + l.concat(r.reverse()).map((q) => `${q[0].toFixed(1)},${q[1].toFixed(1)}`).join(" L") + "Z";
+  }
+
+  function wave(x0: number, x1: number, y: number): Pt[] {
+    const pts: Pt[] = [];
+    for (let k = 0; k <= 48; k++) {
+      const t = k / 48;
+      pts.push([x0 + (x1 - x0) * t, y + 2.5 * Math.sin(t * 2 * Math.PI) * Math.sin(t * Math.PI)]);
+    }
+    return pts;
+  }
+
+  function loop(x: number, y: number, r: number): Pt[] {
+    // A loop sitting on the stream at (x, y): heading right, it turns up and round
+    // (anticlockwise on screen) and comes back down to where it started.
+    const pts: Pt[] = [];
+    for (let k = 0; k <= 48; k++) {
+      const a = Math.PI / 2 - (k / 48) * 2 * Math.PI;
+      pts.push([x + r * Math.cos(a), y - r + r * Math.sin(a)]);
+    }
+    return pts;
+  }
+
+  // One stream: a faint bed, and the water that fills it, revealed along its centerline.
+  function stream(svg: SVGSVGElement, id: string, pts: Pt[], w0: number, w1: number): Seg {
+    const d = "M" + pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" L");
+    const shape = ribbon(pts, w0, w1);
+    const g = document.createElementNS(SVG, "g");
+    g.innerHTML =
+      `<mask id="${id}" maskUnits="userSpaceOnUse" x="-50" y="-50" width="4000" height="400">` +
+      `<path fill="none" stroke="#fff" stroke-width="16" d="${d}"/></mask>` +
+      `<path class="flow-bed" d="${shape}"/>` +
+      `<path class="flow-water" mask="url(#${id})" d="${shape}"/>` +
+      `<path fill="none" stroke="none" d="${d}"/>`;
+    svg.append(g);
+    const line = g.lastElementChild as SVGPathElement;
+    const len = line.getTotalLength();
+    const masks = [g.querySelector<SVGPathElement>("mask path")!];
+    masks.forEach((m) => {
+      m.style.strokeDasharray = `${len} ${len}`;
+      m.style.strokeDashoffset = String(len);
+    });
+    return { line, masks, len };
+  }
+
+  function fill(seg: Seg, t: number) {
+    seg.masks.forEach((m) => (m.style.strokeDashoffset = String(seg.len * (1 - t))));
+  }
+
+  // The box of the text itself: the code elements stretch across their whole column.
+  function textRect(el: HTMLElement) {
+    const r = document.createRange();
+    r.selectNodeContents(el);
+    return r.getBoundingClientRect();
+  }
+
+  function build() {
+    tracks.forEach((t) => {
+      t.el.querySelector(".flow")?.remove();
+      t.el.classList.remove("has-flow");
+      t.codes.forEach((c) => c.classList.remove("is-here"));
+    });
+    tracks = [];
+    if (!section || !wide.matches) return;
+
+    section.querySelectorAll<HTMLElement>(".track").forEach((el, ti) => {
+      const box = el.getBoundingClientRect();
+      const codes = [...el.querySelectorAll<HTMLElement>("code")];
+      const svg = document.createElementNS(SVG, "svg");
+      svg.classList.add("flow");
+      svg.setAttribute("aria-hidden", "true");
+      svg.setAttribute("width", String(box.width));
+      svg.setAttribute("height", String(box.height));
+      el.prepend(svg);
+
+      const segs: Seg[] = [];
+      let eddy: Seg | null = null;
+      for (let i = 0; i < codes.length - 1; i++) {
+        const a = textRect(codes[i]), b = textRect(codes[i + 1]);
+        const y = a.top + a.height / 2 - box.top;
+        const x0 = a.right - box.left + 14;
+        const x1 = b.left - box.left - 14;
+        // The eddy is a loop standing on the start of the stream: the job swings round it, then flows on.
+        if (ti === 1 && i === EDDY_AT) eddy = stream(svg, `eddy-${ti}`, loop(x0, y, EDDY_R), 1.4, 1.4);
+        segs.push(stream(svg, `flow-${ti}-${i}`, wave(x0, x1, y), 1, 3));
+      }
+      const dot = document.createElementNS(SVG, "circle");
+      dot.classList.add("flow-dot");
+      dot.setAttribute("r", "3.5");
+      svg.append(dot);
+      el.classList.add("has-flow");
+      tracks.push({ el, codes, segs, eddy, dot });
+    });
+
+    if (state === "done" || reduced.matches) finish();
+  }
+
+  function finish() {
+    tracks.forEach((t) => {
+      t.segs.forEach((s) => fill(s, 1));
+      if (t.eddy) fill(t.eddy, 1);
+      t.dot.style.opacity = "0";
+      t.codes.forEach((c) => c.classList.remove("is-here"));
+    });
+    state = "done";
+  }
+
+  // Moves the job along a path over ms, filling the stream behind it.
+  function travel(t: Track, seg: Seg, ms: number, loops = 1, fillIt = true) {
+    return new Promise<void>((resolve) => {
+      const t0 = performance.now();
+      const frame = (now: number) => {
+        if (state !== "running") return resolve();
+        const p = Math.min(1, (now - t0) / ms);
+        const along = (ease(p) * loops) % 1 || (p === 1 ? 1 : 0);
+        const pt = seg.line.getPointAtLength(seg.len * along);
+        t.dot.setAttribute("cx", String(pt.x));
+        t.dot.setAttribute("cy", String(pt.y));
+        if (fillIt) fill(seg, Math.min(1, ease(p) * loops));
+        if (p < 1) requestAnimationFrame(frame);
+        else resolve();
+      };
+      requestAnimationFrame(frame);
+    });
+  }
+
+  async function here(t: Track, i: number, ms: number) {
+    t.codes.forEach((c, k) => c.classList.toggle("is-here", k === i));
+    await sleep(ms);
+  }
+
+  async function run(t: Track) {
+    await here(t, 0, 500);
+    for (let i = 0; i < t.segs.length; i++) {
+      t.dot.style.opacity = "1";
+      if (t.eddy && i === EDDY_AT) await travel(t, t.eddy, 1500, EDDY_LOOPS);
+      t.codes[i].classList.remove("is-here");
+      await travel(t, t.segs[i], 1100);
+      t.dot.style.opacity = "0";
+      if (state !== "running") return;
+      await here(t, i + 1, i + 1 === t.segs.length ? 1400 : 600);
+    }
+    t.codes.forEach((c) => c.classList.remove("is-here"));
+  }
+
+  async function play() {
+    if (state !== "idle" || !tracks.length) return;
+    if (reduced.matches) return finish();
+    state = "running";
+    for (const t of tracks) {
+      await run(t);
+      await sleep(300);
+    }
+    if (state === "running") finish();
+  }
+
+  if (section) {
+    new IntersectionObserver(
+      (entries, io) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          io.disconnect();
+          play();
+        }
+      },
+      { threshold: 0.6 },
+    ).observe(section);
+    let width = innerWidth;
+    addEventListener("resize", () => {
+      if (innerWidth === width) return;
+      width = innerWidth;
+      if (state === "running") state = "done"; // a resize mid-flow skips to the end
+      build();
+    });
+    wide.addEventListener("change", build);
+    document.fonts?.ready.then(build);
+  }
+</script>
+
+<style is:global>
+  .lifecycle .track {
+    position: relative;
+  }
+  .track.has-flow li::after {
+    display: none; /* the streams replace the arrows */
+  }
+  .flow {
+    position: absolute;
+    top: 0;
+    left: 0;
+    overflow: visible;
+    pointer-events: none;
+  }
+  .flow-bed {
+    fill: var(--ab-border-strong);
+  }
+  .flow-water {
+    fill: var(--ab-accent);
+    opacity: 0.6;
+  }
+  [data-theme="dark"] .flow-water {
+    opacity: 0.85; /* as with the page river, the orange turns muddy on the near-black page */
+  }
+  .flow-dot {
+    fill: var(--ab-accent);
+    opacity: 0;
+    transition: opacity 0.2s;
+  }
+  .track code {
+    transition: color 0.3s;
+  }
+  .track code.is-here {
+    color: var(--ab-accent);
+  }
+</style>
