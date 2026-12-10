@@ -204,9 +204,8 @@ func (c *Client) Flow(ctx context.Context, jobs []FlowJob, opts FlowOptions) (ma
 		for name, recs := range due {
 			c.workers.inserted(name, recs)
 		}
-		// An existing parent that completed but was not passed on yet may have had its pass already:
-		// one that skipped it while this flow held its lock, so nothing would pass it on to the new
-		// children until the next FlowInterval. Ask for a pass now.
+		// insertFlow's NOTIFY reaches this process's resolver only through its listener; hint it
+		// directly too, for a client that does not listen.
 		for name := range unresolved {
 			c.flows.hint(name)
 		}
@@ -355,6 +354,16 @@ func (c *Client) insertFlow(ctx context.Context, rt *runtime, db DB, flow []flow
 			return nil, nil, err
 		}
 		if _, err := db.Exec(ctx, plans.InsertDependencies(s), string(body)); err != nil {
+			return nil, nil, err
+		}
+	}
+	// An existing parent that completed but was not passed on yet may have had its pass already: one
+	// that skipped it while this flow held its lock, so nothing would pass it on to the new children
+	// until the next FlowInterval. Ask every listening resolver for a pass, as the parent's
+	// completion did. The NOTIFY goes out when the flow commits, from a producer-only client or a
+	// caller's transaction too, and not at all when it rolls back.
+	if len(unresolved) > 0 {
+		if _, err := db.Exec(ctx, plans.NotifyFlowQueues(s), slices.Sorted(maps.Keys(unresolved))); err != nil {
 			return nil, nil, err
 		}
 	}

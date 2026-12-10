@@ -284,3 +284,10 @@ func GetDependents(s string, after bool) string {
     LIMIT ` + limit + `
   `
 }
+
+// NotifyFlowQueues asks every listening flow resolver for a pass over each queue of $1 (text[]):
+// one pg_notify per queue with the payload schema.FlowNotifyPrefix followed by the queue, as a
+// completed flow parent sends. In a transaction the notifications go out when it commits.
+func NotifyFlowQueues(s string) string {
+	return `SELECT pg_notify(` + schema.NotifyChannelSQL(s) + `, '` + schema.FlowNotifyPrefix + `' || n) FROM unnest($1::text[]) AS n`
+}

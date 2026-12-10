@@ -828,6 +828,52 @@ func TestFlowHintsUnresolvedParent(t *testing.T) {
 	}
 }
 
+// The pass for an existing parent completed but not yet passed on is asked for with a NOTIFY in
+// the flow's transaction, so it reaches a resolver in another process when the flow comes from a
+// producer-only client, on abay's pool or in a caller's transaction.
+func TestFlowNotifiesUnresolvedParent(t *testing.T) {
+	t.Parallel()
+	for _, inTx := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pool", true: "caller tx"}[inTx], func(t *testing.T) {
+			t.Parallel()
+			cfg := testConfig(t) // producer: resolver off, not listening
+			producer := startClient(t, cfg)
+			mustCreate(t, producer, "s1", QueueOptions{})
+			mustCreate(t, producer, "p1", QueueOptions{})
+			cfgR := cfg
+			cfgR.ListenNotify = nil
+			cfgR.ResolveFlows = nil
+			cfgR.FlowInterval = time.Hour
+			resolving := startClient(t, cfgR)
+			waitListening(t, resolving)
+
+			parent := mustSend(t, producer, "s1", nil, SendOptions{})
+			fetchOne(t, producer, "s1", parent)
+			mustComplete(t, producer, "s1", parent)
+			execSQL(t, producer, `UPDATE `+producer.Schema()+`.job SET blocking = true WHERE id = $1`, parent)
+
+			jobs := []FlowJob{{Key: "x", Queue: "p1", DependsOnJobs: []JobRef{{Queue: "s1", ID: parent}}}}
+			var ids map[string]string
+			if inTx {
+				rt, _ := producer.runtime()
+				err := pgx.BeginFunc(bg, rt.pool, func(tx pgx.Tx) error {
+					var err error
+					ids, err = producer.Flow(bg, jobs, FlowOptions{DB: tx})
+					return err
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				ids = mustFlow(t, producer, jobs)
+			}
+			waitFor(t, 5*time.Second, "the child's release by the other process", func() bool {
+				return flowState(t, producer, "p1", ids["x"]) == (flowCounts{})
+			})
+		})
+	}
+}
+
 // With the hints off, the interval pass is the backstop: a parent completed just after a claim is
 // passed on by the next claim, one 5s interval later.
 func TestFlowReleaseBackstop(t *testing.T) {
