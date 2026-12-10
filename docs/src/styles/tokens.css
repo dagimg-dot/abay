@@ -1,4 +1,4 @@
-/* One palette for the landing page and the docs: zinc neutrals and a single cobalt accent.
+/* One palette for the landing page and the docs: zinc neutrals and a single dark orange accent.
    Radius rule: buttons 10px, cards and code 14px, chips fully round. */
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";
@@ -13,13 +13,13 @@
   --ab-subtle: #71717a;
   --ab-border: #e4e4e7;
   --ab-border-strong: #d4d4d8;
-  --ab-accent: #2453d4;
-  --ab-accent-hover: #1c43b0;
-  --ab-accent-soft: #eaf0fd;
-  --ab-accent-text: #1a3d9e;
+  --ab-accent: #c2410c;
+  --ab-accent-hover: #9a3412;
+  --ab-accent-soft: #fff1e8;
+  --ab-accent-text: #9a3412;
   --ab-on-accent: #ffffff;
   --ab-code-bg: #ffffff;
-  --ab-shadow: 0 1px 2px rgb(24 24 27 / 0.04), 0 8px 24px rgb(36 83 212 / 0.06);
+  --ab-shadow: none;
   --ab-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
   --ab-mono: "Geist Mono Variable", ui-monospace, "SFMono-Regular", monospace;
   color-scheme: light;
@@ -34,12 +34,12 @@
   --ab-subtle: #8b8b94;
   --ab-border: #27272a;
   --ab-border-strong: #3f3f46;
-  --ab-accent: #6f94ff;
-  --ab-accent-hover: #8ba9ff;
-  --ab-accent-soft: #141d36;
-  --ab-accent-text: #a9c0ff;
+  --ab-accent: #f97316;
+  --ab-accent-hover: #fb8a3c;
+  --ab-accent-soft: #2a1407;
+  --ab-accent-text: #fdba74;
   --ab-on-accent: #0b0b0d;
   --ab-code-bg: #0f0f12;
-  --ab-shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 12px 32px rgb(0 0 0 / 0.35);
+  --ab-shadow: none;
   color-scheme: dark;
 }

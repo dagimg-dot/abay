@@ -1,0 +1,82 @@
+---
+// Starlight's "On this page" list, with a line down its left edge that fills as the reader moves
+// through the page: to the end of the current section's entry, and between two entries in step
+// with the scroll between their headings.
+import Default from "@astrojs/starlight/components/TableOfContents.astro";
+---
+
+<Default {...Astro.props} />
+
+<script>
+  const list = document.querySelector<HTMLUListElement>(".right-sidebar starlight-toc nav > ul");
+  if (list) {
+    const links = [...list.querySelectorAll<HTMLAnchorElement>("a[href^='#']")];
+    const headings = links.map((a) => document.getElementById(decodeURIComponent(a.hash.slice(1))));
+
+    // Where a heading counts as reached: just below the fixed header.
+    const reachedAt = () =>
+      (document.querySelector(".header")?.getBoundingClientRect().bottom ?? 0) + 24;
+
+    const update = () => {
+      const top = list.getBoundingClientRect().top;
+      const ref = reachedAt();
+      // The furthest a heading can rise: at the end of the page it stays this far down.
+      const lowest = ref + document.documentElement.scrollHeight - innerHeight - scrollY;
+      // One point per entry: the heading's position on screen, and the end of its entry in the list.
+      const points = headings.flatMap((h, i) =>
+        h ? [{ at: Math.min(h.getBoundingClientRect().top, lowest), fill: links[i].getBoundingClientRect().bottom - top }] : [],
+      );
+      points.push({ at: lowest, fill: list.offsetHeight });
+
+      let fill = points[0]?.fill ?? 0;
+      for (let i = 0; i < points.length - 1; i++) {
+        const a = points[i], b = points[i + 1];
+        if (ref < a.at) break;
+        fill = b.at > a.at ? a.fill + (b.fill - a.fill) * Math.min(1, (ref - a.at) / (b.at - a.at)) : b.fill;
+      }
+      list.style.setProperty("--ab-toc-fill", `${fill}px`);
+    };
+
+    let queued = false;
+    const schedule = () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(() => {
+        queued = false;
+        update();
+      });
+    };
+    addEventListener("scroll", schedule, { passive: true });
+    addEventListener("resize", schedule);
+    new ResizeObserver(schedule).observe(document.body);
+    update();
+  }
+</script>
+
+<style is:global>
+  .right-sidebar starlight-toc nav > ul {
+    position: relative;
+  }
+  /* The track, and over it the part read so far. */
+  .right-sidebar starlight-toc nav > ul::before,
+  .right-sidebar starlight-toc nav > ul::after {
+    content: "";
+    position: absolute;
+    inset-inline-start: 0;
+    top: 0;
+    width: 1px;
+    pointer-events: none;
+  }
+  .right-sidebar starlight-toc nav > ul::before {
+    height: 100%;
+    background: var(--sl-color-hairline);
+  }
+  .right-sidebar starlight-toc nav > ul::after {
+    width: 2px;
+    height: var(--ab-toc-fill, 0px);
+    background: var(--sl-color-accent);
+  }
+  .right-sidebar starlight-toc a {
+    padding-inline-start: calc(1rem * var(--depth) + 0.875rem);
+  }
+</style>

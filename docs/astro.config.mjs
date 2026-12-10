@@ -13,9 +13,22 @@ export default defineConfig({
       social: [{ icon: "github", label: "GitHub", href: repo }],
       customCss: ["./src/styles/tokens.css", "./src/styles/custom.css"],
       favicon: "/favicon.svg",
+      components: {
+        Header: "./src/components/Header.astro",
+        ThemeSelect: "./src/components/ThemeSelect.astro",
+        TableOfContents: "./src/components/TableOfContents.astro",
+      },
       expressiveCode: {
         themes: ["github-dark-default", "github-light-default"],
-        styleOverrides: { borderRadius: "14px", borderColor: "var(--sl-color-hairline)", codeFontSize: "0.8125rem" },
+        // Long lines wrap instead of running out of the column; the rest of a wrapped line is
+        // indented under the start of its own line, two spaces further.
+        defaultProps: { wrap: true, preserveIndent: true, hangingIndent: 2 },
+        styleOverrides: {
+          borderRadius: "10px",
+          borderColor: "var(--sl-color-hairline)",
+          codeFontSize: "0.8125rem",
+          frames: { frameBoxShadowCssValue: "none" },
+        },
       },
       lastUpdated: true,
       editLink: { baseUrl: `${repo}/edit/main/docs/` },

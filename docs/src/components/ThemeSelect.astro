@@ -1,0 +1,49 @@
+---
+// One button that switches between light and dark. It stores the choice under Starlight's key, so
+// the landing page and the docs agree.
+import iconSun from "@tabler/icons/outline/sun.svg?raw";
+import iconMoon from "@tabler/icons/outline/moon.svg?raw";
+---
+
+<button class="ab-theme" type="button" aria-label="Switch light or dark theme">
+  <span class="when-dark" set:html={iconSun} />
+  <span class="when-light" set:html={iconMoon} />
+</button>
+
+<script>
+  document.querySelectorAll(".ab-theme").forEach((button) =>
+    button.addEventListener("click", () => {
+      const root = document.documentElement;
+      const next = root.dataset.theme === "dark" ? "light" : "dark";
+      root.dataset.theme = next;
+      localStorage.setItem("starlight-theme", next);
+    }),
+  );
+</script>
+
+<style>
+  .ab-theme {
+    display: inline-flex;
+    padding: 0.45rem;
+    border: 0;
+    border-radius: 8px;
+    background: none;
+    color: var(--sl-color-gray-3);
+    cursor: pointer;
+  }
+  .ab-theme:hover {
+    color: var(--sl-color-white);
+  }
+  .ab-theme span {
+    display: inline-flex;
+  }
+  .ab-theme :global(svg) {
+    width: 1.125rem;
+    height: 1.125rem;
+    stroke-width: 1.75;
+  }
+  :global([data-theme="light"]) .ab-theme .when-dark,
+  :global([data-theme="dark"]) .ab-theme .when-light {
+    display: none;
+  }
+</style>

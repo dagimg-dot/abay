@@ -3,18 +3,11 @@
 // (src/styles/tokens.css) and their stored light/dark choice.
 import { Code } from "astro:components";
 import "../styles/tokens.css";
-import iconArrow from "@tabler/icons/outline/arrow-right.svg?raw";
 import iconGithub from "@tabler/icons/outline/brand-github.svg?raw";
 import iconCopy from "@tabler/icons/outline/copy.svg?raw";
 import iconCheck from "@tabler/icons/outline/check.svg?raw";
 import iconSun from "@tabler/icons/outline/sun.svg?raw";
 import iconMoon from "@tabler/icons/outline/moon.svg?raw";
-import iconRefresh from "@tabler/icons/outline/refresh.svg?raw";
-import iconBolt from "@tabler/icons/outline/bolt.svg?raw";
-import iconClock from "@tabler/icons/outline/clock-hour-4.svg?raw";
-import iconMerge from "@tabler/icons/outline/git-merge.svg?raw";
-import iconSql from "@tabler/icons/outline/sql.svg?raw";
-import iconLock from "@tabler/icons/outline/lock.svg?raw";
 
 const repo = "https://github.com/dagimg-dot/abay";
 const themes = { light: "github-light-default", dark: "github-dark-default" };
@@ -80,121 +73,123 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
     <main>
       <section class="hero wrap">
         <div class="hero-copy">
-          <h1 class="rise" style="--i: 0">Background jobs for Go, in PostgreSQL.</h1>
-          <p class="lede rise" style="--i: 1">Send a job in the same transaction as your data. Workers in any of your processes pick it up.</p>
-          <div class="ctas rise" style="--i: 2">
-            <a class="btn btn-primary" href="/start/quick-start/">Get started <span class="ic" set:html={iconArrow} /></a>
-            <a class="btn btn-ghost" href={repo}><span class="ic" set:html={iconGithub} /> GitHub</a>
+          <h1>Background jobs for Go, in PostgreSQL.</h1>
+          <p class="lede">Send a job in the same transaction as your data. Workers in any of your processes pick it up.</p>
+          <div class="ctas">
+            <a class="btn btn-primary" href="/start/quick-start/">Get started</a>
+            <a class="btn btn-ghost" href={repo}>GitHub</a>
           </div>
         </div>
-        <figure class="hero-code rise" style="--i: 1">
-          <figcaption class="code-head"><span>invoice.go</span><span class="code-tag">pgx.Tx</span></figcaption>
+        <figure class="hero-code">
+          <figcaption class="code-head">invoice.go</figcaption>
           <Code code={heroCode} lang="go" themes={themes} defaultColor={false} />
         </figure>
       </section>
 
-      <section class="lifecycle wrap reveal" aria-labelledby="lifecycle-title">
+      <section class="lifecycle wrap" aria-labelledby="lifecycle-title">
         <h2 id="lifecycle-title">How a job moves</h2>
         <p class="section-lede">Every state is a row in your database, so you can query, retry or redrive any job with SQL.</p>
         <ol class="track">
-          <li class="node node-start"><code>Send</code><span>in your transaction</span></li>
-          <li class="node"><code>created</code><span>waiting to run</span></li>
-          <li class="node node-accent"><code>active</code><span>a handler holds it</span></li>
-          <li class="node"><code>completed</code><span>handler returned nil</span></li>
+          <li><code>created</code><span>waiting to run</span></li>
+          <li><code>active</code><span>a handler holds it</span></li>
+          <li><code>completed</code><span>the handler returned nil</span></li>
         </ol>
-        <ol class="track track-fail">
-          <li class="node node-note"><span class="ic" set:html={iconRefresh} /><span>handler returned an error</span></li>
-          <li class="node"><code>retry</code><span>backoff, then active again</span></li>
-          <li class="node"><code>failed</code><span>retries spent</span></li>
-          <li class="node"><code>dead letter</code><span>copied, ready to redrive</span></li>
+        <ol class="track">
+          <li><code>active</code><span>the handler returned an error</span></li>
+          <li><code>retry</code><span>after its delay, active again</span></li>
+          <li><code>failed</code><span>no retries left; copied to the dead letter queue</span></li>
         </ol>
       </section>
 
-      <section class="features wrap reveal" aria-labelledby="features-title">
-        <h2 id="features-title">Built for work that has to happen</h2>
-        <div class="bento">
-          <article class="cell cell-wake">
-            <span class="ic ic-lg" set:html={iconBolt} />
-            <h3>Workers wake when there is work</h3>
-            <p>Polling is only the fallback. A worker wakes the moment one of these happens:</p>
-            <ul class="chips">
-              <li>a local send</li><li>NOTIFY from another process</li><li>the next job comes due</li>
-              <li>a group slot frees up</li><li>a retry or resume</li><li>a flow parent completes</li>
-            </ul>
+      <section class="features wrap" aria-labelledby="features-title">
+        <h2 id="features-title">What it does</h2>
+        <div class="rows">
+          <div class="row">
+            <div class="row-text">
+              <h3>Workers wake when there is work</h3>
+              <p>A worker fetches as soon as a job is sent in its process, a NOTIFY arrives from another process, a delayed job comes due, a group slot frees up, or a flow parent completes. Polling is the fallback.</p>
+              <a class="more" href="/run/latency/">How these were measured</a>
+            </div>
             <dl class="stats">
               <div><dt>Send in the same process</dt><dd>3 to 12 ms</dd></div>
               <div><dt>NOTIFY from another client</dt><dd>6 to 43 ms</dd></div>
               <div><dt>Flow child after its parent</dt><dd>1 to 14 ms</dd></div>
             </dl>
-            <a class="more" href="/run/latency/">How these were measured <span class="ic" set:html={iconArrow} /></a>
-          </article>
+          </div>
 
-          <article class="cell cell-sched">
-            <span class="ic ic-lg" set:html={iconClock} />
-            <h3>Schedules in the database</h3>
-            <ul class="exprs">
-              <li><code>0 7 * * 1-5</code><span>cron, 07:00 on weekdays</span></li>
-              <li><code>FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;<wbr />BYSETPOS=-1</code><span>RRULE, the last weekday of each month</span></li>
-              <li><code>ScheduleEvery(250 * time.Millisecond)</code><span>interval, down to 100 ms</span></li>
-            </ul>
-            <a class="more" href="/guides/scheduling/">Scheduling <span class="ic" set:html={iconArrow} /></a>
-          </article>
-
-          <article class="cell cell-flow">
-            <span class="ic ic-lg" set:html={iconMerge} />
-            <h3>Flows</h3>
-            <div class="dag" aria-label="Two extract jobs, then a load job that waits for both">
-              <div class="dag-in"><code>extract-a</code><code>extract-b</code></div>
-              <div class="dag-join" aria-hidden="true"></div>
-              <code class="dag-out">load</code>
+          <div class="row">
+            <div class="row-text">
+              <h3>Schedules in the database</h3>
+              <p>Cron, RRULE and interval schedules are rows, so they outlive restarts. Each occurrence is sent once across all your instances.</p>
+              <a class="more" href="/guides/scheduling/">Scheduling</a>
             </div>
-            <p>A child runs within milliseconds of its last parent completing.</p>
-            <a class="more" href="/guides/flows/">Flows <span class="ic" set:html={iconArrow} /></a>
-          </article>
+            <dl class="exprs">
+              <div><dt><code>0 7 * * 1-5</code></dt><dd>07:00 on weekdays</dd></div>
+              <div><dt><code>FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;<wbr />BYSETPOS=-1</code></dt><dd>the last weekday of each month</dd></div>
+              <div><dt><code>ScheduleEvery(ctx, q, 250*time.Millisecond, ...)</code></dt><dd>every 250 ms; intervals go down to 100 ms</dd></div>
+            </dl>
+          </div>
 
-          <article class="cell cell-sql">
-            <span class="ic ic-lg" set:html={iconSql} />
-            <h3>Enqueue from SQL</h3>
-            <p>Triggers, <code>pg_cron</code> and services in other languages create jobs with the same statements Go runs.</p>
+          <div class="row">
+            <div class="row-text">
+              <h3>Flows</h3>
+              <p>Jobs that wait for other jobs, across queues. A child runs within milliseconds of its last parent completing.</p>
+              <a class="more" href="/guides/flows/">Flows</a>
+            </div>
+            <pre class="plain" aria-label="Two extract jobs, then a load job that waits for both">extract-a ──┐
+            ├──► load
+extract-b ──┘</pre>
+          </div>
+
+          <div class="row">
+            <div class="row-text">
+              <h3>Jobs from SQL</h3>
+              <p>Triggers, <code>pg_cron</code> and services in other languages create jobs with functions installed in the schema, which apply the same rules as Go.</p>
+              <a class="more" href="/guides/sql/">SQL functions</a>
+            </div>
             <div class="mini-code"><Code code={sqlCode} lang="sql" themes={themes} defaultColor={false} /></div>
-            <a class="more" href="/guides/sql/">SQL functions <span class="ic" set:html={iconArrow} /></a>
-          </article>
+          </div>
 
-          <article class="cell cell-policy">
-            <span class="ic ic-lg" set:html={iconLock} />
-            <h3>Queue policies</h3>
-            <p>Unique indexes decide which jobs may coexist for a key, across every process.</p>
-            <ul class="chips chips-mono">
-              <li>short</li><li>singleton</li><li>stately</li><li>exclusive</li><li>key_strict_fifo</li>
-            </ul>
-            <a class="more" href="/guides/queues-and-policies/">Policies <span class="ic" set:html={iconArrow} /></a>
-          </article>
+          <div class="row">
+            <div class="row-text">
+              <h3>Queue policies</h3>
+              <p>Unique indexes decide which jobs may exist at once for a key, in every process. A send the policy refuses creates nothing.</p>
+              <a class="more" href="/guides/queues-and-policies/">Queues and policies</a>
+            </div>
+            <dl class="exprs">
+              <div><dt><code>short</code></dt><dd>at most one waiting job per key</dd></div>
+              <div><dt><code>singleton</code></dt><dd>at most one running job per key</dd></div>
+              <div><dt><code>stately</code></dt><dd>one waiting, one retrying and one running per key</dd></div>
+              <div><dt><code>exclusive</code></dt><dd>one job per key until it finishes</dd></div>
+              <div><dt><code>key_strict_fifo</code></dt><dd>one at a time per key, in order; a failure stops the key</dd></div>
+            </dl>
+          </div>
         </div>
       </section>
 
-      <section class="fixes wrap reveal" aria-labelledby="fixes-title">
+      <section class="fixes wrap" aria-labelledby="fixes-title">
         <div class="fixes-head">
-          <h2 id="fixes-title">A port of pg-boss, with its rough edges fixed</h2>
+          <h2 id="fixes-title">pg-boss, with its rough edges fixed</h2>
           <p>The design and SQL come from pg-boss 12.41.0. These are the changes that matter most in production.</p>
-          <a class="more" href="/improvements/">All improvements <span class="ic" set:html={iconArrow} /></a>
+          <a class="more" href="/improvements/">All improvements</a>
         </div>
-        <ul class="fix-list">
-          <li>
-            <h3>A job given back never runs twice</h3>
-            <p>pg-boss can reset a job another worker claimed meanwhile. abay gives back only the attempt its own fetch claimed.</p>
-          </li>
-          <li>
-            <h3>Stop always returns</h3>
-            <p>Handlers get a bounded wait, then <code>ErrHandlersRunning</code> names them. Even a frozen database cannot hold Stop.</p>
-          </li>
-          <li>
-            <h3>Settling nothing is an error</h3>
-            <p><code>Complete</code> and <code>Fail</code> return <code>ErrNotSettled</code> instead of a silent zero, so your transaction rolls back.</p>
-          </li>
-        </ul>
+        <dl class="fix-list">
+          <div>
+            <dt>A job given back never runs twice</dt>
+            <dd>pg-boss can reset a job another worker claimed meanwhile. abay gives back only the attempt its own fetch claimed.</dd>
+          </div>
+          <div>
+            <dt>Stop always returns</dt>
+            <dd>Handlers get a bounded wait, then <code>ErrHandlersRunning</code> names them. Even a frozen database cannot hold <code>Stop</code>.</dd>
+          </div>
+          <div>
+            <dt>Settling nothing is an error</dt>
+            <dd><code>Complete</code> and <code>Fail</code> return <code>ErrNotSettled</code> instead of a silent zero, so your transaction rolls back.</dd>
+          </div>
+        </dl>
       </section>
 
-      <section class="install wrap reveal" aria-labelledby="install-title">
+      <section class="install wrap" aria-labelledby="install-title">
         <h2 id="install-title">Add it to your service</h2>
         <div class="cmd">
           <code id="go-get">go get github.com/dagimg-dot/abay</code>
@@ -203,7 +198,7 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
           </button>
         </div>
         <p class="reqs">Go 1.25 or later. PostgreSQL 13 to 18, no extension. One dependency: pgx v5.</p>
-        <a class="btn btn-primary" href="/start/quick-start/">Get started <span class="ic" set:html={iconArrow} /></a>
+        <a class="btn btn-primary" href="/start/quick-start/">Get started</a>
       </section>
     </main>
 
@@ -238,23 +233,6 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
           }
         });
       });
-
-      // Sections fade in as they enter the viewport; with reduced motion they are shown at once.
-      const items = document.querySelectorAll(".reveal");
-      if (matchMedia("(prefers-reduced-motion: reduce)").matches || !("IntersectionObserver" in window)) {
-        items.forEach((el) => el.classList.add("in"));
-      } else {
-        const seen = new IntersectionObserver(
-          (entries) => entries.forEach((e) => {
-            if (e.isIntersecting) {
-              e.target.classList.add("in");
-              seen.unobserve(e.target);
-            }
-          }),
-          { threshold: 0.15 },
-        );
-        items.forEach((el) => seen.observe(el));
-      }
     </script>
   </body>
 </html>
@@ -277,7 +255,6 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
 
   .ic { display: inline-flex; line-height: 0; }
   .ic svg { width: 18px; height: 18px; stroke-width: 1.75; }
-  .ic-lg svg { width: 22px; height: 22px; color: var(--ab-accent); }
 
   [data-theme="dark"] .show-light, [data-theme="light"] .show-dark { display: none; }
 
@@ -288,7 +265,7 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
   [data-theme="dark"] .astro-code span { color: var(--shiki-dark); }
 
   /* Nav */
-  .nav { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--ab-bg) 82%, transparent); backdrop-filter: blur(12px); border-bottom: 1px solid var(--ab-border); }
+  .nav { position: sticky; top: 0; z-index: 10; background: var(--ab-bg); border-bottom: 1px solid var(--ab-border); }
   .nav-row { height: 64px; display: flex; align-items: center; justify-content: space-between; }
   .brand { font-weight: 600; font-size: 20px; letter-spacing: -0.03em; text-decoration: none; }
   .nav-links { display: flex; align-items: center; gap: 6px; }
@@ -297,8 +274,7 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
   .icon-link { display: inline-flex; border: 0; background: none; cursor: pointer; }
 
   /* Buttons */
-  .btn { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 18px; border-radius: 10px; font-size: 15px; font-weight: 500; text-decoration: none; white-space: nowrap; transition: background 0.2s, border-color 0.2s, transform 0.1s; }
-  .btn:active { transform: translateY(1px); }
+  .btn { display: inline-flex; align-items: center; gap: 8px; height: 42px; padding: 0 18px; border-radius: 10px; font-size: 15px; font-weight: 500; text-decoration: none; white-space: nowrap; transition: background 0.2s, border-color 0.2s, transform 0.1s; }
   .btn-primary { background: var(--ab-accent); color: var(--ab-on-accent); }
   .btn-primary:hover { background: var(--ab-accent-hover); }
   .btn-ghost { border: 1px solid var(--ab-border-strong); color: var(--ab-text); background: var(--ab-surface); }
@@ -306,72 +282,51 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
   .btn:focus-visible, .nav a:focus-visible, .icon-link:focus-visible, .copy:focus-visible, .more:focus-visible { outline: 2px solid var(--ab-accent); outline-offset: 2px; }
 
   /* Hero: copy left, real code right */
-  .hero { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 7fr); gap: 56px; align-items: center; padding-top: 72px; padding-bottom: 96px; }
+  .hero { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 7fr); gap: 56px; align-items: center; padding-top: 80px; padding-bottom: 96px; }
   .hero h1 { font-size: clamp(2.4rem, 3.9vw, 3.35rem); line-height: 1.05; font-weight: 600; letter-spacing: -0.035em; }
   .lede { font-size: 18px; color: var(--ab-muted); max-width: 34ch; margin: 20px 0 32px; }
   .ctas { display: flex; gap: 12px; flex-wrap: wrap; }
-  .hero-code { margin: 0; border: 1px solid var(--ab-border); border-radius: 14px; overflow: hidden; background: var(--ab-code-bg); box-shadow: var(--ab-shadow); }
-  .code-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--ab-border); font-family: var(--ab-mono); font-size: 12px; color: var(--ab-subtle); background: var(--ab-surface); }
-  .code-tag { color: var(--ab-accent-text); background: var(--ab-accent-soft); padding: 2px 8px; border-radius: 999px; }
+  .hero-code { margin: 0; border: 1px solid var(--ab-border); border-radius: 10px; overflow: hidden; background: var(--ab-code-bg); }
+  .code-head { padding: 9px 16px; border-bottom: 1px solid var(--ab-border); font-size: 13px; color: var(--ab-subtle); }
 
-  section h2 { font-size: clamp(1.75rem, 3vw, 2.25rem); font-weight: 600; line-height: 1.15; }
+  section h2 { font-size: clamp(1.6rem, 2.6vw, 2rem); font-weight: 600; line-height: 1.15; }
   .section-lede { color: var(--ab-muted); max-width: 60ch; margin: 12px 0 0; }
 
-  /* Lifecycle */
-  .lifecycle { padding-top: 24px; padding-bottom: 96px; }
-  .track { list-style: none; padding: 0; margin: 40px 0 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; }
-  .track-fail { margin-top: 16px; }
-  .node { position: relative; display: flex; flex-direction: column; gap: 4px; padding: 16px 18px; margin-right: 28px; border: 1px solid var(--ab-border); border-radius: 14px; background: var(--ab-surface); }
-  .node code { font-size: 15px; font-weight: 500; color: var(--ab-text); }
-  .node span { font-size: 13px; color: var(--ab-subtle); }
-  .node:not(:last-child)::after { content: ""; position: absolute; top: 50%; right: -29px; width: 28px; height: 1px; background: var(--ab-border-strong); transform-origin: left; }
-  .node:not(:last-child)::before { content: ""; position: absolute; top: calc(50% - 3px); right: -29px; width: 6px; height: 6px; border-top: 1px solid var(--ab-border-strong); border-right: 1px solid var(--ab-border-strong); transform: rotate(45deg); }
-  .node:last-child { margin-right: 0; }
-  .node-start code { color: var(--ab-accent-text); }
-  .node-accent { border-color: var(--ab-accent); background: var(--ab-accent-soft); }
-  .node-accent code { color: var(--ab-accent-text); }
-  .node-note { border-style: dashed; background: transparent; flex-direction: row; align-items: center; gap: 10px; }
-  .node-note .ic { color: var(--ab-subtle); }
+  /* Lifecycle: two rows of states, read left to right. */
+  .lifecycle { padding-top: 72px; padding-bottom: 72px; border-top: 1px solid var(--ab-border); }
+  .track { list-style: none; padding: 0; margin: 32px 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .track + .track { margin-top: 20px; }
+  .track li { display: flex; flex-direction: column; gap: 2px; position: relative; padding-right: 40px; }
+  .track li:not(:last-child)::after { content: "→"; position: absolute; right: 14px; top: 0; color: var(--ab-subtle); }
+  .track code { font-size: 15px; font-weight: 500; color: var(--ab-text); }
+  .track span { font-size: 14px; color: var(--ab-subtle); }
 
-  /* Bento */
-  .features { padding-bottom: 96px; }
-  .bento { margin-top: 40px; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 16px; }
-  .cell { display: flex; flex-direction: column; gap: 12px; padding: 28px; border: 1px solid var(--ab-border); border-radius: 14px; background: var(--ab-surface); }
-  .cell h3 { font-size: 19px; font-weight: 600; }
-  .cell p { margin: 0; color: var(--ab-muted); font-size: 15px; }
-  .cell-wake { grid-column: span 4; background: var(--ab-accent-soft); border-color: color-mix(in srgb, var(--ab-accent) 30%, var(--ab-border)); }
-  .cell-wake h3 { font-size: 24px; }
-  .cell-sched { grid-column: span 2; }
-  .cell-flow, .cell-sql, .cell-policy { grid-column: span 2; }
-  .more { margin-top: auto; padding-top: 8px; display: inline-flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 500; color: var(--ab-accent-text); text-decoration: none; width: fit-content; }
-  .more .ic { transition: transform 0.2s; }
-  .more:hover .ic { transform: translateX(3px); }
-  .chips { list-style: none; padding: 0; margin: 4px 0 0; display: flex; flex-wrap: wrap; gap: 8px; }
-  .chips li { font-size: 13px; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--ab-border-strong); background: var(--ab-surface); color: var(--ab-text); }
-  .chips-mono li { font-family: var(--ab-mono); font-size: 12px; }
-  .exprs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
-  .exprs li { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 10px; background: var(--ab-surface-2); }
-  .exprs code { font-size: 12px; overflow-wrap: anywhere; }
-  .exprs span { font-size: 12px; color: var(--ab-subtle); }
-  .dag { display: grid; grid-template-columns: auto 28px auto; align-items: center; justify-content: start; margin: 4px 0; }
-  .dag code, .dag-out { font-size: 12px; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--ab-border-strong); background: var(--ab-surface-2); }
-  .dag-in { display: flex; flex-direction: column; gap: 10px; }
-  .dag-join { height: 46px; border: 1px solid var(--ab-border-strong); border-left: 0; border-radius: 0 10px 10px 0; margin-right: 10px; position: relative; }
-  .dag-join::after { content: ""; position: absolute; top: 50%; right: -11px; width: 10px; height: 1px; background: var(--ab-border-strong); }
-  .dag-out { border-color: var(--ab-accent); color: var(--ab-accent-text); background: var(--ab-accent-soft); }
-  .stats { margin: 12px 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; padding-top: 20px; border-top: 1px solid color-mix(in srgb, var(--ab-accent) 25%, transparent); }
+  /* Features: rows separated by rules, the text on the left and the evidence on the right. */
+  .features { padding-top: 72px; padding-bottom: 72px; border-top: 1px solid var(--ab-border); }
+  .rows { margin-top: 16px; }
+  .row { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 56px; padding: 36px 0; border-bottom: 1px solid var(--ab-border); }
+  .row:last-child { border-bottom: 0; }
+  .row h3 { font-size: 18px; font-weight: 600; }
+  .row p { margin: 8px 0 0; color: var(--ab-muted); font-size: 15px; max-width: 52ch; }
+  .row p code { font-size: 0.86em; }
+  .more { display: inline-block; margin-top: 12px; font-size: 14px; font-weight: 500; color: var(--ab-accent-text); text-decoration: none; }
+  .more:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .stats { margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; align-content: start; }
   .stats dt { font-size: 13px; color: var(--ab-muted); }
-  .stats dd { margin: 4px 0 0; font-size: 26px; font-weight: 600; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; color: var(--ab-text); }
-  .mini-code { border: 1px solid var(--ab-border); border-radius: 10px; overflow: hidden; }
-  .mini-code .astro-code { padding: 12px 14px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .stats dd { margin: 4px 0 0; font-size: 24px; font-weight: 600; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; color: var(--ab-text); }
+  .exprs { margin: 0; display: flex; flex-direction: column; gap: 14px; }
+  .exprs dt code { font-size: 13px; overflow-wrap: anywhere; color: var(--ab-text); }
+  .exprs dd { margin: 2px 0 0; font-size: 13px; color: var(--ab-subtle); }
+  .plain { margin: 0; font-family: var(--ab-mono); font-size: 14px; line-height: 1.5; color: var(--ab-text); }
+  .mini-code { border: 1px solid var(--ab-border); border-radius: 10px; overflow: hidden; align-self: start; }
+  .mini-code .astro-code { padding: 12px 14px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
   /* pg-boss fixes */
-  .fixes { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 64px; padding-bottom: 96px; }
-  .fixes-head p { color: var(--ab-muted); margin: 16px 0 20px; max-width: 40ch; }
-  .fix-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 32px; }
-  .fix-list li { padding-left: 20px; border-left: 2px solid var(--ab-accent); }
-  .fix-list h3 { font-size: 20px; font-weight: 600; }
-  .fix-list p { margin: 6px 0 0; color: var(--ab-muted); max-width: 60ch; }
+  .fixes { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 64px; padding-top: 72px; padding-bottom: 96px; border-top: 1px solid var(--ab-border); }
+  .fixes-head p { color: var(--ab-muted); margin: 16px 0 0; max-width: 40ch; }
+  .fix-list { margin: 0; display: flex; flex-direction: column; gap: 28px; }
+  .fix-list dt { font-size: 18px; font-weight: 600; }
+  .fix-list dd { margin: 6px 0 0; color: var(--ab-muted); max-width: 60ch; }
 
   /* Install */
   .install { display: flex; flex-direction: column; align-items: center; text-align: center; padding-top: 72px; padding-bottom: 96px; border-top: 1px solid var(--ab-border); }
@@ -391,28 +346,13 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
   .foot a { color: var(--ab-muted); }
   .foot-links { display: flex; gap: 20px; }
 
-  /* Motion: the hero rises in order, sections fade in once, the lifecycle arrows draw in sequence. */
-  @media (prefers-reduced-motion: no-preference) {
-    .rise { animation: rise 0.7s cubic-bezier(0.16, 1, 0.3, 1) both; animation-delay: calc(var(--i) * 90ms); }
-    .reveal { opacity: 0; transform: translateY(16px); transition: opacity 0.7s cubic-bezier(0.16, 1, 0.3, 1), transform 0.7s cubic-bezier(0.16, 1, 0.3, 1); }
-    .reveal.in { opacity: 1; transform: none; }
-    .lifecycle .node::after { transform: scaleX(0); transition: transform 0.4s ease-out; }
-    .lifecycle.in .node::after { transform: scaleX(1); }
-    .lifecycle.in .node:nth-child(2)::after { transition-delay: 0.15s; }
-    .lifecycle.in .node:nth-child(3)::after { transition-delay: 0.3s; }
-  }
-  @keyframes rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
-
   /* Below 900px every multi-column layout becomes one column. */
   @media (max-width: 900px) {
     .hero { grid-template-columns: minmax(0, 1fr); gap: 40px; padding-top: 48px; padding-bottom: 72px; }
-    .track { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-    .node { padding: 14px; }
-    .node { margin-right: 0; }
-    .node:not(:last-child)::after, .node:not(:last-child)::before { display: none; }
-    .bento { grid-template-columns: minmax(0, 1fr); }
-    .stats { grid-template-columns: minmax(0, 1fr); }
-    .cell-wake, .cell-sched, .cell-flow, .cell-sql, .cell-policy { grid-column: auto; }
+    .track { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+    .track li::after { display: none; }
+    .row { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+    .stats { grid-template-columns: minmax(0, 1fr); gap: 14px; }
     .fixes { grid-template-columns: minmax(0, 1fr); gap: 32px; }
     .foot-row { flex-direction: column; }
   }
@@ -423,6 +363,5 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
     .wrap { padding-left: 16px; padding-right: 16px; }
     .nav-links { gap: 0; }
     .nav-links a, .icon-link { padding: 8px 7px; }
-    .cell { padding: 22px; }
   }
 </style>

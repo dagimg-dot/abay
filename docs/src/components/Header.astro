@@ -1,0 +1,88 @@
+---
+// The docs header: the same links as the landing page's, then search, GitHub and the theme toggle.
+import Search from "virtual:starlight/components/Search";
+import SiteTitle from "virtual:starlight/components/SiteTitle";
+import ThemeSelect from "virtual:starlight/components/ThemeSelect";
+import iconGithub from "@tabler/icons/outline/brand-github.svg?raw";
+
+const repo = "https://github.com/dagimg-dot/abay";
+const path = Astro.url.pathname;
+const links = [
+  { href: "/start/quick-start/", label: "Quick start" },
+  { href: "/vs-river/", label: "vs River" },
+  { href: "/improvements/", label: "vs pg-boss" },
+];
+---
+
+<div class="ab-header">
+  <div class="ab-title"><SiteTitle /></div>
+  <nav class="ab-links" aria-label="Main">
+    {links.map((l) => <a href={l.href} aria-current={path === l.href ? "page" : undefined}>{l.label}</a>)}
+  </nav>
+  <div class="ab-tools">
+    <Search />
+    <a class="ab-icon md-only" href={repo} aria-label="abay on GitHub" set:html={iconGithub} />
+    <div class="md-only"><ThemeSelect /></div>
+  </div>
+</div>
+
+<style>
+  .ab-header {
+    display: flex;
+    align-items: center;
+    gap: 1.5rem;
+    height: 100%;
+  }
+  .ab-title {
+    min-width: 0;
+    overflow: clip;
+  }
+  .ab-links {
+    display: none;
+    gap: 0.25rem;
+  }
+  .ab-links a {
+    font-size: 0.875rem;
+    color: var(--sl-color-gray-3);
+    text-decoration: none;
+    padding: 0.4rem 0.6rem;
+    border-radius: 8px;
+  }
+  .ab-links a:hover,
+  .ab-links a[aria-current="page"] {
+    color: var(--sl-color-white);
+  }
+  .ab-tools {
+    margin-inline-start: auto;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .ab-icon {
+    display: inline-flex;
+    padding: 0.45rem;
+    border-radius: 8px;
+    color: var(--sl-color-gray-3);
+  }
+  .ab-icon:hover {
+    color: var(--sl-color-white);
+  }
+  .ab-icon :global(svg) {
+    width: 1.125rem;
+    height: 1.125rem;
+    stroke-width: 1.75;
+  }
+  .md-only {
+    display: none;
+  }
+  @media (min-width: 50rem) {
+    .md-only {
+      display: inline-flex;
+    }
+  }
+  @media (min-width: 64rem) {
+    .ab-links {
+      display: flex;
+    }
+  }
+</style>
