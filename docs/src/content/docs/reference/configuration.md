@@ -79,4 +79,4 @@ Exactly one of `ConnString` and `Pool` must be set. Every other field is optiona
 | `OnError` | `func(error)` | nil | Receives errors from background work as `*abay.OpError`. Errors from method calls are returned instead. |
 | `OnWarning` | `func(Warning)` | nil | Receives warnings (`abay.Warning`). |
 
-A panic in `OnError` or `OnWarning` is recovered. Worker settings (`BatchSize`, `LocalConcurrency`, `PollingInterval`, `NotifyPollingInterval`, `HeartbeatRefresh`, priority bounds, group limits) are in `WorkOptions`, and queue settings in `QueueOptions`; see the package documentation.
+A panic in `OnError` or `OnWarning` is recovered. Worker settings (`BatchSize`, `LocalConcurrency`, `PollingInterval`, `NotifyPollingInterval`, `HeartbeatRefresh`, priority bounds, group limits) are in [`WorkOptions`](https://pkg.go.dev/github.com/dagimg-dot/abay#WorkOptions), queue settings in [`QueueOptions`](https://pkg.go.dev/github.com/dagimg-dot/abay#QueueOptions), job settings in [`SendOptions`](https://pkg.go.dev/github.com/dagimg-dot/abay#SendOptions), and schedule settings in [`ScheduleOptions`](https://pkg.go.dev/github.com/dagimg-dot/abay#ScheduleOptions).

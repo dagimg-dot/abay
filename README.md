@@ -12,6 +12,10 @@ go get github.com/dagimg-dot/abay
 ```
 
 ```go
+type welcome struct {
+	Email string `json:"email"`
+}
+
 abayClient, err := abay.New(abay.Config{ConnString: os.Getenv("DATABASE_URL")})
 if err != nil {
 	return err

@@ -57,6 +57,15 @@ wrote report.csv after 2 extracts
 
 ## What happens
 
+```text
+extract-a ──┐
+            ├──► load      load is blocked until both extracts have completed
+extract-b ──┘
+
+extract-b fails, is retried and completes  ──►  load runs
+extract-b fails for good or is cancelled   ──►  load stays blocked
+```
+
 1. `Flow` creates all three jobs in one transaction. `load` has parents, so it starts **blocked**: no worker can fetch it yet.
 2. `GetDependencies` shows the two jobs `load` waits for.
 3. The `extract` worker takes `extract-a` and `extract-b` and completes them.
