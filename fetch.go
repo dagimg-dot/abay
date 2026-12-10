@@ -300,8 +300,10 @@ const fetchReleaseTimeout = 5 * time.Second
 
 // release gives back, on the runtime's pool, the jobs a fetch claimed and committed but cannot
 // return because a statement after the claim failed, so they do not sit active until they expire.
-// Jobs in given went back already. It runs apart from the fetch's context, which may be what ended
-// the fetch, and a failure goes to OnError: the jobs then expire as before. abay addition.
+// Jobs in given went back already. As the fetch's own give-back does, it then sends the queue's
+// NOTIFY and wakes this process's workers, since a restore sends no NOTIFY of its own. It runs
+// apart from the fetch's context, which may be what ended the fetch, and a failure goes to OnError:
+// the jobs then expire as before. abay addition.
 func (c *Client) release(rt *runtime, q *Queue, jobs []*Job, given map[string]bool) {
 	rest := slices.DeleteFunc(slices.Clone(jobs), func(j *Job) bool { return given[j.ID] })
 	if len(rest) == 0 {
@@ -309,9 +311,19 @@ func (c *Client) release(rt *runtime, q *Queue, jobs []*Job, given map[string]bo
 	}
 	ctx, cancel := context.WithTimeout(rt.ctx, fetchReleaseTimeout)
 	defer cancel()
-	if _, err := c.giveBack(ctx, rt.pool, false, q, rest); err != nil {
+	back, err := c.giveBack(ctx, rt.pool, false, q, rest)
+	if err != nil {
 		c.reportError(opError("fetch: give back after a failed fetch", q.Name, err))
 	}
+	if len(back)+len(given) == 0 {
+		return
+	}
+	if q.Notify {
+		if _, err := rt.pool.Exec(ctx, plans.NotifyQueue(c.cfg.schema), q.Name); err != nil {
+			c.reportError(opError("fetch: notify", q.Name, err))
+		}
+	}
+	c.workers.wakeQueue(q.Name)
 }
 
 // claim runs one fetch statement.

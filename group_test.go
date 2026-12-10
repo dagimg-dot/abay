@@ -302,6 +302,42 @@ func TestGroupConcurrencyFailedCountGivesBack(t *testing.T) {
 	}
 }
 
+// The jobs a failed fetch gives back are announced as a give-back is: the queue's NOTIFY wakes a
+// worker in another process that would otherwise wait out its 30s polling interval.
+func TestGroupConcurrencyReleaseNotifies(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t)
+	cfg.ListenNotify = nil // on
+	worker := startClient(t, cfg)
+	mustCreate(t, worker, "q", QueueOptions{Notify: true})
+	waitListening(t, worker)
+	done := make(chan string, 2)
+	mustWorkJob(t, worker, "q", func(_ context.Context, j *Job) error {
+		done <- j.ID
+		return nil
+	}, WorkOptions{PollingInterval: 30 * time.Second})
+	time.Sleep(300 * time.Millisecond) // the worker's first fetch finds nothing; it then waits
+
+	fcfg := cfg
+	fcfg.ListenNotify = Ptr(false)
+	fetcher := startClient(t, fcfg)
+	// Inserted without a NOTIFY, so only the release can wake the worker.
+	execSQL(t, fetcher, `INSERT INTO `+fetcher.Schema()+`.job (name, group_id) SELECT 'q', 'g' FROM generate_series(1, 2)`)
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	fetcher.workers.hooks.afterClaim = func(string, int, []*Job) { cancel() }
+	if _, err := fetcher.Fetch(ctx, "q", FetchOptions{BatchSize: 2, GroupConcurrency: &GroupLimit{Default: 2}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Fetch: %v, want context.Canceled", err)
+	}
+	for range 2 {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the released jobs did not wake the other process's worker")
+		}
+	}
+}
+
 // A job settled by id between the claim and the give-back stays settled: the give-back only takes
 // back jobs that are still active, and the fetch does not return them.
 func TestGroupConcurrencyGiveBackSkipsSettledJobs(t *testing.T) {
