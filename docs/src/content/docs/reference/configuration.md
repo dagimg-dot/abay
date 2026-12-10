@@ -1,5 +1,6 @@
 ---
 title: "Configuration"
+description: "Every field of Config, with its type, default and meaning."
 ---
 
 Exactly one of `ConnString` and `Pool` must be set. Every other field is optional, and its zero value selects the default. A field set out of range makes `New` fail with an error wrapping `ErrInvalidConfig`.

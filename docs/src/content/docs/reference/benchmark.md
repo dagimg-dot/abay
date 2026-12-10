@@ -1,5 +1,6 @@
 ---
 title: "Benchmark"
+description: "Throughput and latency of the main paths, measured against a real database."
 ---
 
 `bench_test.go` measures the main paths against a real database. Each run starts a client with default settings (and a pool of up to 32 connections) on a new schema and an empty queue, either in the shared job table or with its own partition, and handlers do nothing. Figures are jobs per second of measured time, measured on this machine in one run of `go test -run '^$' -bench . -benchtime 3s .`:

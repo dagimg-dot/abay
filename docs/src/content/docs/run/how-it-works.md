@@ -1,5 +1,6 @@
 ---
 title: "How it works"
+description: "The finer rules behind each feature: policies, fetching, wake-ups, settling, flows, schedules, the SQL functions and table upkeep."
 tableOfContents:
   maxHeadingLevel: 2
 ---

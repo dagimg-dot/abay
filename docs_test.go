@@ -318,3 +318,49 @@ func TestDocsSQLTrigger(t *testing.T) {
 		t.Errorf("guides/sql.md does not show enqueueOrderSQL from example_sql_test.go in a sql block")
 	}
 }
+
+// The API page lists every exported function and every exported method of Client and TypedQueue,
+// each with the signature its declaration has, so the page an agent reads cannot drift from the code.
+func TestDocsAPIPage(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	declared := map[string]bool{}
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			sig, _, ok := strings.Cut(line, " {")
+			if !ok || !apiDecl.MatchString(sig) {
+				continue
+			}
+			declared[sig] = true
+		}
+	}
+	listed := map[string]bool{}
+	for _, line := range strings.Split(docsPage(t, "reference/api.md"), "\n") {
+		if strings.HasPrefix(line, "func ") {
+			listed[line] = true
+		}
+	}
+	for sig := range listed {
+		if !declared[sig] {
+			t.Errorf("reference/api.md lists %q, which no declaration matches", sig)
+		}
+	}
+	for sig := range declared {
+		if !listed[sig] {
+			t.Errorf("reference/api.md does not list %q", sig)
+		}
+	}
+}
+
+// apiDecl matches the declaration line of an exported function, or of an exported method of Client
+// or TypedQueue.
+var apiDecl = regexp.MustCompile(`^func ((\(c \*Client\)|\(q \*TypedQueue\[T\]\)) )?[A-Z]\w*(\[[^\]]*\])?\(`)

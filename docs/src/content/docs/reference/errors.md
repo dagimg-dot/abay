@@ -1,5 +1,6 @@
 ---
 title: "Errors and warnings"
+description: "Every error sentinel and warning type abay returns or emits, with what to do about each."
 ---
 
 ## Errors

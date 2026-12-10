@@ -1,5 +1,6 @@
 ---
 title: "How it compares"
+description: "How abay compares with River and the other job queues for Go, and when to pick which."
 ---
 
 [River](https://github.com/riverqueue/river) is the default choice for background jobs in Go on PostgreSQL. It is mature, has a web UI, a larger community and active maintainers, and its open-source edition covers what most applications need. If you have no specific reason to pick abay, pick River. [abay and River](/vs-river/) compares the two feature by feature.

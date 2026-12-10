@@ -2,7 +2,7 @@
 import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
 
-const repo = "https://github.com/dagimg-dot/abay";
+import { repo, sections } from "./src/docs-nav.mjs";
 
 export default defineConfig({
   site: "https://abay-go.netlify.app",
@@ -13,9 +13,11 @@ export default defineConfig({
       social: [{ icon: "github", label: "GitHub", href: repo }],
       customCss: ["./src/styles/tokens.css", "./src/styles/custom.css"],
       favicon: "/favicon.svg",
+      routeMiddleware: "./src/route-data.ts",
       components: {
         Header: "./src/components/Header.astro",
         ThemeSelect: "./src/components/ThemeSelect.astro",
+        PageTitle: "./src/components/PageTitle.astro",
         TableOfContents: "./src/components/TableOfContents.astro",
       },
       expressiveCode: {
@@ -33,41 +35,11 @@ export default defineConfig({
       lastUpdated: true,
       editLink: { baseUrl: `${repo}/edit/main/docs/` },
       sidebar: [
+        ...sections.slice(0, -1),
         {
-          label: "Start here",
-          items: ["start/introduction", "start/quick-start", "start/how-it-compares", "vs-river", "improvements", "start/status"],
-        },
-        {
-          label: "Guides",
+          ...sections.at(-1),
           items: [
-            "guides/sending",
-            "guides/workers",
-            "guides/typed-queues",
-            "guides/retries",
-            "guides/queues-and-policies",
-            "guides/redrive",
-            "guides/manual-fetch",
-            "guides/group-concurrency",
-            "guides/scheduling",
-            "guides/pubsub",
-            "guides/update-and-upsert",
-            "guides/flows",
-            "guides/sql",
-            "guides/testing",
-          ],
-        },
-        {
-          label: "Running in production",
-          items: ["run/delivery-guarantees", "run/latency", "run/operations", "run/how-it-works"],
-        },
-        {
-          label: "Reference",
-          items: [
-            "reference/configuration",
-            "reference/errors",
-            "reference/benchmark",
-            "reference/development",
-            "reference/credits",
+            ...sections.at(-1).items,
             { label: "Design notes", link: `${repo}/blob/main/docs/DESIGN.md`, attrs: { target: "_blank" } },
           ],
         },
