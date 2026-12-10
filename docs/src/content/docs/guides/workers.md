@@ -2,7 +2,66 @@
 title: "Workers"
 ---
 
-Run your code on the jobs of a queue: `Work` starts workers that fetch jobs and pass them to your handler. Returning `nil` completes the jobs; returning an error fails them, and they are [retried](/guides/retries/) if they have retries left.
+Run your code on the jobs of a queue: `WorkJob` starts workers that fetch jobs and pass each one to your handler. Returning `nil` completes the job; returning an error fails it, and it is [retried](/guides/retries/) if it has retries left.
+
+<!-- example: example_work_test.go workjob -->
+```go
+// One handler call per job; up to 4 run at once in this process.
+_, err = abayClient.WorkJob(ctx, "invoice.render", func(ctx context.Context, job *abay.Job) error {
+	var inv invoice
+	if err := job.Unmarshal(&inv); err != nil {
+		return err // fails the job; it is retried if it has retries left
+	}
+	// Render the PDF, then store where it is on the completed job.
+	return abay.SetOutput(ctx, map[string]string{"pdf": fmt.Sprintf("invoices/%d.pdf", inv.Number)})
+}, abay.WorkOptions{LocalConcurrency: 4})
+if err != nil {
+	log.Fatal(err)
+}
+
+id, err := abayClient.Send(ctx, "invoice.render", invoice{Number: 1001}, abay.SendOptions{})
+if err != nil {
+	log.Fatal(err)
+}
+
+// Once a worker has run it:
+job, err := abayClient.GetJob(ctx, "invoice.render", id, abay.GetJobOptions{})
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(job.State, string(job.Output))
+```
+
+Output:
+
+<!-- output: example_work_test.go ExampleClient_WorkJob -->
+```text
+completed {"pdf": "invoices/1001.pdf"}
+```
+
+## What happens
+
+1. `WorkJob` starts 4 workers on `invoice.render` (`LocalConcurrency: 4`). Each fetches one job at a time and passes it to the handler.
+2. `Send` creates the job, and the idle workers in this process wake up at once.
+3. The handler decodes the payload with `job.Unmarshal`, renders the invoice and returns `abay.SetOutput(...)`, which is `nil`, so the job is completed with that output.
+4. An idle worker waits to be woken, or fetches again after its `PollingInterval` (2 s by default).
+5. `GetJob` reads the completed job and its output.
+
+- `SetOutput` stores a JSON object as it is, and any other value as `{"value": ...}`. A handler error is stored as the output of a failed job. Read either in `Job.Output`.
+- To get payloads already decoded into a Go type, and to have the compiler check what you send, use a [typed queue](/guides/typed-queues/).
+
+## Good to know
+
+- **Concurrency.** Each worker handles one job (or one batch) at a time, so at most `LocalConcurrency` handlers of one `WorkJob` or `Work` call run at once in this process. Every process that calls it adds its own workers, and each job goes to one of them.
+- **Panics.** A panic in the handler is recovered and fails the job with a `*abay.PanicError`.
+- **Handler timeout.** The handler's context ends when the job has run longer than its `ExpireIn` (15 minutes by default). The job is failed, and `context.Cause(ctx)` is `abay.ErrHandlerTimeout`. Return when the context is done: the worker fetches nothing until the handler returns.
+- **Safe to repeat.** A job may run more than once, for example after a timeout or a crash, so make handlers safe to repeat.
+- **Heartbeats.** With `Heartbeat` set on the queue or job (at least 10 seconds), the worker reports that its jobs are alive, so the jobs of a dead worker fail sooner than `ExpireIn`.
+- **Stopping workers.** `OffWork(ctx, queueOrID)` stops the workers of one queue or of one `WorkJob` or `Work` call and waits until their last job is settled. `Stop` stops all of them.
+
+## Batches (`Work`)
+
+`Work` passes up to `BatchSize` jobs to one handler call. **Returning an error fails every job of the batch**, and returning `nil` completes them all. Use `Work` when the handler really processes the jobs together, for example in one bulk insert; otherwise use `WorkJob` with `LocalConcurrency`.
 
 <!-- example: example_work_test.go work -->
 ```go
@@ -44,43 +103,9 @@ inserted 25
 resized 25 images, 325 KB
 ```
 
-## What happens
-
 1. `Work` starts 2 workers on `thumbnails` (`LocalConcurrency: 2`). Each fetches up to 10 jobs at a time (`BatchSize: 10`) and passes them to the handler in one call.
 2. `Insert` sends the 25 jobs in one statement, and the idle workers in this process wake up at once.
-3. Each handler call decodes every job's payload with `job.Unmarshal` and resizes the image. It returns `nil`, so every job of its batch is completed. An error would fail every job of the batch.
-4. The jobs arrive in batches of at most 10. A worker whose batch was full fetches again at once. An idle worker waits to be woken, or fetches again after its `PollingInterval` (2 s by default).
-5. Once all 25 are resized, the example prints their count and total size.
-
-## Good to know
-
-- **Concurrency.** Each worker handles one batch at a time, so at most `LocalConcurrency` handlers of one `Work` call run at once in this process. Every process that calls `Work` adds its own workers, and each job goes to one of them.
-- **Panics.** A panic in the handler is recovered and fails the batch with a `*abay.PanicError`.
-- **Handler timeout.** The handler's context ends when the batch has run longer than the largest `ExpireIn` of its jobs (15 minutes by default). The jobs are failed, and `context.Cause(ctx)` is `abay.ErrHandlerTimeout`. Return when the context is done: the worker fetches nothing until the handler returns.
-- **Safe to repeat.** A job may run more than once, for example after a timeout or a crash, so make handlers safe to repeat.
-- **Heartbeats.** With `Heartbeat` set on the queue or job (at least 10 seconds), the worker reports that its jobs are alive, so the jobs of a dead worker fail sooner than `ExpireIn`.
-- **Stopping workers.** `OffWork(ctx, queueOrID)` stops the workers of one queue or of one `Work` call and waits until their last batch is settled. `Stop` stops all of them.
-
-## One job at a time
-
-`WorkJob` takes a handler for a single job (`BatchSize` 0 or 1). `abay.SetOutput` stores a result on the job when the handler returns `nil`:
-
-<!-- example: example_work_test.go workjob -->
-```go
-_, err = abayClient.WorkJob(ctx, "invoice.render", func(ctx context.Context, job *abay.Job) error {
-	var inv invoice
-	if err := job.Unmarshal(&inv); err != nil {
-		return err
-	}
-	// Render the PDF, then store where it is on the completed job.
-	return abay.SetOutput(ctx, map[string]string{"pdf": fmt.Sprintf("invoices/%d.pdf", inv.Number)})
-}, abay.WorkOptions{})
-if err != nil {
-	log.Fatal(err)
-}
-```
-
-- `SetOutput` stores a JSON object as it is, and any other value as `{"value": ...}`. A handler error is stored as the output of a failed job. Read either in `Job.Output`.
-- To get payloads already decoded into a Go type, and to have the compiler check what you send, use a [typed queue](/guides/typed-queues/).
+3. The jobs arrive in batches of at most 10. A worker whose batch was full fetches again at once.
+4. A batch's handler context ends when the batch has run longer than the largest `ExpireIn` of its jobs.
 
 How workers fetch, wake up and settle jobs, and the finer rules: [How it works: workers](/run/how-it-works/#workers).

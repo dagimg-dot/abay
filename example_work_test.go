@@ -247,30 +247,35 @@ func ExampleClient_WorkJob() {
 	}
 
 	// docs:begin workjob
+	// One handler call per job; up to 4 run at once in this process.
 	_, err = abayClient.WorkJob(ctx, "invoice.render", func(ctx context.Context, job *abay.Job) error {
 		var inv invoice
 		if err := job.Unmarshal(&inv); err != nil {
-			return err
+			return err // fails the job; it is retried if it has retries left
 		}
 		// Render the PDF, then store where it is on the completed job.
 		return abay.SetOutput(ctx, map[string]string{"pdf": fmt.Sprintf("invoices/%d.pdf", inv.Number)})
-	}, abay.WorkOptions{})
+	}, abay.WorkOptions{LocalConcurrency: 4})
 	if err != nil {
 		log.Fatal(err)
 	}
-	// docs:end workjob
 
 	id, err := abayClient.Send(ctx, "invoice.render", invoice{Number: 1001}, abay.SendOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
+	// docs:end workjob
 	waitForJobs(url, schema, "invoice.render", "completed", 1)
 
+	// docs:begin workjob
+
+	// Once a worker has run it:
 	job, err := abayClient.GetJob(ctx, "invoice.render", id, abay.GetJobOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println(job.State, string(job.Output))
+	// docs:end workjob
 
 	// Output:
 	// completed {"pdf": "invoices/1001.pdf"}
