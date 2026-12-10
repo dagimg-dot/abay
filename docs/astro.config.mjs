@@ -40,6 +40,7 @@ export default defineConfig({
             "guides/update-and-upsert",
             "guides/flows",
             "guides/sql",
+            "guides/testing",
           ],
         },
         {
