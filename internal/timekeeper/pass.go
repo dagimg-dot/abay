@@ -2,8 +2,6 @@ package timekeeper
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -624,7 +622,7 @@ func (tk *Timekeeper) sendChunk(ctx context.Context, table string, unsorted []pl
 			Through: timestamp(pl.send.Through),
 		})
 		for _, j := range pl.send.Jobs {
-			id := newUUID()
+			id := plans.NewID()
 			job := pl.e.job
 			job.ID, job.Name, job.ScheduleKey, job.Occurrence, job.NextSlot = id, x.name, x.key, timestamp(j.Occurrence), pl.e.nextSlot
 			jobs = append(jobs, job)
@@ -861,7 +859,7 @@ func (tk *Timekeeper) sendNextSlot(ctx context.Context, e *entry) (string, error
 	if err := tk.db.QueryRow(ctx, plans.GetTime(tk.schema)).Scan(&nowMs); err != nil {
 		return "", err
 	}
-	after := strconv.Itoa(debounceStartAfter(period, int64(nowMs)))
+	after := strconv.Itoa(plans.DebounceStartAfter(period, int64(nowMs)))
 	rec.StartAfter = &after
 	rec.SingletonOffset = &period
 	id, err = insert(rec)
@@ -869,30 +867,4 @@ func (tk *Timekeeper) sendNextSlot(ctx context.Context, e *entry) (string, error
 		tk.callWake(e.row.name)
 	}
 	return id, err
-}
-
-// debounceStartAfter is pg-boss getDebounceStartAfter: the whole seconds from nowMs to the start of
-// the next slot of width period seconds, never 0, plus one when the period is longer than a second.
-func debounceStartAfter(period int, nowMs int64) int {
-	interval := int64(period) * 1000
-	slot := (nowMs / interval) * interval
-	startAfter := period - int((nowMs-slot)/1000)
-	if startAfter == 0 {
-		startAfter = 1
-	}
-	if period > 1 {
-		startAfter++
-	}
-	return startAfter
-}
-
-// newUUID returns a random version 4 UUID, the id a job is sent with so its row in the result can
-// be traced to its schedule and occurrence.
-func newUUID() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	b[6] = b[6]&0x0f | 0x40
-	b[8] = b[8]&0x3f | 0x80
-	h := hex.EncodeToString(b[:])
-	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
 }

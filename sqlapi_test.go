@@ -471,7 +471,7 @@ func TestSQLSendDebounce(t *testing.T) {
 	// At 12:34:56.789 in a 60s slot the next slot starts at 12:35:00, and pg-boss's
 	// getDebounceStartAfter defers the job by 60-56+1 = 5 seconds.
 	nowMs := time.Date(2026, 6, 15, 12, 34, 56, 789e6, time.UTC).UnixMilli()
-	if s := debounceStartAfter(60, nowMs); s != 5 {
+	if s := plans.DebounceStartAfter(60, nowMs); s != 5 {
 		t.Fatalf("debounceStartAfter = %d", s)
 	}
 	if n := queryInt(t, c, `SELECT count(*) FROM `+c.Schema()+`.job
@@ -757,7 +757,7 @@ func TestSQLSendBatchLarge(t *testing.T) {
 	jobs := make([]any, n)
 	want := make([]string, n)
 	for i := range jobs {
-		want[i] = newID()
+		want[i] = plans.NewID()
 		jobs[i] = map[string]any{"id": want[i], "data": map[string]any{"i": i}, "priority": i % 3}
 	}
 	began := time.Now()

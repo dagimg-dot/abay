@@ -158,7 +158,7 @@ func (c *Client) Flow(ctx context.Context, jobs []FlowJob, opts FlowOptions) (ma
 	ids := make(map[string]string, len(flow))
 	seen := map[JobRef]string{}
 	for _, j := range flow {
-		id := newID()
+		id := plans.NewID()
 		if j.rec.ID != nil {
 			id = *j.rec.ID
 		}

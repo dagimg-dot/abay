@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dagimg-dot/abay/internal/listener"
+	"github.com/dagimg-dot/abay/internal/plans"
 )
 
 // settleRetryDelays are the waits before a worker runs a settle again that lost its connection
@@ -228,7 +229,7 @@ func (m *workerManager) add(rt *runtime, queue string, spec workSpec, opts WorkO
 	if g == nil || g.rt != rt {
 		return "", ErrNotStarted
 	}
-	workID := newID()
+	workID := plans.NewID()
 	ws := make([]*worker, spec.concurrency)
 	var local *localGroups
 	if spec.localGroups != nil {
@@ -242,7 +243,7 @@ func (m *workerManager) add(rt *runtime, queue string, spec workSpec, opts WorkO
 	for i := range ws {
 		id := workID
 		if i > 0 {
-			id = newID()
+			id = plans.NewID()
 		}
 		w := &worker{
 			id:      id,

@@ -146,7 +146,7 @@ func New(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{cfg: s, instanceID: newID()}
+	c := &Client{cfg: s, instanceID: plans.NewID()}
 	// index.ts:102-111: name the connections after the instance, so pg_stat_activity joins to its
 	// registry row. Only on a pool abay opens, and never over a name the connection settings chose
 	// (the connection string or PGAPPNAME).

@@ -92,8 +92,9 @@ func (tk *Timekeeper) CachedEvery() int {
 	return len(tk.everyCache)
 }
 
-// DebounceStartAfter exposes debounceStartAfter.
-var DebounceStartAfter = debounceStartAfter
+// DebounceStartAfter is plans.DebounceStartAfter, which the timekeeper defers a debounced
+// occurrence by.
+var DebounceStartAfter = plans.DebounceStartAfter
 
 // LoadLocked reports whether someone holds tk's loadMu.
 func LoadLocked(tk *Timekeeper) bool {

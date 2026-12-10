@@ -2,8 +2,6 @@ package abay
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -346,14 +344,4 @@ func (e *PanicError) Error() string { return fmt.Sprintf("abay: handler panicked
 // MarshalJSON stores the panic like a thrown error, with its stack.
 func (e *PanicError) MarshalJSON() ([]byte, error) {
 	return json.Marshal(map[string]string{"name": "panic", "message": e.Error(), "stack": e.Stack})
-}
-
-// newID returns a random version 4 uuid for a worker.
-func newID() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	b[6] = b[6]&0x0f | 0x40
-	b[8] = b[8]&0x3f | 0x80
-	h := hex.EncodeToString(b[:])
-	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }

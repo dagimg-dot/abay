@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/dagimg-dot/abay/internal/plans"
 )
 
 // Output is wrapped by its marshaled JSON, not its Go type (DESIGN D5).
@@ -69,8 +71,8 @@ func TestDebounceStartAfter(t *testing.T) {
 		{1, 5_999, 1},
 	}
 	for _, tc := range cases {
-		if got := debounceStartAfter(tc.period, tc.nowMs); got != tc.want {
-			t.Errorf("debounceStartAfter(%d, %d) = %d, want %d", tc.period, tc.nowMs, got, tc.want)
+		if got := plans.DebounceStartAfter(tc.period, tc.nowMs); got != tc.want {
+			t.Errorf("plans.DebounceStartAfter(%d, %d) = %d, want %d", tc.period, tc.nowMs, got, tc.want)
 		}
 	}
 }

@@ -393,7 +393,7 @@ func (c *Client) send(ctx context.Context, name string, data any, opts SendOptio
 	if err := db.QueryRow(ctx, plans.GetTime(c.cfg.schema)).Scan(&nowMs); err != nil {
 		return "", err
 	}
-	after := strconv.Itoa(debounceStartAfter(period, int64(nowMs)))
+	after := strconv.Itoa(plans.DebounceStartAfter(period, int64(nowMs)))
 	rec.StartAfter = &after
 	rec.SingletonOffset = &period
 	ids, err = c.insertJobs(ctx, rt, db, q, []jobRecord{rec})
@@ -405,22 +405,6 @@ func first(ids []string) string {
 		return ""
 	}
 	return ids[0]
-}
-
-// debounceStartAfter is pg-boss's getDebounceStartAfter: the whole seconds from nowMs to the start
-// of the next slot of width period seconds, never 0, plus one when the period is longer than a
-// second.
-func debounceStartAfter(period int, nowMs int64) int {
-	interval := int64(period) * 1000
-	slot := (nowMs / interval) * interval
-	startAfter := period - int((nowMs-slot)/1000)
-	if startAfter == 0 {
-		startAfter = 1
-	}
-	if period > 1 {
-		startAfter++
-	}
-	return startAfter
 }
 
 // Insert sends many jobs to a queue in one statement and returns the ids of those inserted. Jobs

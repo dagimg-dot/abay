@@ -42,8 +42,6 @@ package leader
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"runtime/debug"
@@ -216,7 +214,7 @@ func New(cfg Config) (*Leader, error) {
 		onError:   cfg.OnError,
 		lostCause: cfg.LostCause,
 		hooks:     cfg.Hooks,
-		holder:    newUUID(),
+		holder:    plans.NewID(),
 	}
 	if l.clock == nil {
 		l.clock = claimtimer.System()
@@ -577,14 +575,4 @@ func (l *Leader) tick(ctx context.Context) {
 		return
 	}
 	l.report(OpTick, err)
-}
-
-// newUUID returns a random version 4 uuid.
-func newUUID() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	b[6] = b[6]&0x0f | 0x40
-	b[8] = b[8]&0x3f | 0x80
-	h := hex.EncodeToString(b[:])
-	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }
