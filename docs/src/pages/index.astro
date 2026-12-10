@@ -44,6 +44,17 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
     <title>abay: background jobs for Go, in PostgreSQL</title>
     <meta name="description" content="A job queue for Go that keeps its queues and jobs in PostgreSQL. Send jobs in your own transactions, with retries, schedules, flows and dead letter queues." />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <!-- Link previews; the card is rendered from og/card.html. -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="abay" />
+    <meta property="og:title" content="abay: background jobs for Go, in PostgreSQL" />
+    <meta property="og:description" content="A job queue for Go that keeps its queues and jobs in PostgreSQL. Send jobs in your own transactions, with retries, schedules, flows and dead letter queues." />
+    <meta property="og:url" content={new URL("/", Astro.site)} />
+    <meta property="og:image" content={new URL("/og.png", Astro.site)} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="abay: Background jobs for Go, in PostgreSQL." />
+    <meta name="twitter:card" content="summary_large_image" />
     <script is:inline>
       // Same key as Starlight's theme picker, so the landing page and the docs agree.
       (() => {

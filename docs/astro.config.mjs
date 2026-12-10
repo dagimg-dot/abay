@@ -13,6 +13,13 @@ export default defineConfig({
       social: [{ icon: "github", label: "GitHub", href: repo }],
       customCss: ["./src/styles/tokens.css", "./src/styles/custom.css"],
       favicon: "/favicon.svg",
+      // Link previews for the docs pages: the same card as the landing page (og/card.html).
+      head: [
+        { tag: "meta", attrs: { property: "og:image", content: "https://abay-go.netlify.app/og.png" } },
+        { tag: "meta", attrs: { property: "og:image:width", content: "1200" } },
+        { tag: "meta", attrs: { property: "og:image:height", content: "630" } },
+        { tag: "meta", attrs: { property: "og:image:alt", content: "abay: Background jobs for Go, in PostgreSQL." } },
+      ],
       routeMiddleware: "./src/route-data.ts",
       components: {
         Header: "./src/components/Header.astro",
