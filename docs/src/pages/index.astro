@@ -73,6 +73,7 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
 
     <main>
       <section class="hero wrap">
+        <div class="hero-mark" aria-hidden="true"><LogoMark /></div>
         <div class="hero-copy">
           <h1>Background jobs for Go, in PostgreSQL.</h1>
           <p class="lede">Send a job in the same transaction as your data. Workers in any of your processes pick it up.</p>
@@ -285,7 +286,11 @@ extract-b ──┘</pre>
   .btn:focus-visible, .nav a:focus-visible, .icon-link:focus-visible, .copy:focus-visible, .more:focus-visible { outline: 2px solid var(--ab-accent); outline-offset: 2px; }
 
   /* Hero: copy left, real code right */
-  .hero { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 7fr); gap: 56px; align-items: center; padding-top: 80px; padding-bottom: 96px; }
+  .hero { position: relative; isolation: isolate; overflow-x: visible; overflow-y: clip; display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 7fr); gap: 56px; align-items: center; padding-top: 80px; padding-bottom: 96px; }
+  /* The mark, large and soft behind the code; the blur stays light so the river "a" still reads. */
+  .hero-mark { position: absolute; z-index: -1; right: -250px; top: 50%; width: 980px; aspect-ratio: 1; translate: 0 -47%; opacity: 0.1; filter: blur(5px); pointer-events: none; }
+  .hero-mark .ab-mark { display: block; width: 100%; height: 100%; }
+  main { overflow-x: clip; }
   .hero h1 { font-size: clamp(2.4rem, 3.9vw, 3.35rem); line-height: 1.05; font-weight: 600; letter-spacing: -0.035em; }
   .lede { font-size: 18px; color: var(--ab-muted); max-width: 34ch; margin: 20px 0 32px; }
   .ctas { display: flex; gap: 12px; flex-wrap: wrap; }
@@ -352,6 +357,7 @@ extract-b ──┘</pre>
   /* Below 900px every multi-column layout becomes one column. */
   @media (max-width: 900px) {
     .hero { grid-template-columns: minmax(0, 1fr); gap: 40px; padding-top: 48px; padding-bottom: 72px; }
+    .hero-mark { display: none; }
     .track { grid-template-columns: minmax(0, 1fr); gap: 14px; }
     .track li::after { display: none; }
     .row { grid-template-columns: minmax(0, 1fr); gap: 24px; }
