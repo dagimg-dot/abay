@@ -66,7 +66,7 @@ type Client struct {
 	lifeMu   sync.Mutex
 	started  bool
 	starting *startCall
-	stopping chan struct{}
+	stopping *stopCall
 
 	// rt is the live runtime while started, nil otherwise. Data methods load it once per call.
 	rt atomic.Pointer[runtime]
@@ -87,6 +87,12 @@ type startCall struct {
 	err        error
 	cancel     chan struct{} // closed by Stop to abandon the retry wait
 	cancelOnce sync.Once
+}
+
+// stopCall is one Stop in flight, shared by concurrent Stop calls.
+type stopCall struct {
+	done chan struct{}
+	err  error
 }
 
 // runtime is what a started client holds: the pool, the queue cache, and the context that bounds
@@ -233,7 +239,7 @@ func (c *Client) Start(ctx context.Context) error {
 	for {
 		c.lifeMu.Lock()
 		if c.stopping != nil {
-			ch := c.stopping
+			ch := c.stopping.done
 			c.lifeMu.Unlock()
 			select {
 			case <-ch:
@@ -422,7 +428,7 @@ func (c *Client) checkJobIndexes(ctx context.Context, rt *runtime) {
 
 // Stop stops the background components, then closes the pool if abay opened it. A caller-supplied
 // pool stays open. Stop on a client that is not started returns nil; concurrent calls wait for the
-// same stop. A Start in progress is waited for, and its retry wait is abandoned. ctx bounds how
+// same stop and return its error, unless their own ctx ends first. A Start in progress is waited for, and its retry wait is abandoned. ctx bounds how
 // long Stop waits for components; once it is done, the remaining work is cancelled and Stop
 // returns ctx's error after closing the pool. A stopped client can be started again.
 //
@@ -459,11 +465,11 @@ func (c *Client) Stop(ctx context.Context) error {
 		}
 		c.lifeMu.Lock()
 	}
-	if ch := c.stopping; ch != nil {
+	if call := c.stopping; call != nil {
 		c.lifeMu.Unlock()
 		select {
-		case <-ch:
-			return nil
+		case <-call.done:
+			return call.err
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -472,8 +478,8 @@ func (c *Client) Stop(ctx context.Context) error {
 		c.lifeMu.Unlock()
 		return nil
 	}
-	ch := make(chan struct{})
-	c.stopping = ch
+	call := &stopCall{done: make(chan struct{})}
+	c.stopping = call
 	rt := c.rt.Swap(nil)
 	c.lifeMu.Unlock()
 
@@ -482,7 +488,8 @@ func (c *Client) Stop(ctx context.Context) error {
 	c.lifeMu.Lock()
 	c.started = false
 	c.stopping = nil
-	close(ch)
+	call.err = err
+	close(call.done)
 	c.lifeMu.Unlock()
 	return err
 }

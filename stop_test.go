@@ -104,6 +104,31 @@ func TestStopBoundsStuckHandler(t *testing.T) {
 	}
 }
 
+// Concurrent Stop calls share the stop's result: each returns the HandlersRunningError naming a
+// handler that ignores its context, not only the call that ran the stop.
+func TestConcurrentStopSharesError(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t)
+	cfg.StopTimeout = time.Second
+	c := startClient(t, cfg)
+	mustCreate(t, c, "stuck", QueueOptions{})
+	mustSend(t, c, "stuck", nil, SendOptions{})
+	started, release := make(chan struct{}, 4), make(chan struct{})
+	defer close(release)
+	mustWorkJob(t, c, "stuck", stuckHandler(started, release), WorkOptions{PollingInterval: 100 * time.Millisecond})
+	<-started
+
+	errs := make(chan error, 3)
+	for range 3 {
+		go func() { errs <- c.Stop(bg) }()
+	}
+	for range 3 {
+		if err := <-errs; !errors.Is(err, ErrHandlersRunning) {
+			t.Errorf("a concurrent Stop returned %v, want ErrHandlersRunning", err)
+		}
+	}
+}
+
 // With a context already done, Stop keeps its fast path, and a stuck handler is reported with the
 // context's error wrapped.
 func TestStopCancelledContextReportsStuckHandler(t *testing.T) {
