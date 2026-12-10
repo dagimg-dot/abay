@@ -139,6 +139,8 @@ type Resolver struct {
 	life     context.Context // cancelled by Stop; every pass runs under it
 	stopLife context.CancelFunc
 	running  bool            // Start armed the timer and the hint loop
+	runCtx   context.Context // the context of the Start that set running
+	gen      uint64          // counts Starts, so an ended hint loop resets only its own state
 	hinted   map[string]bool // queues hinted since the hint loop last took them
 	hintAll  bool            // HintAll was called since the hint loop last took the hints
 	hintCh   chan struct{}   // holds one pending wake-up of the hint loop
@@ -201,18 +203,21 @@ func New(cfg Config) (*Resolver, error) {
 
 // Start arms the interval timer, with a first attempt at once, and starts serving hints
 // (navigator.ts:55-70). It does nothing while started. After Stop it reopens the Resolver, so
-// Resolve works again. The loops end at Stop or when ctx is done.
+// Resolve works again. The loops end at Stop or when ctx is done; once ctx is done the Resolver is
+// no longer started, so Hint does nothing and a later Start arms it again.
 func (r *Resolver) Start(ctx context.Context) {
 	r.mu.Lock()
 	if r.closed {
 		r.closed = false
 		r.life, r.stopLife = context.WithCancel(context.Background())
 	}
-	if r.running {
+	if r.startedLocked() {
 		r.mu.Unlock()
 		return
 	}
-	r.running = true
+	r.running, r.runCtx = true, ctx
+	r.gen++
+	gen := r.gen
 	life := r.life
 	r.wg.Add(1)
 	r.mu.Unlock()
@@ -224,8 +229,22 @@ func (r *Resolver) Start(ctx context.Context) {
 		defer stop()
 		defer cancel()
 		r.hintLoop(loopCtx)
+		// Ended by ctx rather than Stop: drop this run's hints, unless a later Start owns them.
+		r.mu.Lock()
+		if r.gen == gen && r.running {
+			r.running = false
+			clear(r.hinted)
+			r.hintAll = false
+		}
+		r.mu.Unlock()
 	}()
 	r.timer.Start(ctx)
+}
+
+// startedLocked reports whether a Start is in effect: it ran, and neither Stop nor its context has
+// ended it. r.mu must be held.
+func (r *Resolver) startedLocked() bool {
+	return r.running && r.runCtx.Err() == nil
 }
 
 // Stop disarms the timer, cancels the pass in flight, timed, hinted or manual, and waits for it to
@@ -292,7 +311,7 @@ func (r *Resolver) Hint(queues ...string) {
 		return
 	}
 	r.mu.Lock()
-	if !r.running {
+	if !r.startedLocked() {
 		r.mu.Unlock()
 		return
 	}
@@ -312,7 +331,7 @@ func (r *Resolver) Hint(queues ...string) {
 // does nothing while the Resolver is not started. abay addition.
 func (r *Resolver) HintAll() {
 	r.mu.Lock()
-	if !r.running {
+	if !r.startedLocked() {
 		r.mu.Unlock()
 		return
 	}

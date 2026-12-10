@@ -291,6 +291,32 @@ func TestHint(t *testing.T) {
 	}
 }
 
+// A Resolver whose Start context ends without Stop is no longer started: a later Start arms it
+// again, and its hints are served.
+func TestStartAfterContextEnds(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.queue("p", abay.QueueOptions{})
+	e.queue("c", abay.QueueOptions{})
+	ids := e.flow(map[string][]string{"p/1": nil, "c/1": {"p/1"}})
+	r, _ := e.resolver(resolver.Config{Interval: time.Hour})
+	resolver.SetBeforeStatement(r, func(_ context.Context, op string) error {
+		if op == resolver.OpClaim {
+			return errors.New("no claim in this test")
+		}
+		return nil
+	})
+	t.Cleanup(r.Stop)
+
+	ctx, cancel := context.WithCancel(bg)
+	r.Start(ctx)
+	cancel()
+	r.Start(bg)
+	e.complete("p", ids["p/1"])
+	r.Hint("p")
+	waitFor(t, "the child's release after a restart", func() bool { return !e.blocked(ids["c/1"]) })
+}
+
 // HintAll asks for a pass over every queue, coalesced with Hint: a pass over the hinted queue p
 // leaves queue q's child blocked, and HintAll and a Hint that arrive during that pass make one
 // more pass, over every queue, which releases it. HintAll before Start and after Stop does nothing.
