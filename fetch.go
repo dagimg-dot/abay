@@ -239,14 +239,20 @@ func (f *queueFetcher) fetch(ctx context.Context, c *Client, rt *runtime, overri
 			h(q.Name, attempt, jobs)
 		}
 		excess, err := overLimit(ctx, c, db, q, spec.group, jobs)
-		if err != nil || len(excess) == 0 {
-			if err != nil {
-				return nil, err
+		if err != nil {
+			if override == nil {
+				c.release(rt, q, jobs, nil)
 			}
+			return nil, err
+		}
+		if len(excess) == 0 {
 			return jobs, nil
 		}
 		given, err := c.giveBack(ctx, db, override != nil, q, excess)
 		if err != nil {
+			if override == nil {
+				c.release(rt, q, jobs, given)
+			}
 			return nil, err
 		}
 		kept := slices.DeleteFunc(jobs, func(j *Job) bool { return given[j.ID] })
@@ -271,7 +277,13 @@ func (f *queueFetcher) fetch(ctx context.Context, c *Client, rt *runtime, overri
 		if len(given) > 0 {
 			if q.Notify {
 				if _, err := db.Exec(ctx, plans.NotifyQueue(c.cfg.schema), q.Name); err != nil {
-					return nil, err
+					// In a caller's transaction the failed statement aborted it. On abay's own pool
+					// the claim and the give-back are committed and the jobs kept are this fetch's:
+					// the NOTIFY is only a wakeup, so its failure is reported and they are returned.
+					if override != nil {
+						return nil, err
+					}
+					c.reportError(opError("fetch: notify", q.Name, err))
 				}
 			}
 			// A caller's transaction has not committed the restore yet.
@@ -280,6 +292,25 @@ func (f *queueFetcher) fetch(ctx context.Context, c *Client, rt *runtime, overri
 			}
 		}
 		return kept, nil
+	}
+}
+
+// fetchReleaseTimeout bounds release's give-back.
+const fetchReleaseTimeout = 5 * time.Second
+
+// release gives back, on the runtime's pool, the jobs a fetch claimed and committed but cannot
+// return because a statement after the claim failed, so they do not sit active until they expire.
+// Jobs in given went back already. It runs apart from the fetch's context, which may be what ended
+// the fetch, and a failure goes to OnError: the jobs then expire as before. abay addition.
+func (c *Client) release(rt *runtime, q *Queue, jobs []*Job, given map[string]bool) {
+	rest := slices.DeleteFunc(slices.Clone(jobs), func(j *Job) bool { return given[j.ID] })
+	if len(rest) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(rt.ctx, fetchReleaseTimeout)
+	defer cancel()
+	if _, err := c.giveBack(ctx, rt.pool, false, q, rest); err != nil {
+		c.reportError(opError("fetch: give back after a failed fetch", q.Name, err))
 	}
 }
 

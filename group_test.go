@@ -276,6 +276,32 @@ func TestGroupConcurrencyGiveBack(t *testing.T) {
 	wantState(t, s, "q", back, JobCreated)
 }
 
+// A fetch with group concurrency on abay's pool whose count fails after the claim committed, here
+// because its context ended, gives the claimed jobs back instead of leaving them active until they
+// expire.
+func TestGroupConcurrencyFailedCountGivesBack(t *testing.T) {
+	t.Parallel()
+	c := jobsClient(t, QueueOptions{})
+	ids := groupOf(t, c, "q", "g", "", 2)
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	c.workers.hooks.afterClaim = func(_ string, _ int, jobs []*Job) {
+		if len(jobs) != 2 {
+			t.Errorf("claimed %d jobs, want 2", len(jobs))
+		}
+		cancel()
+	}
+	if jobs, err := c.Fetch(ctx, "q", FetchOptions{BatchSize: 2, GroupConcurrency: &GroupLimit{Default: 2}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Fetch = %d jobs, %v; want context.Canceled", len(jobs), err)
+	}
+	c.workers.hooks.afterClaim = nil
+	for _, id := range ids {
+		if j := wantState(t, c, "q", id, JobCreated); j.StartedOn != nil || j.RetryCount != 0 {
+			t.Fatalf("released job: started_on %v, retry count %d", j.StartedOn, j.RetryCount)
+		}
+	}
+}
+
 // A job settled by id between the claim and the give-back stays settled: the give-back only takes
 // back jobs that are still active, and the fetch does not return them.
 func TestGroupConcurrencyGiveBackSkipsSettledJobs(t *testing.T) {
