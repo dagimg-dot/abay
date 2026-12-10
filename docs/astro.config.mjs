@@ -22,7 +22,7 @@ export default defineConfig({
       sidebar: [
         {
           label: "Start here",
-          items: ["start/introduction", "start/quick-start", "start/how-it-compares", "improvements", "start/status"],
+          items: ["start/introduction", "start/quick-start", "start/how-it-compares", "vs-river", "improvements", "start/status"],
         },
         {
           label: "Guides",

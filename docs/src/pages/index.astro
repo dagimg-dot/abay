@@ -65,6 +65,8 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
         <a class="brand" href="/">abay</a>
         <nav class="nav-links" aria-label="Main">
           <a href="/start/introduction/">Docs</a>
+          <a class="nav-wide" href="/start/quick-start/">Quick start</a>
+          <a href="/vs-river/">vs River</a>
           <a href="/improvements/">vs pg-boss</a>
           <a class="icon-link" href={repo} aria-label="abay on GitHub"><span class="ic" set:html={iconGithub} /></a>
           <button class="icon-link theme-toggle" type="button" aria-label="Switch light or dark theme">
@@ -290,7 +292,7 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
   .nav-row { height: 64px; display: flex; align-items: center; justify-content: space-between; }
   .brand { font-weight: 600; font-size: 20px; letter-spacing: -0.03em; text-decoration: none; }
   .nav-links { display: flex; align-items: center; gap: 6px; }
-  .nav-links a, .icon-link { color: var(--ab-muted); text-decoration: none; font-size: 14px; padding: 8px 10px; border-radius: 10px; transition: color 0.2s, background 0.2s; }
+  .nav-links a, .icon-link { white-space: nowrap; color: var(--ab-muted); text-decoration: none; font-size: 14px; padding: 8px 10px; border-radius: 10px; transition: color 0.2s, background 0.2s; }
   .nav-links a:hover, .icon-link:hover { color: var(--ab-text); background: var(--ab-surface-2); }
   .icon-link { display: inline-flex; border: 0; background: none; cursor: pointer; }
 
@@ -414,8 +416,13 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
     .fixes { grid-template-columns: minmax(0, 1fr); gap: 32px; }
     .foot-row { flex-direction: column; }
   }
+  @media (max-width: 600px) {
+    .nav-wide { display: none; }
+  }
   @media (max-width: 480px) {
     .wrap { padding-left: 16px; padding-right: 16px; }
+    .nav-links { gap: 0; }
+    .nav-links a, .icon-link { padding: 8px 7px; }
     .cell { padding: 22px; }
   }
 </style>
