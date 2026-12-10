@@ -33,6 +33,12 @@ abayClient.Send(ctx, "welcome-email", welcome{Email: "ada@example.com"}, abay.Se
 
 The complete program is the [quick start](https://abay-go.netlify.app/start/quick-start/).
 
+Already have a `*pgxpool.Pool`? Pass it instead of a connection string. abay runs on it and never closes it:
+
+```go
+abayClient, err := abay.New(abay.Config{Pool: pool})
+```
+
 ## Features
 
 - Jobs sent inside your own `pgx.Tx`, so they commit or roll back with your data
