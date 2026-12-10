@@ -4,6 +4,7 @@
 import { Code } from "astro:components";
 import "../styles/tokens.css";
 import LogoMark from "../components/LogoMark.astro";
+import ScrollRiver from "../components/ScrollRiver.astro";
 import iconGithub from "@tabler/icons/outline/brand-github.svg?raw";
 import iconCopy from "@tabler/icons/outline/copy.svg?raw";
 import iconCheck from "@tabler/icons/outline/check.svg?raw";
@@ -89,7 +90,7 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
           <h1>Background jobs for Go, in PostgreSQL.</h1>
           <p class="lede">Send a job in the same transaction as your data. Workers in any of your processes pick it up.</p>
           <div class="ctas">
-            <a class="btn btn-primary" href="/start/quick-start/"><LogoMark />Get started</a>
+            <a class="btn btn-primary" data-river="start" href="/start/quick-start/"><LogoMark />Get started</a>
             <a class="btn btn-ghost" href={repo}><span class="ic" set:html={iconGithub} />GitHub</a>
           </div>
         </div>
@@ -211,7 +212,7 @@ extract-b ──┘</pre>
           </button>
         </div>
         <p class="reqs">Go 1.25 or later. PostgreSQL 13 to 18, no extension. One dependency: pgx v5.</p>
-        <a class="btn btn-primary" href="/start/quick-start/"><LogoMark />Get started</a>
+        <a class="btn btn-primary" data-river="end" href="/start/quick-start/"><LogoMark />Get started</a>
       </section>
     </main>
 
@@ -250,6 +251,7 @@ extract-b ──┘</pre>
         });
       });
     </script>
+    <ScrollRiver />
   </body>
 </html>
 

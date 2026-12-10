@@ -1,0 +1,212 @@
+---
+// The scroll river on the landing page. The mark in the hero's "Get started" button unfolds: its tail
+// keeps flowing out of its mouth, across the button (in the button's text colour) and out of
+// its lower edge, then runs down the left margin and widens into the closing "Get started"
+// button. Nothing has unfolded at the top of the page; it starts as the reader scrolls, and its
+// tip then follows them down the page.
+//
+// The shape is measured from the two buttons and rebuilt only when the layout changes; a scroll
+// only moves one dash offset on a mask. Shown only where the left margin is wide enough. With
+// reduced motion the whole river is drawn at once, without following the scroll.
+---
+
+<script>
+  const SVG = "http://www.w3.org/2000/svg";
+  const MIN_WIDTH = 1240; // below this the left margin is too narrow to hold the river
+  const TIP = 0.65; // once caught up, the tip sits this far down the viewport
+  const CATCH_UP = 240; // px of scrolling over which the tip leaves the mark and catches up
+  const MOUTH: [number, number] = [0.965, 0.93]; // the mark's mouth, as a fraction of its box
+  const MOUTH_DIR = (15 * Math.PI) / 180; // the direction the mark's tail flows at its mouth
+  const W1 = 10; // width where it reaches the last button, px
+
+  type Pt = [number, number];
+
+  const startMark = document.querySelector<HTMLElement>('[data-river="start"] .ab-mark');
+  const endMark = document.querySelector<HTMLElement>('[data-river="end"] .ab-mark');
+  const startBtn = startMark?.closest<HTMLElement>("a") ?? null;
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+
+  let svgs: SVGSVGElement[] = [];
+  let maskPaths: SVGPathElement[] = [];
+  let ys: number[] = []; // y of each centerline sample, increasing
+  let lens: number[] = []; // length along the centerline at each sample
+  let total = 0;
+
+  function cubic(p0: Pt, c1: Pt, c2: Pt, p1: Pt, n: number, out: Pt[]) {
+    for (let k = 1; k <= n; k++) {
+      const t = k / n, u = 1 - t;
+      out.push([
+        u * u * u * p0[0] + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t * t * t * p1[0],
+        u * u * u * p0[1] + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t * t * t * p1[1],
+      ]);
+    }
+  }
+
+  function docRect(el: Element) {
+    const r = el.getBoundingClientRect();
+    return { left: r.left + scrollX, top: r.top + scrollY, width: r.width, height: r.height };
+  }
+
+  function build() {
+    svgs.forEach((s) => s.remove());
+    svgs = [];
+    maskPaths = [];
+    if (!startMark || !endMark || !startBtn || innerWidth < MIN_WIDTH) return;
+
+    const m = docRect(startMark);
+    const b = docRect(startBtn);
+    const e = docRect(endMark);
+    // Start a little back inside the tail, so the join with the mark has no seam.
+    const back = m.width * 0.18;
+    const mx = m.left + m.width * MOUTH[0] - back * Math.cos(MOUTH_DIR);
+    const my = m.top + m.height * MOUTH[1] - back * Math.sin(MOUTH_DIR);
+    const ex = e.left + e.width / 2, ey = e.top + e.height / 2;
+    const bottom = b.top + b.height;
+    const gx = b.left / 2; // middle of the left margin
+    const amp = Math.min(14, gx * 0.22);
+    const w0 = m.width * 0.24; // as wide as the mark's own tail near its mouth
+
+    // Centerline: on from the mark's mouth in the tail's direction, curling down out of the
+    // button, into the margin, a gentle meander down it, then across into the last button.
+    const pts: Pt[] = [[mx, my]];
+    const k1: Pt = [mx + 26 * Math.cos(MOUTH_DIR), my + 26 * Math.sin(MOUTH_DIR)];
+    const turn: Pt = [mx + 26, bottom + 34];
+    cubic([mx, my], k1, [mx + 36, bottom + 2], turn, 30, pts);
+    const y0 = bottom + 190, y1 = ey - 170;
+    cubic(turn, [turn[0] - 6, turn[1] + 50], [gx, bottom + 70], [gx, y0], 40, pts);
+    const run = y1 - y0, wave = 560, steps = Math.max(2, Math.round(run / 12));
+    for (let k = 1; k <= steps; k++) {
+      const y = y0 + (run * k) / steps;
+      const u = (y - y0) / run;
+      pts.push([gx + amp * Math.sin(Math.PI * u) * Math.sin(((y - y0) / wave) * 2 * Math.PI), y]);
+    }
+    cubic([gx, y1], [gx, y1 + 120], [ex - 220, ey], [ex, ey], 50, pts);
+
+    lens = [0];
+    for (let i = 1; i < pts.length; i++) {
+      lens.push(lens[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+    }
+    total = lens[lens.length - 1];
+    ys = pts.map((p) => p[1]);
+
+    // The ribbon: offset the centerline by a width that grows toward the last button.
+    const left: Pt[] = [], right: Pt[] = [];
+    pts.forEach((p, i) => {
+      const a = pts[Math.max(i - 1, 0)], c = pts[Math.min(i + 1, pts.length - 1)];
+      const d = Math.hypot(c[0] - a[0], c[1] - a[1]) || 1;
+      const nx = -(c[1] - a[1]) / d, ny = (c[0] - a[0]) / d;
+      const w = (w0 + (W1 - w0) * Math.pow(lens[i] / total, 1.4)) / 2;
+      left.push([p[0] + nx * w, p[1] + ny * w]);
+      right.push([p[0] - nx * w, p[1] - ny * w]);
+    });
+    const f = (q: Pt) => `${q[0].toFixed(1)},${q[1].toFixed(1)}`;
+    const ribbon = `M${left.concat(right.reverse()).map(f).join(" L")}Z`;
+    const line = `M${pts.map(f).join(" L")}`;
+    // Revealed by a wide stroke along the centerline whose dash grows with the scroll.
+    const reveal = (id: string) =>
+      `<mask id="${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="100000" height="100000">` +
+      `<path fill="none" stroke="#fff" stroke-width="40" d="${line}"/></mask>`;
+
+    // The river in the page, under the buttons.
+    const page = document.createElementNS(SVG, "svg");
+    page.classList.add("river");
+    page.setAttribute("aria-hidden", "true");
+    page.setAttribute("width", String(document.documentElement.scrollWidth));
+    page.setAttribute("height", String(document.documentElement.scrollHeight));
+    page.innerHTML = reveal("river-reveal") + `<path class="river-body" mask="url(#river-reveal)" d="${ribbon}"/>`;
+    document.body.prepend(page); // first in the page, so the buttons paint over it
+
+    // The same river inside the first button, in the button's text colour, so the mark's tail
+    // visibly flows on across the button. The button clips it at its edges.
+    const inner = document.createElementNS(SVG, "svg");
+    inner.classList.add("river-in-button");
+    inner.setAttribute("aria-hidden", "true");
+    inner.setAttribute("width", String(b.width));
+    inner.setAttribute("height", String(b.height));
+    inner.innerHTML =
+      `<g transform="translate(${-b.left} ${-b.top})">` +
+      reveal("river-reveal-in") +
+      `<path class="river-body-in" mask="url(#river-reveal-in)" d="${ribbon}"/></g>`;
+    startBtn.prepend(inner);
+
+    svgs = [page, inner];
+    maskPaths = svgs.map((s) => s.querySelector<SVGPathElement>("mask path")!);
+    maskPaths.forEach((p) => (p.style.strokeDasharray = `${total} ${total}`));
+    update();
+  }
+
+  function update() {
+    if (!maskPaths.length) return;
+    let drawn = total;
+    const sy = scrollY, vh = innerHeight;
+    if (!reduced.matches && sy < document.documentElement.scrollHeight - vh - 2) {
+      // At the top nothing has unfolded; over the first CATCH_UP px the tip leaves the mark and
+      // catches up with its place in the viewport.
+      const t = Math.min(1, sy / CATCH_UP);
+      const target = ys[0] + (sy + vh * TIP - ys[0]) * t;
+      let lo = 0, hi = ys.length - 1; // last sample above the target
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (ys[mid] <= target) lo = mid;
+        else hi = mid - 1;
+      }
+      drawn = t === 0 ? 0 : lens[lo];
+    }
+    const offset = String(total - drawn);
+    maskPaths.forEach((p) => (p.style.strokeDashoffset = offset));
+  }
+
+  let queued = false;
+  addEventListener(
+    "scroll",
+    () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(() => {
+        queued = false;
+        update();
+      });
+    },
+    { passive: true },
+  );
+  new ResizeObserver(() => build()).observe(document.body);
+  reduced.addEventListener("change", update);
+  document.fonts?.ready.then(build);
+</script>
+
+<style is:global>
+  .river {
+    position: absolute;
+    top: 0;
+    left: 0;
+    pointer-events: none;
+    overflow: visible;
+  }
+  .river-body {
+    fill: var(--ab-accent);
+    opacity: 0.55;
+  }
+  [data-theme="dark"] .river-body {
+    opacity: 0.8; /* at 0.55 the orange turns muddy on the near-black page */
+  }
+  /* Positioned, so the buttons paint over the river and it seems to come out from beneath them. */
+  .btn {
+    position: relative;
+  }
+  /* The first button clips the in-button river; isolation puts that river above the button's
+     background but under its text and mark. */
+  [data-river="start"] {
+    overflow: hidden;
+    isolation: isolate;
+  }
+  .river-in-button {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: -1;
+    pointer-events: none;
+  }
+  .river-body-in {
+    fill: var(--ab-on-accent);
+  }
+</style>
