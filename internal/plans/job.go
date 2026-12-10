@@ -663,12 +663,12 @@ const slotPolicies = `('` + PolicySingleton + `', '` + PolicyStately + `', '` + 
 const freesSlot = `(group_id IS NOT NULL OR policy IN ` + slotPolicies + `)`
 
 // slotNotified returns, with notify, the "notified" CTE of CompleteJobs, CancelJobs and
-// DeleteJobsByID and the clause that makes their final SELECT reference it: one pg_notify for queue
+// DeleteJobsByID and the condition that makes their final SELECT reference it: one pg_notify for queue
 // $1 when a settled row ("results", with its "frees" column) may have freed a slot. Without notify
 // both are empty. The caller passes the queue's cached notify setting, as it does to InsertJobs. abay
 // addition: pg-boss 12.41.0 sends no NOTIFY when a job is settled, so a job held back by a group
 // limit or a policy waits for the next poll.
-func slotNotified(s string, notify bool) (cte, ref string) {
+func slotNotified(s string, notify bool) (cte, cond string) {
 	if !notify {
 		return "", ""
 	}
@@ -676,7 +676,22 @@ func slotNotified(s string, notify bool) (cte, ref string) {
     notified AS (
       SELECT pg_notify(` + schema.NotifyChannelSQL(s) + `, $1::text)
       FROM results WHERE frees LIMIT 1
-    )`, notifiedRef
+    )`, notifiedCond
+}
+
+// whereAll returns a WHERE clause, with a leading space, of the conditions that are not empty
+// joined by AND, or "" when every one is empty.
+func whereAll(conds ...string) string {
+	var kept []string
+	for _, c := range conds {
+		if c != "" {
+			kept = append(kept, c)
+		}
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	return " WHERE " + strings.Join(kept, " AND ")
 }
 
 // settledFreed is settledCountAndIds plus "freed": whether a settled row may have freed a slot, so
@@ -714,7 +729,7 @@ func CompleteJobs(s, table string, includeQueued, fenced, notify bool) string {
 	if fenced {
 		fence = attemptFence(4)
 	}
-	notified, ref := slotNotified(s, notify)
+	notified, cond := slotNotified(s, notify)
 	return `
     WITH results AS (
       UPDATE ` + q(s, table) + `
@@ -731,8 +746,7 @@ func CompleteJobs(s, table string, includeQueued, fenced, notify bool) string {
     )` + notified + flowNotified(s) + `
     SELECT COUNT(*), COALESCE(array_agg(id), '{}'::uuid[]) AS ids, COALESCE(bool_or(frees), false) AS freed,
       COALESCE(bool_or(blocking), false) AS blocking
-    FROM results
-    WHERE (SELECT count(*) FROM flow_notified) >= 0` + strings.Replace(ref, " WHERE ", " AND ", 1) + `
+    FROM results` + whereAll(`(SELECT count(*) FROM flow_notified) >= 0`, cond) + `
   `
 }
 
@@ -745,7 +759,7 @@ func CancelJobs(s, table string, fenced, notify bool) string {
 	if fenced {
 		fence = attemptFence(3)
 	}
-	notified, ref := slotNotified(s, notify)
+	notified, cond := slotNotified(s, notify)
 	return `
     WITH results as (
       UPDATE ` + q(s, table) + `
@@ -757,7 +771,7 @@ func CancelJobs(s, table string, fenced, notify bool) string {
         ` + fence + `
       RETURNING id, ` + freesSlot + ` AS frees
     )` + notified + `
-    ` + settledFreed + ref + `
+    ` + settledFreed + whereAll(cond) + `
   `
 }
 
@@ -878,7 +892,7 @@ func DeleteJobsByID(s, table string, fenced, notify bool) string {
 	if fenced {
 		fence = attemptFence(3)
 	}
-	notified, ref := slotNotified(s, notify)
+	notified, cond := slotNotified(s, notify)
 	return `
     WITH results as (
       DELETE FROM ` + q(s, table) + `
@@ -892,7 +906,7 @@ func DeleteJobsByID(s, table string, fenced, notify bool) string {
       (COUNT(*) FILTER (WHERE state IN ('` + StateCompleted + `', '` + StateCancelled + `')
         AND completed_on <= ` + retainedOn(s) + `))::int AS retained,
       COALESCE(bool_or(frees), false) AS freed
-    FROM results` + ref + `
+    FROM results` + whereAll(cond) + `
   `
 }
 
@@ -1257,9 +1271,12 @@ func queueNotified(s string) string {
       LIMIT 1`
 }
 
-// notifiedRef is the WHERE clause that makes a fail statement's final SELECT reference the
-// "notified" CTE. It is always true.
-const notifiedRef = ` WHERE (SELECT count(*) FROM notified) >= 0`
+// notifiedCond is the condition that makes a statement's final SELECT reference its "notified"
+// CTE, so Postgres evaluates it. It is always true.
+const notifiedCond = `(SELECT count(*) FROM notified) >= 0`
+
+// notifiedRef is notifiedCond as the WHERE clause of a final SELECT that has no other condition.
+const notifiedRef = ` WHERE ` + notifiedCond
 
 // ---------------------------------------------------------------------------------------------
 // Reads
