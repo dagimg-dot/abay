@@ -167,8 +167,8 @@ type Config struct {
 	FlowInterval time.Duration
 
 	// StartAttempts is how many times Start tries before it returns the last error. Default 1.
-	// Between attempts it waits 1s, doubling to at most 30s. Configuration errors are never
-	// retried.
+	// Between attempts it waits 1s, doubling to at most 30s. Configuration errors,
+	// ErrSchemaTooNew and ErrSchemaCaseVariant are never retried.
 	StartAttempts int
 
 	// ListenNotify keeps a dedicated LISTEN connection open while the client is started, so a

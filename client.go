@@ -278,7 +278,7 @@ func (c *Client) startAttempts(ctx context.Context, call *startCall) error {
 		if err == nil {
 			return nil
 		}
-		if attempt >= attempts || errors.Is(err, ErrInvalidConfig) || ctx.Err() != nil {
+		if attempt >= attempts || !startRetryable(err) || ctx.Err() != nil {
 			return err
 		}
 		if attempt == 1 {
@@ -288,8 +288,7 @@ func (c *Client) startAttempts(ctx context.Context, call *startCall) error {
 				Data:    map[string]any{"type": WarningStartRetry, "attempts": attempts, "error": err.Error()},
 			})
 		}
-		wait := min(time.Second<<(attempt-1), maxStartRetryDelay)
-		timer := time.NewTimer(wait)
+		timer := time.NewTimer(startRetryDelay(attempt))
 		select {
 		case <-timer.C:
 		case <-call.cancel:
@@ -300,6 +299,19 @@ func (c *Client) startAttempts(ctx context.Context, call *startCall) error {
 			return err
 		}
 	}
+}
+
+// startRetryable reports whether a failed Start attempt is worth trying again. A configuration
+// error, a schema newer than this build and a case-variant schema fail every attempt the same way.
+func startRetryable(err error) bool {
+	return !errors.Is(err, ErrInvalidConfig) && !errors.Is(err, ErrSchemaTooNew) && !errors.Is(err, ErrSchemaCaseVariant)
+}
+
+// startRetryDelay is the wait after the attempt-th failed Start attempt: 1s, doubling to at most
+// maxStartRetryDelay. The shift is bounded, so a large StartAttempts cannot overflow it into a
+// negative or zero wait.
+func startRetryDelay(attempt int) time.Duration {
+	return min(time.Second<<min(max(attempt-1, 0), 5), maxStartRetryDelay)
 }
 
 // startOnce is one start attempt, the attempt-th of this Start. It either leaves a fully started

@@ -245,6 +245,20 @@ func TestStartRetries(t *testing.T) {
 	}
 }
 
+// The wait between Start attempts doubles from 1s to maxStartRetryDelay and stays there, however
+// many attempts are configured: the shift must not overflow into a negative or zero wait.
+func TestStartRetryDelay(t *testing.T) {
+	t.Parallel()
+	for attempt, want := range map[int]time.Duration{
+		1: time.Second, 2: 2 * time.Second, 5: 16 * time.Second, 6: maxStartRetryDelay,
+		35: maxStartRetryDelay, 64: maxStartRetryDelay, 65: maxStartRetryDelay, 1 << 20: maxStartRetryDelay,
+	} {
+		if got := startRetryDelay(attempt); got != want {
+			t.Errorf("startRetryDelay(%d) = %s, want %s", attempt, got, want)
+		}
+	}
+}
+
 func TestStopAbandonsStartRetry(t *testing.T) {
 	t.Parallel()
 	retrying := make(chan struct{}, 1)
@@ -300,9 +314,21 @@ func TestStartCaseVariant(t *testing.T) {
 	t.Cleanup(func() { testdb.Drop(t, upper.Schema) })
 	startClient(t, upper)
 
-	c := newClient(t, cfg)
+	// The conflict fails every attempt the same way, so it is not retried.
+	rec := &recorder{}
+	retried := cfg
+	retried.StartAttempts = 3
+	retried.OnWarning = rec.onWarning
+	c := newClient(t, retried)
+	began := time.Now()
 	if err := c.Start(ctx); !errors.Is(err, ErrSchemaCaseVariant) {
 		t.Fatalf("want ErrSchemaCaseVariant, got %v", err)
+	}
+	if elapsed := time.Since(began); elapsed >= time.Second {
+		t.Errorf("Start waited %s before returning ErrSchemaCaseVariant", elapsed)
+	}
+	if ws := rec.warningsOf(WarningStartRetry); len(ws) != 0 {
+		t.Errorf("ErrSchemaCaseVariant was retried: %+v", ws)
 	}
 	cfg.AllowSchemaCaseVariant = true
 	startClient(t, cfg)
