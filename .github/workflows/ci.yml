@@ -97,7 +97,9 @@ jobs:
   # and run the tests that need none. ABAY_TEST_DATABASE_URL points at a port nothing listens on,
   # so every database test skips here; the PostgreSQL matrix above runs them. The examples in the
   # root package cannot skip and stop the test binary without a database, so -run '^Test' leaves
-  # them out. Every other package is under internal/.
+  # them out. The Testing guide's tests (example_testing_test.go) are shown on the docs page as a
+  # reader would write them, without a skip, so -skip leaves them out too. Every other package is
+  # under internal/.
   portable:
     name: test (${{ matrix.os }}, no database)
     runs-on: ${{ matrix.os }}
@@ -135,4 +137,4 @@ jobs:
             race=
           fi
           go test $race -count=1 ./internal/...
-          go test $race -count=1 -run '^Test' .
+          go test $race -count=1 -run '^Test' -skip '^TestWelcomeEmail' .
