@@ -11,7 +11,7 @@ export default defineConfig({
       title: "abay",
       description: "A PostgreSQL-backed job queue for Go, ported from pg-boss.",
       social: [{ icon: "github", label: "GitHub", href: repo }],
-      customCss: ["./src/styles/tokens.css", "./src/styles/custom.css"],
+      customCss: ["./src/styles/tokens.css", "./src/styles/custom.css", "./src/styles/scrollbars.css"],
       favicon: "/favicon.svg",
       // Link previews for the docs pages: the same card as the landing page (og/card.html).
       head: [
