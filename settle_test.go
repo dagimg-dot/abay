@@ -331,6 +331,39 @@ func TestFailKeepsRetentionWindow(t *testing.T) {
 	}
 }
 
+// A fail that ends a job failed keeps its start_after and keep_until, as only a retry waits: a fail
+// for good (an undecodable payload) with retries left, and a fail whose retry_count is past its
+// retry_limit, as after Update lowered the limit of a job in retry.
+func TestFailTerminalKeepsStartAfter(t *testing.T) {
+	t.Parallel()
+	c := jobsClient(t, QueueOptions{})
+	opts := SendOptions{RetryLimit: Ptr(5), RetryDelay: Ptr(time.Hour), Retention: time.Minute}
+	same := func(id string, before *Job) {
+		t.Helper()
+		j := wantState(t, c, "q", id, JobFailed)
+		if !j.StartAfter.Equal(before.StartAfter) || !j.KeepUntil.Equal(before.KeepUntil) {
+			t.Fatalf("failed job moved: start_after %v -> %v, keep_until %v -> %v",
+				before.StartAfter, j.StartAfter, before.KeepUntil, j.KeepUntil)
+		}
+	}
+
+	final := mustSend(t, c, "q", badOrder, opts)
+	before := mustGetJob(t, c, "q", final)
+	if jobs, err := NewTypedQueue[order](c, "q").Fetch(bg, FetchOptions{}); err != nil || len(jobs) != 0 {
+		t.Fatalf("typed Fetch of an undecodable job = %d jobs, %v", len(jobs), err)
+	}
+	same(final, before)
+
+	over := mustSend(t, c, "q", nil, opts)
+	before = mustGetJob(t, c, "q", over)
+	fetchOne(t, c, "q", over)
+	execSQL(t, c, `UPDATE `+c.Schema()+`.job SET retry_count = 2, retry_limit = 0 WHERE id = $1`, over)
+	if _, err := c.FailByID(bg, "q", []string{over}, nil, SettleOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	same(over, before)
+}
+
 // failureTest dead letter cases: the copy, its provenance, and its settings from the dead letter
 // queue.
 func TestFailDeadLetter(t *testing.T) {

@@ -1067,9 +1067,12 @@ func failJobsBody(s, table, where, output string, forceTerminal bool) string {
           ELSE '` + StateFailed + `'::` + jobState + `
           END`
 	completedOn := `CASE WHEN retry_count < retry_limit THEN NULL ELSE ` + now + ` END`
+	// A job that ends failed keeps its start_after, and so its keep_until: only a retry waits.
+	retries := `retry_count < retry_limit`
 	if forceTerminal {
 		state = `'` + StateFailed + `'::` + jobState
 		completedOn = now
+		retries = `false`
 	}
 	return `deleted_jobs AS (
       DELETE FROM ` + jobs + `
@@ -1117,7 +1120,7 @@ func failJobsBody(s, table, where, output string, forceTerminal bool) string {
         source_root_id,
         trace_context
       FROM deleted_jobs, LATERAL (
-        SELECT CASE WHEN retry_count = retry_limit THEN start_after
+        SELECT CASE WHEN NOT (` + retries + `) THEN start_after
              WHEN NOT retry_backoff THEN ` + now + ` + retry_delay * interval '1'
              ELSE ` + now + ` + LEAST(
                retry_delay_max,
