@@ -206,7 +206,10 @@ extract-b ──┘</pre>
 
     <footer class="foot">
       <div class="wrap foot-row">
-        <span>MIT licensed. Design and SQL derived from <a href="https://github.com/timgit/pg-boss">pg-boss</a> (MIT).</span>
+        <div class="foot-sign">
+          <a class="foot-brand" href="/" aria-label="abay home"><LogoMark />abay</a>
+          <span>MIT licensed. Design and SQL derived from <a href="https://github.com/timgit/pg-boss">pg-boss</a> (MIT).</span>
+        </div>
         <span class="foot-links"><a href="/start/introduction/">Docs</a><a href={repo}>GitHub</a></span>
       </div>
     </footer>
@@ -350,9 +353,13 @@ extract-b ──┘</pre>
 
   /* Footer */
   .foot { border-top: 1px solid var(--ab-border); }
-  .foot-row { display: flex; justify-content: space-between; gap: 16px; padding-top: 28px; padding-bottom: 28px; font-size: 14px; color: var(--ab-subtle); }
+  .foot-row { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; padding-top: 48px; padding-bottom: 32px; font-size: 14px; color: var(--ab-subtle); }
   .foot a { color: var(--ab-muted); }
   .foot-links { display: flex; gap: 20px; }
+  /* Sign-off: the mark in grey, a quiet maker's mark above the licence line. */
+  .foot-sign { display: flex; flex-direction: column; gap: 14px; }
+  .foot-brand { display: inline-flex; align-items: center; gap: 8px; width: fit-content; font-size: 20px; font-weight: 600; letter-spacing: -0.03em; text-decoration: none; color: var(--ab-text) !important; --ab-mark-color: var(--ab-subtle); }
+  .foot-brand .ab-mark { width: 26px; height: 26px; }
 
   /* Below 900px every multi-column layout becomes one column. */
   @media (max-width: 900px) {
@@ -363,7 +370,7 @@ extract-b ──┘</pre>
     .row { grid-template-columns: minmax(0, 1fr); gap: 24px; }
     .stats { grid-template-columns: minmax(0, 1fr); gap: 14px; }
     .fixes { grid-template-columns: minmax(0, 1fr); gap: 32px; }
-    .foot-row { flex-direction: column; }
+    .foot-row { flex-direction: column; align-items: flex-start; }
   }
   @media (max-width: 600px) {
     .nav-wide { display: none; }
