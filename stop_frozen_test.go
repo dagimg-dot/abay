@@ -2,6 +2,7 @@ package abay
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/url"
@@ -176,26 +177,21 @@ func TestStopFrozenServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	running := make(chan struct{}, 1)
+	cancelled := make(chan time.Time, 1)
 	if _, err := c.Work(bg, "q", func(ctx context.Context, _ []*Job) error {
 		select {
 		case running <- struct{}{}:
 		default:
 		}
 		<-ctx.Done()
+		if errors.Is(context.Cause(ctx), ErrShutdown) {
+			cancelled <- time.Now()
+		}
 		return ctx.Err()
 	}, WorkOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-running:
-	case <-time.After(eventually):
-		t.Fatal("the handler never ran")
-	}
-
-	// Let the pool's connections sit idle past pgxpool's one-second ping threshold, then freeze.
-	time.Sleep(1500 * time.Millisecond)
-	p.freeze()
-	time.Sleep(time.Second)
+	freezeWhileRunning(t, p, running)
 
 	bound := cfg.StopTimeout + StopHandlerWait + stopFinalTimeout + 2*time.Second
 	start := time.Now()
@@ -205,6 +201,17 @@ func TestStopFrozenServer(t *testing.T) {
 	case err := <-stopped:
 		took := time.Since(start)
 		t.Logf("Stop(context.Background()) returned after %s with the server frozen (bound %s): %v", took.Round(time.Millisecond), bound, err)
+		// The fail of the held job cannot land, but it holds the handler's cancellation back for
+		// stopFailWait at most: the handler is cancelled with ErrShutdown well inside
+		// StopHandlerWait, not when Stop's last step ends the runtime.
+		select {
+		case at := <-cancelled:
+			if late := at.Sub(start); late > cfg.StopTimeout+stopFailWait+time.Second {
+				t.Errorf("handler cancelled with ErrShutdown %s after Stop began, want within %s", late.Round(time.Millisecond), cfg.StopTimeout+stopFailWait+time.Second)
+			}
+		default:
+			t.Error("the handler was not cancelled with ErrShutdown by the time Stop returned")
+		}
 	case <-time.After(bound):
 		p.thaw()
 		<-stopped
@@ -212,4 +219,60 @@ func TestStopFrozenServer(t *testing.T) {
 			bound, time.Since(start.Add(bound)).Round(time.Millisecond))
 	}
 	p.thaw()
+}
+
+// freezeWhileRunning waits for a handler to signal running, lets the pool's connections sit idle
+// past pgxpool's one-second ping threshold, then freezes p.
+func freezeWhileRunning(t *testing.T, p *freezeProxy, running <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-running:
+	case <-time.After(eventually):
+		t.Fatal("the handler never ran")
+	}
+	time.Sleep(1500 * time.Millisecond)
+	p.freeze()
+	time.Sleep(time.Second)
+}
+
+// A handler that ignores its cancellation is named in Stop's HandlersRunningError even while the
+// server answers nothing, so the fail of its held job can never land.
+func TestStopFrozenServerReportsRunningHandler(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t)
+	direct := cfg
+	p := newFreezeProxy(t, dbAddr(t))
+	cfg.ConnString = p.via()
+	cfg.StopTimeout = time.Second
+
+	setup := startClient(t, direct)
+	mustCreate(t, setup, "q", QueueOptions{})
+	c := newClient(t, cfg)
+	if err := c.Start(bg); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := c.Send(bg, "q", nil, SendOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	running := make(chan struct{}, 1)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	if _, err := c.Work(bg, "q", func(context.Context, []*Job) error {
+		select {
+		case running <- struct{}{}:
+		default:
+		}
+		<-release
+		return nil
+	}, WorkOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	freezeWhileRunning(t, p, running)
+
+	err := c.Stop(bg)
+	p.thaw()
+	var hr *HandlersRunningError
+	if !errors.Is(err, ErrHandlersRunning) || !errors.As(err, &hr) || hr.Count != 1 {
+		t.Fatalf("Stop with a handler ignoring its cancellation and the server frozen = %v, want a HandlersRunningError naming 1 handler", err)
+	}
 }

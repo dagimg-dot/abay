@@ -539,19 +539,37 @@ func (w *worker) process(jobs []*Job) {
 		case herr = <-done:
 			herr, finished = returned(herr), true
 		default:
-			// Stop's grace is over: fail what is held before cancelling, so the handler's own
-			// completion finds nothing to settle, then wait for the handler to see its
-			// cancellation, until Stop gives up on it (StopHandlerWait, or its context ends).
-			stopHeartbeat()
-			if held := b.held(); len(held) > 0 {
-				w.settle(settleFail, held, shutdownActiveOutput)
-			}
+			// Stop's grace is over. The batch counts as cancelled by Stop from here, so a handler
+			// still running when Stop gives up on it is named in its HandlersRunningError whatever
+			// the database does.
 			w.gen.cancelledByStop(b)
+			// Fail what is held before cancelling, so the handler's own completion finds nothing
+			// to settle. A database slow to answer (a touch in flight, or the fail itself) holds
+			// the cancellation back for at most stopFailWait; the fail then finishes on its own.
+			failed := make(chan struct{})
+			go func() {
+				defer close(failed)
+				stopHeartbeat()
+				if held := b.held(); len(held) > 0 {
+					w.settle(settleFail, held, shutdownActiveOutput)
+				}
+			}()
+			wait := time.NewTimer(stopFailWait)
+			select {
+			case <-failed:
+			case <-wait.C:
+			case <-w.gen.hard:
+			}
+			wait.Stop()
 			cancel(ErrShutdown)
+			// Wait for the handler to see its cancellation, until Stop gives up on it
+			// (StopHandlerWait, or its context ends), then for the fail, which Stop's final budget
+			// bounds.
 			select {
 			case <-done:
 			case <-w.gen.hard:
 			}
+			<-failed
 			return
 		}
 	}

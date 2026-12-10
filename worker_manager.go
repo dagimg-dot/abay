@@ -27,6 +27,12 @@ const workerOpTimeout = time.Minute
 // waits without a bound.
 const StopHandlerWait = 3 * time.Second
 
+// stopFailWait is how long the end of Stop's grace waits for the fail of a batch's held jobs before
+// it cancels the batch's handler anyway, so a database that does not answer cannot hold the
+// cancellation back past StopHandlerWait. The fail keeps running and is fenced as every settle is.
+// abay choice.
+const stopFailWait = time.Second
+
 // Messages stored as output on jobs a shutdown fails, as pg-boss stores its own (as {"value": ...}).
 const (
 	shutdownActiveOutput  = "abay shut down while active"
