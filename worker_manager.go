@@ -446,7 +446,8 @@ func (n *notifier) start(c *Client, rt *runtime) error {
 		},
 		OnWarning: func(err error, msg string) {
 			m.listening.Store(false)
-			c.warn(Warning{
+			// The listener's goroutine must not block, and the database is likely unreachable now.
+			c.warnAsync(Warning{
 				Type:    WarningListenNotifyUnavailable,
 				Message: fmt.Sprintf("%s: %v", msg, err),
 				Data:    map[string]any{"type": WarningListenNotifyUnavailable, "instance": c.instanceID, "error": err.Error()},

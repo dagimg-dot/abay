@@ -599,6 +599,16 @@ func (c *Client) warn(w Warning) {
 	}
 }
 
+// warnAsync is warn for code that must not wait on the database, such as the listener's goroutine,
+// whose warning fires when the database is unreachable: the warning goes to OnWarning at once and
+// its row is written in the background.
+func (c *Client) warnAsync(w Warning) {
+	c.emitWarning(w)
+	if s := c.warnings.Load(); s != nil {
+		s.persistAsync(w)
+	}
+}
+
 // emitWarning hands a warning to Config.OnWarning.
 func (c *Client) emitWarning(w Warning) {
 	if c.cfg.onWarning == nil {

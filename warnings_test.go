@@ -856,6 +856,42 @@ func TestWarningConfig(t *testing.T) {
 	}
 }
 
+// The listener's warning is written in the background: a write the database does not answer holds
+// neither the listener's goroutine nor Stop, which waits for it within its final budget only.
+// Before, the listener wrote it on its own goroutine, and Stop waited for that goroutine until the
+// write timed out.
+func TestWarningListenerWriteDoesNotBlock(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t)
+	cfg.ListenNotify = Ptr(false)
+	setup := startClient(t, cfg)
+	s := setup.Schema()
+	execSQL(t, setup, `CREATE FUNCTION `+s+`.hang() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(60); RETURN NEW; END $$`)
+	execSQL(t, setup, `CREATE TRIGGER hang BEFORE INSERT ON `+s+`.warning FOR EACH ROW EXECUTE FUNCTION `+s+`.hang()`)
+
+	rec := &recorder{}
+	cfg.ListenNotify = nil
+	cfg.ListenConnString = "postgres://abay:abay@127.0.0.1:1/abay?sslmode=disable&connect_timeout=2"
+	cfg.PersistWarnings = true
+	cfg.OnError = rec.onError
+	cfg.OnWarning = rec.onWarning
+	c := newClient(t, cfg)
+	c.writeTimeout = 30 * time.Second
+	if err := c.Start(bg); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, eventually, "the listener warning", func() bool {
+		return len(rec.warningsOf(WarningListenNotifyUnavailable)) > 0
+	})
+	began := time.Now()
+	if err := c.Stop(bg); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took > stopFinalTimeout+2*time.Second {
+		t.Fatalf("Stop took %s behind a hanging listener warning write, want within its final budget %s", took.Round(time.Millisecond), stopFinalTimeout)
+	}
+}
+
 // A write that cannot finish gives up after the write timeout, is reported to OnError once, and
 // the code that warned goes on: a supervise pass whose backlog write hangs on a trigger finishes
 // its later steps, and a direct warning behind a table lock returns.

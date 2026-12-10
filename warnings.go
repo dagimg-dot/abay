@@ -37,7 +37,8 @@ type persistence int
 const (
 	// persistNone: emitted only. pg-boss's startup and configuration warnings (events.md).
 	persistNone persistence = iota
-	// persistEach: one row per warning, written before warn returns (emitAndPersistWarning).
+	// persistEach: one row per warning, written before warn returns (emitAndPersistWarning), or
+	// in its own goroutine through warnAsync.
 	persistEach
 	// persistTallied: the first at once, then a count per window (manager.ts #recordOverrun).
 	persistTallied
@@ -122,6 +123,22 @@ func (s *warningSink) persist(w Warning) {
 	case persistTallied:
 		s.record(w)
 	}
+}
+
+// persistAsync is persist with a persistEach write run in its own goroutine, counted with the
+// writes in flight that Stop's flush waits for.
+func (s *warningSink) persistAsync(w Warning) {
+	if persistenceOf(w.Type) != persistEach {
+		s.persist(w)
+		return
+	}
+	if !s.begin() {
+		return
+	}
+	go func() {
+		defer s.writes.Done()
+		s.insert(warningRow{typ: w.Type, message: w.Message, data: w.Data})
+	}()
 }
 
 // begin counts a write in flight, or reports false once the sink is closed.
