@@ -42,10 +42,35 @@ func TestResolve(t *testing.T) {
 
 func TestNormalizeSchemaName(t *testing.T) {
 	t.Parallel()
-	for in, want := range map[string]string{`"pgboss"`: "pgboss", "pgboss": "pgboss", `"PgBoss"`: `"PgBoss"`, "PgBoss": "PgBoss", `"a-b"`: `"a-b"`} {
+	for in, want := range map[string]string{
+		`"pgboss"`: "pgboss", "pgboss": "pgboss", `"PgBoss"`: `"PgBoss"`, `"a-b"`: `"a-b"`,
+		// An unquoted name is folded as PostgreSQL folds it, so every spelling of one schema
+		// shares its advisory locks and NOTIFY channel.
+		"PgBoss": "pgboss", "PGBOSS": "pgboss",
+	} {
 		if got := pgdb.NormalizeSchemaName(in); got != want {
 			t.Errorf("NormalizeSchemaName(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// Every spelling of one schema derives the same lock name and channel; a quoted name that keeps
+// its case derives others.
+func TestSchemaSpellingsShareDerivedNames(t *testing.T) {
+	t.Parallel()
+	for _, spellings := range [][]string{{"myschema", "MySchema", "MYSCHEMA", `"myschema"`}} {
+		lock, channel := lockNameForTest(spellings[0], "k"), NotifyChannelSQL(spellings[0])
+		for _, s := range spellings[1:] {
+			if got := lockNameForTest(s, "k"); got != lock {
+				t.Errorf("lock name of %s = %q, of %s = %q", s, got, spellings[0], lock)
+			}
+			if got := NotifyChannelSQL(s); got != channel {
+				t.Errorf("channel of %s = %s, of %s = %s", s, got, spellings[0], channel)
+			}
+		}
+	}
+	if lockNameForTest(`"MySchema"`, "k") == lockNameForTest("MySchema", "k") {
+		t.Error(`"MySchema" and MySchema are different schemas but share a lock name`)
 	}
 }
 

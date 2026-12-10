@@ -235,7 +235,7 @@ func TestChannelName(t *testing.T) {
 	cases := map[string]string{
 		"pgboss":        "pgboss",
 		`"pgboss"`:      "pgboss",
-		"PgBoss":        "PgBoss",
+		"PgBoss":        "pgboss",
 		`"My-Schema"`:   `"My-Schema"`,
 		"abay_t_abc123": "abay_t_abc123",
 	}

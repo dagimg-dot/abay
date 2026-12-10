@@ -8,6 +8,7 @@ import (
 	"errors"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -100,14 +101,19 @@ func AdvisoryLockName(schema, key string) string {
 var redundantlyQuoted = regexp.MustCompile(`^"[a-z_][a-z0-9_]*"$`)
 
 // NormalizeSchemaName canonicalizes a configured schema string for the values derived from it
-// rather than looked up in the catalog: the advisory lock key and the NOTIFY channel. It only
-// strips quotes that change nothing ("pgboss" becomes pgboss), and leaves every other spelling
-// untouched, which keeps the derived values identical to pg-boss's.
+// rather than looked up in the catalog: the advisory lock key and the NOTIFY channel. Every
+// spelling of one PostgreSQL schema gives the same result, so clients configured with MySchema,
+// myschema and "myschema" share their locks and their channel. An unquoted name is folded to
+// lower case, as PostgreSQL folds it; quotes that change nothing are stripped ("pgboss" becomes
+// pgboss); a quoted name that needs its quotes keeps them, so it never matches an unquoted one.
 func NormalizeSchemaName(schema string) string {
 	if redundantlyQuoted.MatchString(schema) {
 		return schema[1 : len(schema)-1]
 	}
-	return schema
+	if strings.HasPrefix(schema, `"`) {
+		return schema
+	}
+	return strings.ToLower(schema)
 }
 
 func setTimeouts(ctx context.Context, tx pgx.Tx) error {
