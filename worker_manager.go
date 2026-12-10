@@ -46,8 +46,9 @@ type workerHooks struct {
 	beforeFetch func(queue string) error
 	// afterFetch runs after a fetch returned, before its jobs are looked at.
 	afterFetch func(queue string, jobs []*Job)
-	// beforeSettle runs before each complete, fail or touch statement; an error replaces its result.
-	beforeSettle func(op string) error
+	// beforeSettle runs before each complete, fail or touch statement, with the statement's context;
+	// an error replaces its result.
+	beforeSettle func(ctx context.Context, op string) error
 	// afterClaim runs after each claim statement of a fetch with group concurrency, Fetch's
 	// included, before the claim is counted for its give-back. attempt counts from 1.
 	afterClaim func(queue string, attempt int, jobs []*Job)

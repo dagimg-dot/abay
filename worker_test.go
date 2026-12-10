@@ -383,6 +383,44 @@ func TestWorkFencedSettleAfterReclaim(t *testing.T) {
 // transientErr is a connection failure as the server reports it (SQLSTATE class 08).
 var transientErr = &pgconn.PgError{Code: "08006", Message: "connection failure"}
 
+// A handler that returns while a heartbeat touch hangs is completed at once: stopping the heartbeat
+// cancels the touch instead of waiting for the database to answer it.
+func TestWorkHeartbeatStopCancelsTouch(t *testing.T) {
+	t.Parallel()
+	e := newWorkEnv(t, nil)
+	mustCreate(t, e.c, "q", QueueOptions{Heartbeat: 10 * time.Second})
+	id := mustSend(t, e.c, "q", nil, SendOptions{})
+	touching := make(chan struct{})
+	var once sync.Once
+	e.c.workers.hooks.beforeSettle = func(ctx context.Context, op string) error {
+		if op != "touch" {
+			return nil
+		}
+		once.Do(func() { close(touching) })
+		// A touch the database does not answer: it ends only with its context.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(30 * time.Second):
+			return nil
+		}
+	}
+	returned := make(chan time.Time, 1)
+	mustWorkJob(t, e.c, "q", func(context.Context, *Job) error {
+		<-touching
+		returned <- time.Now()
+		return nil
+	}, WorkOptions{PollingInterval: 30 * time.Second, HeartbeatRefresh: 50 * time.Millisecond})
+	at := <-returned
+	waitFor(t, 5*time.Second, "job completed behind a hanging touch", func() bool {
+		return mustGetJob(t, e.c, "q", id).State == JobCompleted
+	})
+	t.Logf("completed %s after the handler returned", time.Since(at).Round(time.Millisecond))
+	if errs := e.rec.workErrs(); len(errs) != 0 {
+		t.Fatalf("errors reported: %v", errs)
+	}
+}
+
 // pg-boss 12.40.0: a settle that lost its connection runs again, at most twice.
 func TestWorkSettleRetryTransient(t *testing.T) {
 	t.Parallel()
@@ -397,7 +435,7 @@ func TestWorkSettleRetryTransient(t *testing.T) {
 			id := mustSend(t, e.c, "q", nil, SendOptions{})
 			var tries atomic.Int32
 			e.c.workers.settleDelays = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
-			e.c.workers.hooks.beforeSettle = func(op string) error {
+			e.c.workers.hooks.beforeSettle = func(_ context.Context, op string) error {
 				if op == "complete" && tries.Add(1) <= tc.failures {
 					return transientErr
 				}

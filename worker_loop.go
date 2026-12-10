@@ -615,8 +615,9 @@ func (w *worker) process(jobs []*Job) {
 }
 
 // startHeartbeat touches the batch's jobs while the handler runs when any of them has a Heartbeat,
-// and cancels a job whose claim the touch finds gone (pg-boss #925). The returned function stops it
-// and waits for a touch in flight.
+// and cancels a job whose claim the touch finds gone (pg-boss #925). The returned function stops it:
+// it cancels a touch in flight, so a database slow to answer cannot hold back the batch's complete
+// or fail behind a touch nobody needs any more, and waits for the goroutine to end.
 func (w *worker) startHeartbeat(b *batch) func() {
 	var smallest time.Duration
 	for _, j := range b.jobs {
@@ -631,7 +632,7 @@ func (w *worker) startHeartbeat(b *batch) func() {
 	if every == 0 {
 		every = smallest / 2
 	}
-	stop := make(chan struct{})
+	ctx, stop := context.WithCancel(w.gen.rt.ctx)
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
@@ -639,7 +640,7 @@ func (w *worker) startHeartbeat(b *batch) func() {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-stop:
+			case <-ctx.Done():
 				return
 			case <-ticker.C:
 			}
@@ -647,7 +648,12 @@ func (w *worker) startHeartbeat(b *batch) func() {
 			if len(held) == 0 {
 				return
 			}
-			res, err := w.settleOnce(settleTouch, held, nil)
+			res, err := w.settleOnce(ctx, settleTouch, held, nil)
+			if ctx.Err() != nil {
+				// Stopped while the touch ran: its result is not needed, and a touch cut short says
+				// nothing about the claims.
+				return
+			}
 			if err != nil && !isNotSettled(err) {
 				// A touch that could not run says nothing about the claims.
 				w.c.reportError(opError("work: touch", w.queue, err))
@@ -667,7 +673,7 @@ func (w *worker) startHeartbeat(b *batch) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			close(stop)
+			stop()
 			<-ended
 		})
 	}
@@ -682,7 +688,7 @@ func isNotSettled(err error) bool { return errors.Is(err, ErrNotSettled) }
 func (w *worker) settle(kind settleKind, jobs []*Job, output any) {
 	op := settleOps[kind]
 	for attempt := 0; ; attempt++ {
-		res, err := w.settleOnce(kind, jobs, output)
+		res, err := w.settleOnce(w.gen.rt.ctx, kind, jobs, output)
 		if err == nil {
 			return
 		}
@@ -714,12 +720,15 @@ func (w *worker) settle(kind settleKind, jobs []*Job, output any) {
 	}
 }
 
-// settleOnce runs one fenced complete, fail or touch on the runtime's pool. It works while Stop
-// is in progress, when the client's public methods already return ErrNotStarted.
-func (w *worker) settleOnce(kind settleKind, jobs []*Job, output any) (SettleResult, error) {
+// settleOnce runs one fenced complete, fail or touch on the runtime's pool, under parent (the
+// runtime's context, or one derived from it) and workerOpTimeout. It works while Stop is in
+// progress, when the client's public methods already return ErrNotStarted.
+func (w *worker) settleOnce(parent context.Context, kind settleKind, jobs []*Job, output any) (SettleResult, error) {
 	op := settleOps[kind]
+	ctx, cancel := context.WithTimeout(parent, workerOpTimeout)
+	defer cancel()
 	if h := w.m.hooks.beforeSettle; h != nil {
-		if err := h(op); err != nil {
+		if err := h(ctx, op); err != nil {
 			return SettleResult{Requested: len(jobs)}, err
 		}
 	}
@@ -732,8 +741,6 @@ func (w *worker) settleOnce(kind settleKind, jobs []*Job, output any) (SettleRes
 		return SettleResult{}, err
 	}
 	res := SettleResult{Requested: len(ids)}
-	ctx, cancel := w.gen.opCtx()
-	defer cancel()
 	rt := w.gen.rt
 	q, err := w.c.resolveQueue(ctx, rt, w.queue)
 	if err != nil {
