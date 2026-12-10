@@ -38,20 +38,41 @@ A handler's context is cancelled with one of these causes, read with `context.Ca
 
 ## A call cut short by its context
 
-When a call's context ends while its statement runs, the call returns the context's error at once, and pgx asks the server to cancel the statement in the background. The cancel lands a few milliseconds later, and until then the server can still finish the statement and commit it. So a `Send` that returned `context.DeadlineExceeded` may have created its job, and a `Complete` may have completed it. Treat that error as an unknown outcome, as after a lost connection: check, or repeat the call in a way that is safe to repeat (an `ID` or a singleton key on `Send`; settles are fenced to the attempt). How likely it is depends on pgx's query exec mode. With `exec` or `simple_protocol`, and with a statement already prepared on that connection, the server holds the whole statement, so one that was waiting on a lock runs as soon as the lock goes. abay itself runs a statement again on its own only after a deadlock or a serialization failure, where the server rolled it back, and settles again only fenced.
+When a call's context ends while its statement runs, the call returns the context's error at once, and pgx asks the server to cancel the statement in the background.
+
+- **The outcome is unknown.** The cancel lands a few milliseconds later, and until then the server can still finish the statement and commit it. So a `Send` that returned `context.DeadlineExceeded` may have created its job, and a `Complete` may have completed it.
+- **Treat it as after a lost connection:** check, or repeat the call in a way that is safe to repeat (an `ID` or a singleton key on `Send`; settles are fenced to the attempt).
+- **How likely it is depends on pgx's query exec mode.** With `exec` or `simple_protocol`, and with a statement already prepared on that connection, the server holds the whole statement, so one that was waiting on a lock runs as soon as the lock goes.
+- **abay retries only where it is safe.** It runs a statement again on its own only after a deadlock or a serialization failure, where the server rolled it back, and settles again only fenced.
 
 ## Warnings
 
-Warnings reach `OnWarning` as `abay.Warning` with a `Type`, a message and data. The types are the `Warning*` constants: `WarningStartRetry`, `WarningJobIndexes`, `WarningSlowQuery`, `WarningClockSkew`, `WarningInvalidSchedule`, `WarningHandlerOverrun`, `WarningJobNotSettled`, `WarningWorkerQueueDeleted`, `WarningListenNotifyUnavailable`, and the supervisor's warnings below. The data of `WarningHandlerOverrun`, `WarningListenNotifyUnavailable` and the `WarningXminHorizon` that says the check is disabled carry `instance`, the client's `InstanceID()`, as pg-boss's do. In `WarningXminHorizon`, `self` is true when the holder is this client's own connection or another registered abay instance's.
+Warnings reach `OnWarning` as `abay.Warning` with a `Type` (one of the `Warning*` constants), a message and data. The data of `WarningHandlerOverrun`, `WarningListenNotifyUnavailable` and the `WarningXminHorizon` that says the check is disabled carry `instance`, the client's `InstanceID()`, as pg-boss's do. The package documentation lists each type's data keys.
 
-| Warning | When | How often |
+### Runtime warnings
+
+| Warning | When | What to do |
 |---|---|---|
-| `WarningQueueBacklog` | A count found more queued (created and retry) jobs than the queue's `WarningQueueSize`, or `Config.WarningQueueSize` when that is 0. | On every count while it lasts. |
-| `WarningQueuePaused` | A monitor pass found a paused queue that holds queued jobs. | At most once an hour per queue and client, and at once when the queue is paused again. |
-| `WarningMonitorBackoff` | A pass's counts took longer than a tenth of `autovacuum_naptime`, so counting pauses until `backoffUntil`. | Each time a pass sets the pause. |
-| `WarningXminHorizon` | A job table is over its autovacuum budget, a vacuum ran and reclaimed nothing, and something holds the transaction horizon back. The data names the holder. | Once until no table is over budget, then again. Once only, with `error` in the data, when the role can read none of the places a holder can be. |
-| `WarningAutovacuumDisabled` | A job table with `autovacuum_enabled = false` is over its autovacuum budget and its dead rows grew with no vacuum. | Once until no such table is over budget, then again. |
-| `WarningIndexBloat` | A job index is bloated and the pass did not rebuild it. The message names the reason. | Once per index while it stays bloated, then again if it bloats again. |
+| `WarningStartRetry` | A `Start` attempt failed and attempts are left (`StartAttempts`). | Usually nothing: `Start` tries again. If it repeats, check that the database is reachable. |
+| `WarningJobIndexes` | `Start` found job indexes missing or not valid yet, for example while one is still being built concurrently. `Start` carries on. | Wait for the build to finish. If an index stays invalid, rebuild it. |
+| `WarningSlowQuery` | A supervisor statement took longer than `SlowQueryWarning`. | Look at the database's load, and at large or bloated job tables. |
+| `WarningClockSkew` | This instance's clock and the database's differ by a minute or more. Scheduling still runs on database time. | Fix the host's time sync. |
+| `WarningInvalidSchedule` | A stored schedule cannot be evaluated, a missed RRULE occurrence could not be caught up, or a schedule's jobs could not be sent. Once per schedule. | Check the schedule's queue exists, and set the schedule again with `Schedule`, or remove it with `Unschedule`. |
+| `WarningHandlerOverrun` | A handler is still running after its timeout: its jobs were failed and its context cancelled. The worker fetches nothing until it returns. | Make the handler return when its context is done, or raise the queue's `ExpireIn`. |
+| `WarningJobNotSettled` | A worker's `Complete` or `Fail` settled fewer jobs than it held: they expired or were claimed again while the handler ran. | The handler outran `ExpireIn` or its heartbeat. Raise `ExpireIn`, or set `Heartbeat`. |
+| `WarningWorkerQueueDeleted` | A worker stopped because its queue no longer exists. | Create the queue and call `WorkJob` or `Work` again, or drop the worker. |
+| `WarningListenNotifyUnavailable` | The LISTEN connection could not be opened or was lost. Workers poll until it is back. | Check the connection. Behind PgBouncer in transaction mode, set `ListenConnString`. |
+
+### Supervisor warnings
+
+| Warning | When | How often | What to do |
+|---|---|---|---|
+| `WarningQueueBacklog` | A count found more queued (created and retry) jobs than the queue's `WarningQueueSize`, or `Config.WarningQueueSize` when that is 0. | On every count while it lasts. | Add workers or `LocalConcurrency`, look for failing handlers, or raise the threshold. |
+| `WarningQueuePaused` | A monitor pass found a paused queue that holds queued jobs. | At most once an hour per queue and client, and at once when the queue is paused again. | `ResumeQueue`, unless the pause is meant. |
+| `WarningMonitorBackoff` | A pass's counts took longer than a tenth of `autovacuum_naptime`, so counting pauses until `backoffUntil`. | Each time a pass sets the pause. | Usually nothing. If it repeats, look for large or bloated job tables. |
+| `WarningXminHorizon` | A job table is over its autovacuum budget, a vacuum ran and reclaimed nothing, and something holds the transaction horizon back. The data names the holder; `self` is true when it is this client's own connection or another registered abay instance's. | Once until no table is over budget, then again. Once only, with `error` in the data, when the role can read none of the places a holder can be. | End the holder: a long transaction, a session idle in a transaction, a replication slot or a prepared transaction. |
+| `WarningAutovacuumDisabled` | A job table with `autovacuum_enabled = false` is over its autovacuum budget and its dead rows grew with no vacuum. | Once until no such table is over budget, then again. | Turn autovacuum back on for the table, or vacuum it yourself. |
+| `WarningIndexBloat` | A job index is bloated and the pass did not rebuild it. The message names the reason. | Once per index while it stays bloated, then again if it bloats again. | Turn `Reindex` on, let the role own the index, or run the statements `GetReindexCommands` lists. |
 
 ## Warning history
 
@@ -68,4 +89,9 @@ for _, w := range warnings {
 next, err := abayClient.GetWarnings(ctx, abay.GetWarningsOptions{Type: abay.WarningSlowQuery, Limit: 20, After: warnings[len(warnings)-1].ID})
 ```
 
-Every type is written except `WarningStartRetry` and `WarningJobIndexes`, which describe a start and would repeat on every restart. The write runs right after `OnWarning`, on abay's own pool, never in your transaction, and gives up after 5 seconds. A failed or timed-out write goes to `OnError` (op `persist warning`) and never fails the code that warned. `WarningHandlerOverrun` and `WarningJobNotSettled` can fire on every batch, so a queue's first one is written at once, the rest are counted, and one row an hour carries `count`, `since`, `until` and up to 10 `jobs` while they continue; `Stop` writes the count so far. Each supervise pass deletes the warnings older than `WarningRetentionDays` (default 365). `GetWarnings` reads the table whether or not this client writes to it. On the test database a write takes 0.04 to 0.14 ms, and on a table of 100,000 warnings (65 MB) `GetWarnings` takes 0.1 to 0.6 ms for 20 rows of any page and 3 to 7 ms for the default 1,000.
+- **What is written.** Every type except `WarningStartRetry` and `WarningJobIndexes`, which describe a start and would repeat on every restart.
+- **When.** Right after `OnWarning`, on abay's own pool, never in your transaction. Most writes run in the code that warned. The LISTEN connection's warnings and the counted rows below are written in the background, so a slow database never stalls the listener or a worker. `Stop` waits for writes in flight.
+- **Failures.** A write gives up after 5 seconds. A failed or timed-out write goes to `OnError` (op `persist warning`) and never fails the code that warned.
+- **Frequent warnings are counted.** `WarningHandlerOverrun` and `WarningJobNotSettled` can fire on every batch, so a queue's first one is written at once, the rest are counted, and one row an hour carries `count`, `since`, `until` and up to 10 `jobs` while they continue. `Stop` writes the count so far.
+- **Retention.** Each supervise pass deletes the warnings older than `WarningRetentionDays` (default 365). `GetWarnings` reads the table whether or not this client writes to it.
+- **Cost.** On the test database a write takes 0.04 to 0.14 ms, and on a table of 100,000 warnings (65 MB) `GetWarnings` takes 0.1 to 0.6 ms for 20 rows of any page and 3 to 7 ms for the default 1,000.
