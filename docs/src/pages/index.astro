@@ -77,8 +77,8 @@ const sqlCode = `SELECT abay.send('orders.assign', '{"orderId": 42}');`;
           <h1>Background jobs for Go, in PostgreSQL.</h1>
           <p class="lede">Send a job in the same transaction as your data. Workers in any of your processes pick it up.</p>
           <div class="ctas">
-            <a class="btn btn-primary" href="/start/quick-start/">Get started</a>
-            <a class="btn btn-ghost" href={repo}>GitHub</a>
+            <a class="btn btn-primary" href="/start/quick-start/"><LogoMark />Get started</a>
+            <a class="btn btn-ghost" href={repo}><span class="ic" set:html={iconGithub} />GitHub</a>
           </div>
         </div>
         <figure class="hero-code">
@@ -199,7 +199,7 @@ extract-b ──┘</pre>
           </button>
         </div>
         <p class="reqs">Go 1.25 or later. PostgreSQL 13 to 18, no extension. One dependency: pgx v5.</p>
-        <a class="btn btn-primary" href="/start/quick-start/">Get started</a>
+        <a class="btn btn-primary" href="/start/quick-start/"><LogoMark />Get started</a>
       </section>
     </main>
 
@@ -277,7 +277,8 @@ extract-b ──┘</pre>
 
   /* Buttons */
   .btn { display: inline-flex; align-items: center; gap: 8px; height: 42px; padding: 0 18px; border-radius: 10px; font-size: 15px; font-weight: 500; text-decoration: none; white-space: nowrap; transition: background 0.2s, border-color 0.2s, transform 0.1s; }
-  .btn-primary { background: var(--ab-accent); color: var(--ab-on-accent); }
+  .btn-primary { background: var(--ab-accent); color: var(--ab-on-accent); --ab-mark-color: currentColor; }
+  .btn .ab-mark { width: 18px; height: 18px; }
   .btn-primary:hover { background: var(--ab-accent-hover); }
   .btn-ghost { border: 1px solid var(--ab-border-strong); color: var(--ab-text); background: var(--ab-surface); }
   .btn-ghost:hover { border-color: var(--ab-subtle); }
