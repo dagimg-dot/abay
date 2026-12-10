@@ -334,7 +334,9 @@ func (c *Client) startOnce(ctx context.Context, attempt int) (err error) {
 	rt.ctx, rt.cancel = context.WithCancel(context.Background())
 	defer func() {
 		if err != nil {
-			c.shutdown(context.WithoutCancel(ctx), rt)
+			// A failed attempt has no handlers to wait for: what it started is stopped within
+			// Stop's final budget, not without a bound once Start's own context has ended.
+			c.shutdown(rt.final.context(), rt)
 		}
 	}()
 
