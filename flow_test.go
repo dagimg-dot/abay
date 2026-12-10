@@ -802,6 +802,32 @@ func TestFlowReleaseLatency(t *testing.T) {
 	})
 }
 
+// A flow on an existing parent that completed but was not passed on yet (its pass skipped it while
+// the flow held its lock) asks the resolver for a pass at once, instead of leaving the new child to
+// the next FlowInterval.
+func TestFlowHintsUnresolvedParent(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t)
+	cfg.ResolveFlows = nil
+	cfg.FlowInterval = time.Hour
+	c := startClient(t, cfg)
+	mustCreate(t, c, "s1", QueueOptions{})
+	mustCreate(t, c, "p1", QueueOptions{})
+	parent := mustSend(t, c, "s1", nil, SendOptions{})
+	fetchOne(t, c, "s1", parent)
+	mustComplete(t, c, "s1", parent)
+	// Completed, and still blocking: no pass has passed it on.
+	execSQL(t, c, `UPDATE `+c.Schema()+`.job SET blocking = true WHERE id = $1`, parent)
+
+	ids := mustFlow(t, c, []FlowJob{{Key: "x", Queue: "p1", DependsOnJobs: []JobRef{{Queue: "s1", ID: parent}}}})
+	waitFor(t, 5*time.Second, "the child's release", func() bool {
+		return flowState(t, c, "p1", ids["x"]) == (flowCounts{})
+	})
+	if flowState(t, c, "s1", parent).blocking {
+		t.Fatal("the parent is still blocking after the pass")
+	}
+}
+
 // With the hints off, the interval pass is the backstop: a parent completed just after a claim is
 // passed on by the next claim, one 5s interval later.
 func TestFlowReleaseBackstop(t *testing.T) {

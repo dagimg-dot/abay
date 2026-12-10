@@ -171,9 +171,10 @@ func (c *Client) Flow(ctx context.Context, jobs []FlowJob, opts FlowOptions) (ma
 	}
 
 	var due map[string][]jobRecord
+	var unresolved map[string]bool
 	run := func(db DB) error {
 		var err error
-		due, err = c.insertFlow(ctx, rt, db, flow, queues, ids)
+		due, unresolved, err = c.insertFlow(ctx, rt, db, flow, queues, ids)
 		return err
 	}
 	switch {
@@ -203,6 +204,12 @@ func (c *Client) Flow(ctx context.Context, jobs []FlowJob, opts FlowOptions) (ma
 		for name, recs := range due {
 			c.workers.inserted(name, recs)
 		}
+		// An existing parent that completed but was not passed on yet may have had its pass already:
+		// one that skipped it while this flow held its lock, so nothing would pass it on to the new
+		// children until the next FlowInterval. Ask for a pass now.
+		for name := range unresolved {
+			c.flows.hint(name)
+		}
 	}
 	return ids, nil
 }
@@ -217,7 +224,7 @@ const flowParentPasses = 3
 // insertFlow writes a validated flow on db: it locks and marks the existing parents, inserts each
 // queue's jobs in queue name order and then the dependency rows. It returns, per queue, the jobs
 // created unblocked, for the local wake.
-func (c *Client) insertFlow(ctx context.Context, rt *runtime, db DB, flow []flowJob, queues map[string]*Queue, ids map[string]string) (map[string][]jobRecord, error) {
+func (c *Client) insertFlow(ctx context.Context, rt *runtime, db DB, flow []flowJob, queues map[string]*Queue, ids map[string]string) (map[string][]jobRecord, map[string]bool, error) {
 	s := c.cfg.schema
 
 	// Existing parents: lock them, then count those not yet passed on and mark them blocking.
@@ -232,6 +239,7 @@ func (c *Client) insertFlow(ctx context.Context, rt *runtime, db DB, flow []flow
 		}
 	}
 	done := map[JobRef]bool{}
+	unresolved := map[string]bool{} // queues of existing parents completed but not passed on yet
 	if len(refs) > 0 {
 		found := map[JobRef]bool{}
 		var mark []JobRef
@@ -243,32 +251,35 @@ func (c *Client) insertFlow(ctx context.Context, rt *runtime, db DB, flow []flow
 			names, pids := refColumns(missing)
 			rows, err := db.Query(ctx, plans.LockFlowParents(s), names, pids)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			var name, id, state string
 			var blocking bool
 			_, err = pgx.ForEachRow(rows, []any{&name, &id, &state, &blocking}, func() error {
 				ref := JobRef{Queue: name, ID: id}
 				found[ref] = true
-				if state == plans.StateCompleted && !blocking {
+				switch {
+				case state == plans.StateCompleted && !blocking:
 					done[ref] = true
-				} else if !blocking {
+				case state == plans.StateCompleted:
+					unresolved[name] = true
+				case !blocking:
 					mark = append(mark, ref)
 				}
 				return nil
 			})
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			missing = slices.DeleteFunc(slices.Clone(missing), func(p JobRef) bool { return found[p] })
 		}
 		if len(missing) > 0 {
-			return nil, invalidArg("Flow: parent job %s in queue %s does not exist", missing[0].ID, missing[0].Queue)
+			return nil, nil, invalidArg("Flow: parent job %s in queue %s does not exist", missing[0].ID, missing[0].Queue)
 		}
 		if len(mark) > 0 {
 			names, pids := refColumns(mark)
 			if _, err := db.Exec(ctx, plans.SetFlowBlocking(s), names, pids); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
@@ -319,7 +330,7 @@ func (c *Client) insertFlow(ctx context.Context, rt *runtime, db DB, flow []flow
 		q, recs := queues[name], byQueue[name]
 		body, err := json.Marshal(recs)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		// Only a queue that gets a job that can run sends its NOTIFY; a blocked job wakes nobody.
 		sql := plans.InsertJobs(s, plans.InsertJobsOptions{Table: q.Table, Notify: q.Notify && len(due[name]) > 0})
@@ -329,10 +340,10 @@ func (c *Client) insertFlow(ctx context.Context, rt *runtime, db DB, flow []flow
 			got, err = pgx.CollectRows(rows, pgx.RowTo[string])
 		}
 		if err != nil {
-			return nil, c.insertError(ctx, rt, name, err)
+			return nil, nil, c.insertError(ctx, rt, name, err)
 		}
 		if len(got) != len(recs) {
-			return nil, fmt.Errorf("%w: queue %s took %d of its %d jobs. A job ID was used twice or collided with an existing "+
+			return nil, nil, fmt.Errorf("%w: queue %s took %d of its %d jobs. A job ID was used twice or collided with an existing "+
 				"job, or the queue's policy or a throttle slot refused a job. Nothing was created",
 				ErrFlowRefused, name, len(got), len(recs))
 		}
@@ -341,13 +352,13 @@ func (c *Client) insertFlow(ctx context.Context, rt *runtime, db DB, flow []flow
 	if len(edges) > 0 {
 		body, err := json.Marshal(edges)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if _, err := db.Exec(ctx, plans.InsertDependencies(s), string(body)); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return due, nil
+	return due, unresolved, nil
 }
 
 // refColumns splits refs into the aligned queue and id arrays the flow statements take.
