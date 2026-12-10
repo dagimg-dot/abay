@@ -58,7 +58,7 @@ Requires Go 1.25+ and PostgreSQL 13 to 18. The only dependency is [pgx v5](https
 
 ## Status
 
-The latest release is v0.2.0. Until v1.0.0 the API and the database schema may change in a minor release (v0.2.0, v0.3.0), and the release notes will say how to upgrade. abay has not run in production yet.
+The latest release is v0.3.0. Until v1.0.0 the API and the database schema may change in a minor release (v0.2.0, v0.3.0), and the release notes will say how to upgrade. abay has not run in production yet.
 
 ## Credits and license
 
