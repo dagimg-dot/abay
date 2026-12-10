@@ -5,8 +5,9 @@
 // In the failure row the job circles an eddy at "retry" (each loop a retry after its delay)
 // before it flows on to "failed". Afterwards the page is still: filled streams, no motion.
 //
-// Wide layouts only (three columns); the plain arrows stay where JavaScript does not run or
-// the rows stack. With reduced motion the finished state is drawn at once.
+// In three columns the streams run between the states, left to right. Where the rows stack (phones),
+// they run down a gutter on the left, from one state to the next. Without JavaScript the plain
+// arrows stay. With reduced motion the finished state is drawn at once.
 ---
 
 <script>
@@ -21,6 +22,7 @@
   const EDDY_AT = 1; // in the failure row, the eddy is at the second state (retry)
   const EDDY_R = 7;
   const EDDY_LOOPS = 2;
+  const GUTTER_X = 7; // where the rows stack: the streams' x, inside the track's left padding
 
   let tracks: Track[] = [];
   let state: "idle" | "running" | "done" = "idle";
@@ -42,22 +44,28 @@
     return "M" + l.concat(r.reverse()).map((q) => `${q[0].toFixed(1)},${q[1].toFixed(1)}`).join(" L") + "Z";
   }
 
-  function wave(x0: number, x1: number, y: number): Pt[] {
+  // Paths are drawn in a frame along the stream (a) and across it (c, negative to the left of
+  // the direction of flow), then placed: rightwards from (x, y), or downwards from (x, y).
+  type Place = (a: number, c: number) => Pt;
+  const across = (x: number, y: number): Place => (a, c) => [x + a, y + c];
+  const down = (x: number, y: number): Place => (a, c) => [x - c, y + a];
+
+  function wave(at: Place, len: number): Pt[] {
     const pts: Pt[] = [];
     for (let k = 0; k <= 48; k++) {
       const t = k / 48;
-      pts.push([x0 + (x1 - x0) * t, y + 2.5 * Math.sin(t * 2 * Math.PI) * Math.sin(t * Math.PI)]);
+      pts.push(at(len * t, 2.5 * Math.sin(t * 2 * Math.PI) * Math.sin(t * Math.PI)));
     }
     return pts;
   }
 
-  function loop(x: number, y: number, r: number): Pt[] {
-    // A loop sitting on the stream at (x, y): heading right, it turns up and round
-    // (anticlockwise on screen) and comes back down to where it started.
+  function loop(at: Place, r: number): Pt[] {
+    // A loop sitting on the start of the stream: it turns to the left of the flow, round,
+    // and comes back to where it started.
     const pts: Pt[] = [];
     for (let k = 0; k <= 48; k++) {
       const a = Math.PI / 2 - (k / 48) * 2 * Math.PI;
-      pts.push([x + r * Math.cos(a), y - r + r * Math.sin(a)]);
+      pts.push(at(r * Math.cos(a), -r + r * Math.sin(a)));
     }
     return pts;
   }
@@ -68,7 +76,7 @@
     const shape = ribbon(pts, w0, w1);
     const g = document.createElementNS(SVG, "g");
     g.innerHTML =
-      `<mask id="${id}" maskUnits="userSpaceOnUse" x="-50" y="-50" width="4000" height="400">` +
+      `<mask id="${id}" maskUnits="userSpaceOnUse" x="-50" y="-50" width="4000" height="4000">` +
       `<path fill="none" stroke="#fff" stroke-width="16" d="${d}"/></mask>` +
       `<path class="flow-bed" d="${shape}"/>` +
       `<path class="flow-water" mask="url(#${id})" d="${shape}"/>` +
@@ -102,9 +110,10 @@
       t.codes.forEach((c) => c.classList.remove("is-here"));
     });
     tracks = [];
-    if (!section || !wide.matches) return;
+    if (!section) return;
 
     section.querySelectorAll<HTMLElement>(".track").forEach((el, ti) => {
+      el.classList.add("has-flow"); // before measuring: when stacked, it opens the gutter
       const box = el.getBoundingClientRect();
       const codes = [...el.querySelectorAll<HTMLElement>("code")];
       const svg = document.createElementNS(SVG, "svg");
@@ -118,18 +127,25 @@
       let eddy: Seg | null = null;
       for (let i = 0; i < codes.length - 1; i++) {
         const a = textRect(codes[i]), b = textRect(codes[i + 1]);
-        const y = a.top + a.height / 2 - box.top;
-        const x0 = a.right - box.left + 14;
-        const x1 = b.left - box.left - 14;
+        let at: Place, len: number;
+        if (wide.matches) {
+          const x0 = a.right - box.left + 14;
+          at = across(x0, a.top + a.height / 2 - box.top);
+          len = b.left - box.left - 14 - x0;
+        } else {
+          // Down the gutter, from beside one state to beside the next.
+          const y0 = a.top + a.height / 2 - box.top + 8;
+          at = down(GUTTER_X, y0);
+          len = b.top + b.height / 2 - box.top - 8 - y0;
+        }
         // The eddy is a loop standing on the start of the stream: the job swings round it, then flows on.
-        if (ti === 1 && i === EDDY_AT) eddy = stream(svg, `eddy-${ti}`, loop(x0, y, EDDY_R), 1.4, 1.4);
-        segs.push(stream(svg, `flow-${ti}-${i}`, wave(x0, x1, y), 1, 3));
+        if (ti === 1 && i === EDDY_AT) eddy = stream(svg, `eddy-${ti}`, loop(at, EDDY_R), 1.4, 1.4);
+        segs.push(stream(svg, `flow-${ti}-${i}`, wave(at, len), 1, 3));
       }
       const dot = document.createElementNS(SVG, "circle");
       dot.classList.add("flow-dot");
       dot.setAttribute("r", "3.5");
       svg.append(dot);
-      el.classList.add("has-flow");
       tracks.push({ el, codes, segs, eddy, dot });
     });
 
@@ -196,15 +212,19 @@
   }
 
   if (section) {
-    new IntersectionObserver(
-      (entries, io) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          io.disconnect();
-          play();
-        }
-      },
-      { threshold: 0.6 },
-    ).observe(section);
+    // Starts when the first row is wholly on screen, above the bottom quarter. (Watching the whole
+    // section would never fire where the stacked rows make it taller than the screen.)
+    const first = section.querySelector(".track");
+    if (first)
+      new IntersectionObserver(
+        (entries, io) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            io.disconnect();
+            play();
+          }
+        },
+        { threshold: 1, rootMargin: "0px 0px -25% 0px" },
+      ).observe(first);
     let width = innerWidth;
     addEventListener("resize", () => {
       if (innerWidth === width) return;
@@ -223,6 +243,11 @@
   }
   .track.has-flow li::after {
     display: none; /* the streams replace the arrows */
+  }
+  @media (max-width: 900px) {
+    .track.has-flow {
+      padding-left: 26px; /* the gutter the streams run down; the eddy swings out to about 20px */
+    }
   }
   .flow {
     position: absolute;
