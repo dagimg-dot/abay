@@ -6,8 +6,14 @@ import (
 	goruntime "runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/dagimg-dot/abay/internal/testdb"
 )
 
 // abayGoroutines lists the goroutines running code of this module, leaving out those whose stack
@@ -126,6 +132,72 @@ func TestConcurrentStopSharesError(t *testing.T) {
 		if err := <-errs; !errors.Is(err, ErrHandlersRunning) {
 			t.Errorf("a concurrent Stop returned %v, want ErrHandlersRunning", err)
 		}
+	}
+}
+
+// A worker whose give-back of jobs past a LocalGroupConcurrency limit outlasts Stop's grace fails
+// the jobs it kept instead of starting a handler for them.
+func TestStopGraceEndsDuringLocalGiveBack(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t)
+	cfg.StopTimeout = time.Second
+	c := startClient(t, cfg)
+	mustCreate(t, c, "q", QueueOptions{})
+	ids := groupOf(t, c, "q", "g", "", 2)
+
+	// Once the batch is claimed, a transaction locks its rows, so the give-back of the job past
+	// the group's limit waits.
+	rt, _ := c.runtime()
+	tx, err := rt.pool.Begin(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(bg) }()
+	locked := make(chan struct{})
+	var once sync.Once
+	c.workers.hooks.afterFetch = func(_ string, jobs []*Job) {
+		if len(jobs) == 0 {
+			return
+		}
+		once.Do(func() {
+			if _, err := tx.Exec(bg, `SELECT 1 FROM `+c.Schema()+`.job WHERE id = ANY($1::uuid[]) FOR UPDATE`, ids); err != nil {
+				t.Error(err)
+			}
+			close(locked)
+		})
+	}
+	var calls atomic.Int32
+	if _, err := c.Work(bg, "q", func(context.Context, []*Job) error {
+		calls.Add(1)
+		return nil
+	}, WorkOptions{BatchSize: 2, LocalGroupConcurrency: &GroupLimit{Default: 1}, PollingInterval: 100 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	<-locked
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- c.Stop(bg) }()
+	time.Sleep(cfg.StopTimeout + 300*time.Millisecond) // the grace ends while the give-back waits
+	if err := tx.Rollback(bg); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("%d handler calls after Stop's grace ended", n)
+	}
+	pool := testdb.Pool(t, 1)
+	var states []string
+	rows, err := pool.Query(bg, `SELECT state::text || ':' || COALESCE(output::text, '') FROM `+c.Schema()+`.job WHERE id = ANY($1::uuid[]) ORDER BY state`, ids)
+	if err == nil {
+		states, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{`created:`, `retry:{"value": "abay shut down before the handler started"}`}; !slices.Equal(states, want) {
+		t.Fatalf("jobs %v, want %v", states, want)
 	}
 }
 

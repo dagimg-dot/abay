@@ -150,6 +150,13 @@ func (w *worker) run() {
 			}
 			if w.local != nil {
 				handled = w.startLocal(jobs)
+				if len(handled) > 0 && w.gen.graceExpired() {
+					// Stop's grace ended while the jobs past a local group limit went back: fail the
+					// rest rather than start a handler Stop no longer waits for.
+					w.settle(settleFail, handled, shutdownPendingOutput)
+					w.local.end(handled)
+					return
+				}
 			}
 			if len(handled) > 0 {
 				w.process(handled)
