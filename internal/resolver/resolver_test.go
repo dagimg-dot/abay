@@ -272,6 +272,9 @@ func TestHint(t *testing.T) {
 	// The claim at Start runs on the timer's goroutine, so the hinted passes can finish before it
 	// reports; Stop before then would cancel it unreported.
 	waitFor(t, "the claim's failure", func() bool { return len(log.errors()) > 0 })
+	// The first pass can release every child, since its statement runs after the gate opens. The pass
+	// for the later hints may not have begun by then, and Stop would drop it.
+	waitFor(t, "the pass for the later hints", func() bool { return passes.Load() >= 2 })
 	r.Stop()
 	// The claim at Start failed (reported), the first hinted pass, and one pass for the rest.
 	if n := passes.Load(); n != 2 {
