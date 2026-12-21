@@ -37,6 +37,10 @@ const (
 	OpReindex          = opReindex
 )
 
+// TimerRunning reports whether the timer still counts a background pass as in flight. It skips an
+// attempt that comes due before then, so a test waits for it before moving the clock on.
+func TimerRunning(s *Supervisor) bool { return s.timer.Running() }
+
 // SetBeforeStatement installs a hook that runs before every statement or batch transaction of a
 // pass. A non-nil error replaces the statement's own result. Set it before the first pass.
 func SetBeforeStatement(s *Supervisor, fn func(ctx context.Context, op, table string, queues []string) error) {

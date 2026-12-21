@@ -9,22 +9,27 @@ import (
 
 var plansGetSchedulesForPass = plans.GetSchedulesForPass
 
-// Quiet reports the work a Timekeeper has in flight: busy passes, ticks and skew checks, and how
+// Quiet reports the work a Timekeeper has in flight: busy passes, ticks and skew checks, the claim
+// timer's callback until its loop has taken the return (it skips an attempt due before that), and how
 // many timers its running loops hold armed when idle (the claim timer, the skew monitor, the
 // per-second tick, one per interval). A test whose fake clock holds exactly that many pending
 // timers, with nothing busy, has let every fired timer run to completion.
 func (tk *Timekeeper) Quiet() (busy, timers int) {
-	running := tk.current() != nil
+	r := tk.current()
 	tk.mu.Lock()
 	defer tk.mu.Unlock()
-	if running {
+	busy = tk.busy
+	if r != nil {
 		timers = 2
+		if r.claim.Running() {
+			busy++
+		}
 	}
 	if tk.secondLoop {
 		timers++
 	}
 	timers += len(tk.everyLoops)
-	return tk.busy, timers
+	return busy, timers
 }
 
 // Skew returns the measured clock skew.

@@ -55,6 +55,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -87,6 +88,8 @@ type Timer struct {
 	mu  sync.Mutex
 	cur *run
 
+	inFlight atomic.Bool // see Running
+
 	returned func() // test hook: the loop has taken a callback's return; see export_test.go
 }
 
@@ -115,6 +118,11 @@ func New(clock Clock, interval time.Duration, fn Func, opts Options) *Timer {
 
 // Interval returns the interval the Timer was created with.
 func (t *Timer) Interval() time.Duration { return t.interval }
+
+// Running reports whether the loop still counts a callback as in flight: from its launch until the
+// loop has taken its return, a moment after the callback itself ends. An attempt that comes due
+// while Running is skipped (rule 6).
+func (t *Timer) Running() bool { return t.inFlight.Load() }
 
 // Start arms the first attempt one interval from now. It does nothing while the Timer is running.
 // The loop ends at Stop or when ctx is done. A Start that finds a Stop in progress waits for it
@@ -213,6 +221,7 @@ func (t *Timer) loop(r *run) {
 	}
 	launch := func(byTimer bool) {
 		running, owned = make(chan struct{}), byTimer
+		t.inFlight.Store(true)
 		go t.call(r.ctx, running)
 	}
 	// finish handles a callback that has returned.
@@ -221,6 +230,7 @@ func (t *Timer) loop(r *run) {
 		if owned && !anchored && r.ctx.Err() == nil {
 			arm(t.interval) // rule 4, claimTimer.ts:127
 		}
+		t.inFlight.Store(false)
 		if t.returned != nil {
 			t.returned()
 		}
@@ -244,6 +254,7 @@ func (t *Timer) loop(r *run) {
 			}
 			if running != nil {
 				<-running
+				t.inFlight.Store(false)
 			}
 			return
 

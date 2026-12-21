@@ -65,8 +65,17 @@ func TestBackgroundLoop(t *testing.T) {
 		supervise(t, s, names...)
 	}
 	// barrier waits for a background pass to return: a manual pass waits for it, and a pass over a
-	// name that is no queue does nothing.
-	barrier := func() { manualPass("no-such-queue") }
+	// name that is no queue does nothing. The timer takes the return a moment later, and skips an
+	// attempt that comes due before that.
+	barrier := func() {
+		t.Helper()
+		manualPass("no-such-queue")
+		for deadline := time.Now().Add(30 * time.Second); supervisor.TimerRunning(s); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the background pass did not return")
+			}
+		}
+	}
 
 	s.Start(bg)
 	arms, err := clock.WaitArmed(bg, 1)

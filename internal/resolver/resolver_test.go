@@ -181,7 +181,7 @@ func TestIntervalClaim(t *testing.T) {
 	if _, err := clockA.WaitArmed(bg, 2); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "a's pass", func() bool { return na.reads.Load() == 1 })
+	waitFor(t, "a's pass", func() bool { return na.reads.Load() == 1 && !resolver.TimerRunning(a) })
 	if e.int(`SELECT (flow_on IS NOT NULL)::int FROM `+e.schema+`.version`) != 1 {
 		t.Fatal("flow_on was not stamped")
 	}
@@ -201,6 +201,7 @@ func TestIntervalClaim(t *testing.T) {
 	if _, err := clockA.WaitArmed(bg, 3); err != nil {
 		t.Fatal(err)
 	}
+	waitFor(t, "a's refused attempt to return", func() bool { return !resolver.TimerRunning(a) })
 	if na.reads.Load() != 1 || !e.blocked(ids["c/b"]) {
 		t.Fatalf("a ran a pass inside the interval: %d passes, child blocked %v", na.reads.Load(), e.blocked(ids["c/b"]))
 	}
