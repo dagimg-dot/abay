@@ -36,7 +36,7 @@ func TestParseValid(t *testing.T) {
 		{expr: "*/17 * * * * *", second: bitsOf(0, 17, 34, 51), minute: all60, hour: rangeMask(0, 23), dom: rangeMask(1, 31),
 			month: rangeMask(1, 12), dow: rangeMask(0, 6), domAny: true, dowAny: true, keepsRepeated: true, nonZeroSecs: true},
 		{expr: "5/20 1-10/3 0,12 1-31 * 0-7", second: bitsOf(5, 25, 45), minute: bitsOf(1, 4, 7, 10), hour: bitsOf(0, 12),
-			dom: rangeMask(1, 31), month: rangeMask(1, 12), dow: rangeMask(0, 6), domAny: true, dowAny: true, keepsRepeated: true, nonZeroSecs: true},
+			dom: rangeMask(1, 31), month: rangeMask(1, 12), dow: rangeMask(0, 6), keepsRepeated: true, nonZeroSecs: true},
 		{expr: "0 9 * JAN-mar,Dec MON-fri", second: bitsOf(0), minute: bitsOf(0), hour: bitsOf(9), dom: rangeMask(1, 31),
 			month: bitsOf(1, 2, 3, 12), dow: bitsOf(1, 2, 3, 4, 5), domAny: true},
 		{expr: "0 0 ? * 7", second: bitsOf(0), minute: bitsOf(0), hour: bitsOf(0), dom: rangeMask(1, 31),

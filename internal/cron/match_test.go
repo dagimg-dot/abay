@@ -35,7 +35,15 @@ func TestMatches(t *testing.T) {
 		{"both restricted: neither matches", "0 0 1 * MON", "UTC", "2026-06-10T00:00:00Z", false},
 		{"day of week unrestricted: day of month decides", "0 0 1 * *", "UTC", "2026-06-10T00:00:00Z", false},
 		{"? is unrestricted", "0 0 10 * ?", "UTC", "2026-06-10T00:00:00Z", true},
-		{"1-31 counts as unrestricted", "0 0 1-31 * MON", "UTC", "2026-06-10T00:00:00Z", false},
+		// Only `*` and `?` leave a day field unrestricted, as in cron-parser. A range that covers every
+		// day restricts it, so either field may match, and here one always does.
+		{"1-31 is restricted", "0 0 1-31 * MON", "UTC", "2026-06-10T00:00:00Z", true},
+		{"*/1 on day of month is restricted", "0 0 */1 * MON", "UTC", "2026-06-10T00:00:00Z", true},
+		{"0-6 is restricted", "0 0 1 * 0-6", "UTC", "2026-06-10T00:00:00Z", true},
+		{"0-7 is restricted", "0 0 1 * 0-7", "UTC", "2026-06-10T00:00:00Z", true},
+		{"*/1 on day of week is restricted", "0 0 1 * */1", "UTC", "2026-06-10T00:00:00Z", true},
+		{"* on day of month is unrestricted", "0 0 * * MON", "UTC", "2026-06-10T00:00:00Z", false},
+		{"? on day of month is unrestricted", "0 0 ? * MON", "UTC", "2026-06-10T00:00:00Z", false},
 		{"step on day of month is restricted", "0 0 */2 * MON", "UTC", "2026-06-10T00:00:00Z", false},
 		{"step on day of month is restricted, odd day", "0 0 */2 * MON", "UTC", "2026-06-11T00:00:00Z", true},
 		{"L last day", "0 0 L * *", "UTC", "2026-06-30T00:00:00Z", true},

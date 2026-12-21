@@ -130,8 +130,9 @@ var maxDaysInMonth = [13]int{0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
 //     @weekdays and @weekends (case-insensitive), as the whole expression.
 //
 // Day matching follows cron-parser's rule: when both day fields are restricted a day matches if
-// either matches; when one of them names every day (`*`, `?`, or any form covering the whole range,
-// such as `1-31` or `0-7`) the other one decides alone.
+// either matches; when one of them is `*` or `?` the other one decides alone. A form that covers the
+// whole range another way, such as `1-31`, `*/1` or `0-7`, counts as restricted, so `0 0 1-31 * 1`
+// runs every day, not on Mondays.
 //
 // An expression whose day of month can never occur in the months it names (`0 0 30 2 *`) is an
 // error, as cron-parser rejects it, unless the day of week can still match.
@@ -180,8 +181,10 @@ func Parse(expr string) (*Expression, error) {
 		return nil, err
 	}
 
-	e.domAny = e.dom == rangeMask(1, 31) && !e.domLast && !e.domLastWeekday && e.domNearest == 0
-	e.dowAny = e.dow == rangeMask(0, 6) && e.dowLast == 0 && e.dowNth == [7]uint8{}
+	// cron-parser goes by how the field is written, not by the days it covers (CronField
+	// #isWildcardValue).
+	e.domAny = fields[3] == "*" || fields[3] == "?"
+	e.dowAny = fields[5] == "*" || fields[5] == "?"
 
 	if e.dowAny && !e.domAny && !e.domLast && !e.domLastWeekday && !e.domDayCanOccur() {
 		return nil, &ParseError{Expr: expr, Field: domSpec.name, Value: fields[3],

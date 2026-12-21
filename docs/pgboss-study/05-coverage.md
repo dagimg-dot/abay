@@ -12,7 +12,7 @@ States: **same**, **differs** (present, behaves differently), **missing**, **n/a
 |---|---|---|---|
 | A completion the database rejects | Fails the batch with the error, so it retries under the queue's settings (`manager.ts` `processJobs`) | Fixed after v0.3.0. It reported to `OnError` and left the jobs `active` until `ExpireIn`, 15 minutes by default. `03-api-workers.md` 3.5 item 6 describes pg-boss wrongly here | `TestWorkCompletionRejected` |
 | A handler that completes or deletes its own job | Accepted silently; `docs/api/workers.md` shows it | Fixed after v0.3.0, for calls made with the handler's `ctx`. It warned `job_not_settled`, saying the job "expired or was claimed again", which was false | `TestWorkHandlerSettlesItself` |
-| Cron day fields that cover the whole range next to a restricted one: `0 0 1-31 * 1`, `0 0 */1 * 1`, `0 0 1 * 0-6` | cron-parser treats a day field as unrestricted only when written `*` or `?`, so these run every day | Treats any full range as `*`: Mondays only, Mondays only, the 1st only. The comment in `internal/cron/parse.go` calls that cron-parser's rule, which is wrong | Reading both sources (cron-parser 5.10.6; pg-boss pins 5.10.7) |
+| Cron day fields that cover the whole range next to a restricted one: `0 0 1-31 * 1`, `0 0 */1 * 1`, `0 0 1 * 0-6` | cron-parser treats a day field as unrestricted only when written `*` or `?`, so these run every day | Fixed after v0.3.0. It treated any full range as `*`: Mondays only, Mondays only, the 1st only | `TestMatches`; cron-parser's rule was read from the source of 5.10.6, and pg-boss asks for 5.10.7 or later |
 
 ## 2. Methods
 

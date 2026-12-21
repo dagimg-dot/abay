@@ -231,6 +231,7 @@ Schedules are stored in the database. Every started client with `Config.Schedule
 ### Cron
 
 - Expressions have 5 fields (minute hour day-of-month month day-of-week) or 6 with seconds first.
+- When both day fields are restricted, a day matches if either does. Only `*` and `?` leave a field unrestricted: `0 0 * * 1` runs on Mondays, but `0 0 1-31 * 1` runs every day.
 - `Precision: abay.PrecisionSecond` evaluates the schedule every second on the lease holder, so a 6-field expression can fire several times a minute. The default, `PrecisionMinute`, sends at most one job per minute.
 - `Missed` decides what happens to occurrences that came due while no instance was scheduling: `MissedSkip` sends nothing for them, `MissedOnce` sends one job for all of them.
 - `Unschedule` removes a schedule, `GetSchedules` lists them, and `DeleteQueue` removes a queue's schedules with it.
