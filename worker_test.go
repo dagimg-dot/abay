@@ -421,7 +421,8 @@ func TestWorkHeartbeatStopCancelsTouch(t *testing.T) {
 	}
 }
 
-// pg-boss 12.40.0: a settle that lost its connection runs again, at most twice.
+// pg-boss 12.40.0: a settle that lost its connection runs again, at most twice. A completion that
+// still fails then fails the job, which is retried.
 func TestWorkSettleRetryTransient(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -455,11 +456,41 @@ func TestWorkSettleRetryTransient(t *testing.T) {
 			if err := e.rec.workErrs()[0]; !errors.As(err, &op) || op.Op != "work: complete" || !op.Transient {
 				t.Fatalf("reported %v", err)
 			}
-			if tries.Load() != 3 {
-				t.Fatalf("%d tries, want 3", tries.Load())
+			waitFor(t, eventually, "the retry completed", func() bool { return mustGetJob(t, e.c, "q", id).State == JobCompleted })
+			if j := mustGetJob(t, e.c, "q", id); j.RetryCount != 1 || tries.Load() != 4 {
+				t.Fatalf("retry count %d after %d completions, want 1 after 4", j.RetryCount, tries.Load())
 			}
-			wantState(t, e.c, "q", id, JobActive)
 		})
+	}
+}
+
+// A completion the database rejects fails the job, so it is retried and then failed under the
+// queue's settings, as in pg-boss, instead of staying active until it expires. The output here is
+// one jsonb cannot store.
+func TestWorkCompletionRejected(t *testing.T) {
+	t.Parallel()
+	e := newWorkEnv(t, nil)
+	mustCreate(t, e.c, "q", QueueOptions{RetryLimit: Ptr(1)})
+	id := mustSend(t, e.c, "q", nil, SendOptions{})
+	var calls atomic.Int32
+	mustWorkJob(t, e.c, "q", func(ctx context.Context, job *Job) error {
+		calls.Add(1)
+		return SetOutput(ctx, map[string]string{"text": "a\x00b"})
+	}, WorkOptions{PollingInterval: 100 * time.Millisecond})
+	waitFor(t, 10*time.Second, "the job to fail for good", func() bool { return mustGetJob(t, e.c, "q", id).State == JobFailed })
+	if calls.Load() != 2 {
+		t.Fatalf("%d handler calls, want the first and one retry", calls.Load())
+	}
+	if out := string(mustGetJob(t, e.c, "q", id).Output); !strings.Contains(out, "Unicode") {
+		t.Fatalf("output %s, want the database's error", out)
+	}
+	errs := e.rec.workErrs()
+	var op *OpError
+	if len(errs) != 2 || !errors.As(errs[0], &op) || op.Op != "work: complete" {
+		t.Fatalf("reported %v, want each rejected completion", errs)
+	}
+	if w := e.rec.warningsOf(WarningJobNotSettled); len(w) != 0 {
+		t.Fatalf("warnings %v", w)
 	}
 }
 

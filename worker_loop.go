@@ -696,22 +696,36 @@ func (w *worker) startHeartbeat(b *batch) func() {
 
 func isNotSettled(err error) bool { return errors.Is(err, ErrNotSettled) }
 
-// settle completes or fails jobs, fenced to their fetched attempt. A transient failure is run
-// again after each of m.settleDelays, which is safe only because the statement is fenced (pg-boss
-// 12.40.0). Jobs left unsettled were re-claimed or expired: a warning, not a failure. A settle that
-// still fails goes to OnError, and the jobs are left to expire.
+// settle completes or fails jobs, fenced to their fetched attempt. A completion that cannot be
+// stored, for example because the database rejects the output, fails the jobs with its error, so
+// they are retried under their own settings instead of staying active until they expire (pg-boss
+// manager.ts #processJobs). The errors go to OnError; jobs whose fail cannot be stored either are
+// left to expire.
 func (w *worker) settle(kind settleKind, jobs []*Job, output any) {
+	err := w.settleRetrying(kind, jobs, output, true)
+	if err != nil && kind == settleComplete {
+		// A completion that landed before its connection dropped leaves this fail nothing to do,
+		// so a short count is no news.
+		_ = w.settleRetrying(settleFail, jobs, err, false)
+	}
+}
+
+// settleRetrying is one complete or fail. A transient failure is run again after each of
+// m.settleDelays, which is safe only because the statement is fenced (pg-boss 12.40.0). Jobs left
+// unsettled were re-claimed or expired: a warning when warnShort is set, not a failure. The error
+// of a settle that still fails goes to OnError and is returned.
+func (w *worker) settleRetrying(kind settleKind, jobs []*Job, output any, warnShort bool) error {
 	op := settleOps[kind]
 	for attempt := 0; ; attempt++ {
 		res, err := w.settleOnce(w.gen.rt.ctx, kind, jobs, output)
 		if err == nil {
-			return
+			return nil
 		}
 		var ns *NotSettledError
 		if errors.As(err, &ns) {
 			// After a retry, a short count most likely means the first run landed before its
 			// connection dropped.
-			if attempt == 0 {
+			if attempt == 0 && warnShort {
 				w.c.warn(Warning{
 					Type: WarningJobNotSettled,
 					Message: fmt.Sprintf("worker %s could not %s %d of %d jobs of queue %s: they expired or were claimed "+
@@ -719,7 +733,7 @@ func (w *worker) settle(kind settleKind, jobs []*Job, output any) {
 					Data: map[string]any{"type": WarningJobNotSettled, "queue": w.queue, "worker": w.id, "op": op, "jobs": ns.Missing},
 				})
 			}
-			return
+			return nil
 		}
 		if attempt < len(w.m.settleDelays) && IsTransient(err) {
 			t := time.NewTimer(w.m.settleDelays[attempt])
@@ -731,7 +745,7 @@ func (w *worker) settle(kind settleKind, jobs []*Job, output any) {
 			}
 		}
 		w.c.reportError(opError("work: "+op, w.queue, err))
-		return
+		return err
 	}
 }
 
