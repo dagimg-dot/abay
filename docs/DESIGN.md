@@ -621,7 +621,7 @@ Measured on the test database (PostgreSQL 18.7 in Docker, tmpfs, three runs of m
 
 ### Worker snapshot
 
-`Client.WipData` is pg-boss's `getWipData` (`manager.ts` `getWipData`, `worker.ts` `toWipData`): one entry per worker that has not ended, read from memory. It was missed in the first mapping and added after v0.3.0, for a health check that has to work while the database is down.
+`Client.WipData` is pg-boss's `getWipData` (`manager.ts` `getWipData`, `worker.ts` `toWipData`): one entry per worker that has not ended, read from memory. It was missed in the first mapping and added in v0.3.1, for a health check that has to work while the database is down.
 
 Differences from pg-boss:
 - The last error itself (`lastError`) is not in the entry, only its time. `Config.OnError` receives the error.
