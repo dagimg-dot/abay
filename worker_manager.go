@@ -235,6 +235,7 @@ func (m *workerManager) add(rt *runtime, queue string, spec workSpec, opts WorkO
 	if spec.localGroups != nil {
 		local = newLocalGroups(spec.localGroups)
 	}
+	createdOn := time.Now()
 	g.mu.Lock()
 	if !g.running {
 		g.mu.Unlock()
@@ -246,20 +247,21 @@ func (m *workerManager) add(rt *runtime, queue string, spec workSpec, opts WorkO
 			id = plans.NewID()
 		}
 		w := &worker{
-			id:      id,
-			workID:  workID,
-			queue:   queue,
-			c:       m.c,
-			m:       m,
-			gen:     g,
-			spec:    spec,
-			handler: handler,
-			opts:    opts,
-			local:   local,
-			wake:    make(chan struct{}, 1),
-			hint:    make(chan struct{}, 1),
-			stopCh:  make(chan struct{}),
-			done:    make(chan struct{}),
+			id:        id,
+			workID:    workID,
+			queue:     queue,
+			c:         m.c,
+			m:         m,
+			gen:       g,
+			spec:      spec,
+			handler:   handler,
+			opts:      opts,
+			createdOn: createdOn,
+			local:     local,
+			wake:      make(chan struct{}, 1),
+			hint:      make(chan struct{}, 1),
+			stopCh:    make(chan struct{}),
+			done:      make(chan struct{}),
 		}
 		g.workers[id] = w
 		g.wg.Add(1)

@@ -619,6 +619,17 @@ Measured on the test database (PostgreSQL 18.7 in Docker, tmpfs, three runs of m
 - Taking the metrics and building the parameters: 30 to 55 µs. One heartbeat, including that: 0.12 to 0.29 ms. A registration (the upsert, the crash count, its recount read and the prune): 0.5 to 1.0 ms.
 - `GetInstances` with one row: 0.11 to 0.21 ms. With 1,000 rows: 18 to 30 ms, of which the query is 5.5 to 6.6 ms and the rest decoding the JSON columns. A row with one worker entry takes about 1.3 kB; 1,000 rows took 1.7 MB with the primary key.
 
+### Worker snapshot
+
+`Client.WipData` is pg-boss's `getWipData` (`manager.ts` `getWipData`, `worker.ts` `toWipData`): one entry per worker that has not ended, read from memory. It was missed in the first mapping and added after v0.3.0, for a health check that has to work while the database is down.
+
+Differences from pg-boss:
+- The last error itself (`lastError`) is not in the entry, only its time. `Config.OnError` receives the error.
+- `LastErrorOn` is the last failed fetch, as in the instance registry. pg-boss also sets it for an error that escapes the settling of a batch.
+- `LastJobDuration` is the last finished batch. pg-boss also overwrites it with the length of a fetch that found nothing.
+- There is no `includeInternal`, since abay has no internal queues, and no `created` state, since a worker starts with its `Work` call.
+- The `wip` event is not ported. Call `WipData` on a timer instead.
+
 ### Warning table (M6c)
 
 Ported from pg-boss 12.41.0:

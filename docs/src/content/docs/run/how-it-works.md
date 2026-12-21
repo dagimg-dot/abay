@@ -487,7 +487,7 @@ A crashed process never marks its row stopped: `Live` turns false once it has mi
 
 ### Monitoring
 
-**Monitoring.** Use `GetQueueStats` or `GetQueue` for counts, `GetInstances` for the running clients, `FindJobs`, `GetJob`, or SQL on the job table to inspect jobs, `OnError` and `OnWarning` to see background trouble, and `GetWarnings` for past warnings when `PersistWarnings` is set (see [Errors and warnings](/reference/errors/)).
+**Monitoring.** Use `GetQueueStats` or `GetQueue` for counts, `GetInstances` for the running clients, `WipData` for the workers of this process, `FindJobs`, `GetJob`, or SQL on the job table to inspect jobs, `OnError` and `OnWarning` to see background trouble, and `GetWarnings` for past warnings when `PersistWarnings` is set (see [Errors and warnings](/reference/errors/)).
 
 ### PgBouncer
 

@@ -302,3 +302,48 @@ func ExampleClient_GetInstances() {
 	// Output:
 	// billing-worker live=true supervise=true crash restarts=0
 }
+
+// WipData lists the workers of this process from memory, one entry each, for a health check that
+// does not depend on the database.
+func ExampleClient_WipData() {
+	url, schema, cleanup := exampleDB()
+	defer cleanup()
+	ctx := context.Background()
+
+	abayClient, err := abay.New(abay.Config{ConnString: url, Schema: schema})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := abayClient.Start(ctx); err != nil {
+		log.Fatal(err)
+	}
+	defer abayClient.Stop(ctx)
+
+	if err := abayClient.CreateQueue(ctx, "invoice.render", abay.QueueOptions{}); err != nil {
+		log.Fatal(err)
+	}
+	render := func(ctx context.Context, job *abay.Job) error { return nil }
+	if _, err := abayClient.WorkJob(ctx, "invoice.render", render, abay.WorkOptions{LocalConcurrency: 2}); err != nil {
+		log.Fatal(err)
+	}
+
+	// docs:begin wip
+	// A health check of this process's workers. It reads memory only, so it works while the database is down.
+	for _, w := range abayClient.WipData() {
+		// The loop last turned at the latest of these: a fetch, a failed fetch, the end of a batch.
+		turned := w.CreatedOn
+		for _, t := range []*time.Time{w.LastFetchedOn, w.LastErrorOn, w.LastJobEndedOn} {
+			if t != nil && t.After(turned) {
+				turned = *t
+			}
+		}
+		// An idle worker fetches at least every 30 seconds by default, and a failing one retries as often.
+		stuck := w.Active == 0 && time.Since(turned) > 3*time.Minute
+		fmt.Printf("%s: %s, %d jobs, stuck=%t\n", w.Queue, w.State, w.Active, stuck)
+	}
+	// docs:end wip
+
+	// Output:
+	// invoice.render: active, 0 jobs, stuck=false
+	// invoice.render: active, 0 jobs, stuck=false
+}

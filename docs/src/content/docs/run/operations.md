@@ -12,6 +12,7 @@ Run abay on several instances, watch its queues and instances, and keep its tabl
 | Throughput and wait times over time | `GetQueueStats` with `Config.PersistQueueStats` |
 | Trouble in the background | `Config.OnError`, `Config.OnWarning`, and `GetWarnings` with `Config.PersistWarnings` |
 | The running clients | `GetInstances` |
+| The workers of this process, without the database | `WipData` |
 | Single jobs | `FindJobs`, `GetJob`, or SQL on the job table |
 
 See [Errors and warnings](/reference/errors/) for every error and warning type.
@@ -266,6 +267,43 @@ billing-worker live=true supervise=true crash restarts=0
 - **Crashes.** A crashed process never marks its row stopped: `Live` turns false once it has missed three heartbeats, and `CrashRestarts` counts the lives in a row on the same name and host that ended that way. Call `Stop` on `SIGTERM` so a deploy reads as stopped rather than crashed.
 - **`pg_stat_activity`.** On a pool abay opens, its connections are named `abay:` and the first 8 characters of `abayClient.InstanceID()`, unless the connection string or `PGAPPNAME` names them. A `Pool` you pass keeps its own name.
 - **Short-lived processes.** Set `RegisterInstance: abay.Ptr(false)`, so their rows do not read as crashes.
+
+## Worker health
+
+`WipData` lists the workers of this process, one entry per worker, so a `Work` call with `LocalConcurrency: 4` has four. It reads memory and never the database, so a health check built on it still works while the database is down. Use `GetInstances` for the workers of every process.
+
+<!-- example: example_ops_test.go wip -->
+```go
+// A health check of this process's workers. It reads memory only, so it works while the database is down.
+for _, w := range abayClient.WipData() {
+	// The loop last turned at the latest of these: a fetch, a failed fetch, the end of a batch.
+	turned := w.CreatedOn
+	for _, t := range []*time.Time{w.LastFetchedOn, w.LastErrorOn, w.LastJobEndedOn} {
+		if t != nil && t.After(turned) {
+			turned = *t
+		}
+	}
+	// An idle worker fetches at least every 30 seconds by default, and a failing one retries as often.
+	stuck := w.Active == 0 && time.Since(turned) > 3*time.Minute
+	fmt.Printf("%s: %s, %d jobs, stuck=%t\n", w.Queue, w.State, w.Active, stuck)
+}
+```
+
+Output:
+
+<!-- output: example_ops_test.go ExampleClient_WipData -->
+```text
+invoice.render: active, 0 jobs, stuck=false
+invoice.render: active, 0 jobs, stuck=false
+```
+
+- **Is the loop turning?** Take the latest of `LastFetchedOn`, `LastErrorOn` and `LastJobEndedOn`. The last one matters after a long job, when the last fetch is old. A failed fetch counts: while the database is down a healthy worker keeps trying, at least every 30 seconds with the default options.
+- **How long to allow.** A statement to a database that hangs can take a minute, and a worker can run two of them between those times. With the default options allow more than 2 minutes, and more if you raise `PollingInterval` or `NotifyPollingInterval`.
+- **A worker with jobs** (`Active` above 0) is running a handler or settling its jobs, and does not fetch meanwhile.
+- **A handler that ignores its timeout** leaves its worker with `Active` 0 and no fetches until it returns, since its jobs were already failed. The check above reports such a worker as stuck.
+- **Missing workers.** A worker that has ended is not listed. Check that each queue you expect has one: a worker ends when its queue is deleted.
+
+`State` is `stopping` after `OffWork` or `Stop`, until the worker's last batch is done. `LastJobStartedOn`, `LastJobEndedOn` and `LastJobDuration` describe its latest batch. The text of an error is not in the entry; `Config.OnError` receives it.
 
 ## PgBouncer
 

@@ -51,11 +51,12 @@ func (c *Client) WorkJob(ctx context.Context, queue string, handler JobHandler, 
 func (c *Client) Work(ctx context.Context, queue string, handler WorkHandler, opts WorkOptions) (string, error)
 func (c *Client) OffWork(ctx context.Context, queueOrID string) error
 func (c *Client) NotifyWorker(id string)
+func (c *Client) WipData() []WipData
 func SetOutput(ctx context.Context, output any) error
 func JobContext(ctx context.Context, job *Job) context.Context
 ```
 
-`JobContext` gives one job of a `Work` batch its own context, which a lost claim on that job cancels.
+`JobContext` gives one job of a `Work` batch its own context, which a lost claim on that job cancels. `WipData` lists this process's workers from memory; see [Worker health](/run/operations/#worker-health).
 
 See [Workers](/guides/workers/).
 

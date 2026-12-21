@@ -58,6 +58,7 @@ completed {"pdf": "invoices/1001.pdf"}
 - **Safe to repeat.** A job may run more than once, for example after a timeout or a crash, so make handlers safe to repeat.
 - **Heartbeats.** With `Heartbeat` set on the queue or job (at least 10 seconds), the worker reports that its jobs are alive, so the jobs of a dead worker fail sooner than `ExpireIn`.
 - **Stopping workers.** `OffWork(ctx, queueOrID)` stops the workers of one queue or of one `WorkJob` or `Work` call and waits until their last job is settled. `Stop` stops all of them.
+- **Watching workers.** `WipData()` lists the workers of this process and what each did last, without a query. See [Worker health](/run/operations/#worker-health).
 
 ## Batches (`Work`)
 

@@ -47,18 +47,21 @@ type worker struct {
 	stopOnce sync.Once
 	done     chan struct{}
 
-	// opts are the options of the Work call, and stats what the worker did last, both for the
-	// instance registry's heartbeat.
-	opts  WorkOptions
-	stats workerStats
+	// opts are the options of the Work call, createdOn when it made the worker, and stats what the
+	// worker did last, for WipData and the instance registry's heartbeat.
+	opts      WorkOptions
+	createdOn time.Time
+	stats     workerStats
 }
 
-// workerStats is what the registry records of a worker (pg-boss worker.ts toWipData): the jobs in
-// hand and when it last fetched, finished a batch and failed a fetch, as Unix nanoseconds, 0 for
-// never. The worker writes them and the registry reads them, so they are atomic.
+// workerStats is what WipData and the registry report of a worker (pg-boss worker.ts toWipData): the
+// jobs in hand and when it last fetched, took up a batch, finished one and failed a fetch, as Unix
+// nanoseconds, 0 for never, and how many nanoseconds the last finished batch took. The worker writes
+// them while others read them, so they are atomic.
 type workerStats struct {
-	active                        atomic.Int64
-	fetchedOn, endedOn, erroredOn atomic.Int64
+	active                                   atomic.Int64
+	fetchedOn, startedOn, endedOn, erroredOn atomic.Int64
+	duration                                 atomic.Int64
 }
 
 // notify is a non-blocking wake-up.
@@ -138,9 +141,11 @@ func (w *worker) run() {
 			continue
 		}
 		failures = 0
-		w.stats.fetchedOn.Store(time.Now().UnixNano())
+		fetched := time.Now()
+		w.stats.fetchedOn.Store(fetched.UnixNano())
 		handled := jobs
 		if len(jobs) > 0 {
+			w.stats.startedOn.Store(fetched.UnixNano())
 			w.stats.active.Store(int64(len(jobs)))
 			if w.gen.graceExpired() {
 				// The claim landed after Stop's grace ended (pg-boss #951): fail it rather than leave
@@ -166,8 +171,11 @@ func (w *worker) run() {
 				// group no longer (abay addition).
 				w.m.notifyID(w.workID)
 			}
-			w.stats.active.Store(0)
+			// The end is stored before active drops, so a reader that finds no jobs also finds when the
+			// batch ended, and does not take a worker fresh from a long batch for one that stopped.
+			w.stats.duration.Store(int64(time.Since(fetched)))
 			w.stats.endedOn.Store(time.Now().UnixNano())
+			w.stats.active.Store(0)
 		}
 		if w.stopping() {
 			return
