@@ -494,6 +494,91 @@ func TestWorkCompletionRejected(t *testing.T) {
 	}
 }
 
+// A handler may settle or delete its own jobs, as pg-boss's docs show. The worker then finds nothing
+// left to settle, which is no lost claim: no warning. A job of the batch that was lost still warns.
+func TestWorkHandlerSettlesItself(t *testing.T) {
+	t.Parallel()
+	one := func(err error, res SettleResult) error {
+		if err == nil && res.Affected != 1 {
+			return fmt.Errorf("affected %d", res.Affected)
+		}
+		return err
+	}
+	for name, tc := range map[string]struct {
+		settle func(context.Context, *Client, *Job) error
+		state  JobState // "": deleted
+	}{
+		"complete": {func(ctx context.Context, c *Client, j *Job) error {
+			_, err := c.Complete(ctx, "q", []*Job{j}, nil, CompleteOptions{})
+			return err
+		}, JobCompleted},
+		"complete by id": {func(ctx context.Context, c *Client, j *Job) error {
+			res, err := c.CompleteByID(ctx, "q", []string{j.ID}, nil, CompleteOptions{})
+			return one(err, res)
+		}, JobCompleted},
+		"fail": {func(ctx context.Context, c *Client, j *Job) error {
+			_, err := c.Fail(ctx, "q", []*Job{j}, "no", SettleOptions{})
+			return err
+		}, JobFailed},
+		"cancel": {func(ctx context.Context, c *Client, j *Job) error {
+			_, err := c.Cancel(ctx, "q", []*Job{j}, SettleOptions{})
+			return err
+		}, JobCancelled},
+		"delete": {func(ctx context.Context, c *Client, j *Job) error {
+			_, err := c.DeleteJob(ctx, "q", []*Job{j}, SettleOptions{})
+			return err
+		}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newWorkEnv(t, nil)
+			mustCreate(t, e.c, "q", QueueOptions{RetryLimit: Ptr(0)})
+			id := mustSend(t, e.c, "q", nil, SendOptions{})
+			errs := make(chan error, 1)
+			mustWorkJob(t, e.c, "q", func(ctx context.Context, job *Job) error {
+				errs <- tc.settle(ctx, e.c, job)
+				return nil
+			}, WorkOptions{})
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, eventually, "the worker to finish the batch", func() bool { return e.c.WipData()[0].LastJobEndedOn != nil })
+			if w := e.rec.warningsOf(WarningJobNotSettled); len(w) != 0 {
+				t.Fatalf("warned: %s", w[0].Message)
+			}
+			if tc.state != "" {
+				wantState(t, e.c, "q", id, tc.state)
+			} else if j, err := e.c.GetJob(bg, "q", id, GetJobOptions{}); err != nil || j != nil {
+				t.Fatalf("job %v, %v, want it deleted", j, err)
+			}
+		})
+	}
+
+	t.Run("another job of the batch lost", func(t *testing.T) {
+		t.Parallel()
+		e := newWorkEnv(t, nil)
+		mustCreate(t, e.c, "q", QueueOptions{RetryLimit: Ptr(0)})
+		insertJobs(t, e.c, "q", 3)
+		lost := make(chan string, 1)
+		mustWork(t, e.c, "q", func(ctx context.Context, jobs []*Job) error {
+			if len(jobs) != 3 {
+				return fmt.Errorf("batch of %d", len(jobs))
+			}
+			lost <- jobs[1].ID
+			if _, err := e.c.Complete(ctx, "q", jobs[:1], nil, CompleteOptions{}); err != nil {
+				return err
+			}
+			// Not the handler's ctx: this stands for a settle from outside, such as an operator's.
+			_, err := e.c.CancelByID(bg, "q", []string{jobs[1].ID}, SettleOptions{})
+			return err
+		}, WorkOptions{BatchSize: 3})
+		waitFor(t, eventually, "a warning", func() bool { return len(e.rec.warningsOf(WarningJobNotSettled)) == 1 })
+		if got, want := fmt.Sprint(e.rec.warningsOf(WarningJobNotSettled)[0].Data["jobs"]), fmt.Sprint([]string{<-lost}); got != want {
+			t.Fatalf("warned about %s, want only %s", got, want)
+		}
+	})
+}
+
 // Stop waits for a handler that finishes within StopTimeout, and is safe to call twice at
 // once.
 func TestWorkStopWaitsForHandler(t *testing.T) {

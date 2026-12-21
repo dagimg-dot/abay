@@ -63,8 +63,8 @@ const (
 	WarningHandlerOverrun = "handler_overrun"
 
 	// WarningJobNotSettled is emitted when a worker's Complete or Fail settled fewer jobs than it
-	// held: they expired or were claimed again while the handler ran, so the newer attempt was left
-	// alone. Data holds "queue", "worker", "op" and "jobs" ([]string). pg-boss has no such warning.
+	// held: they expired, were claimed again or were settled elsewhere while the handler ran, so they
+	// were left alone. Jobs the handler settled itself through its own ctx do not count. Data holds "queue", "worker", "op" and "jobs" ([]string). pg-boss has no such warning.
 	// With Config.PersistWarnings it is written as WarningHandlerOverrun is, per queue and op.
 	WarningJobNotSettled = "job_not_settled"
 

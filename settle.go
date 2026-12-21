@@ -168,6 +168,7 @@ func (c *Client) settleJobs(ctx context.Context, kind settleKind, name string, j
 	if err != nil {
 		return res, err
 	}
+	noteHandlerSettle(ctx, kind, res.Settled)
 	return res, notSettled(op, name, ids, res)
 }
 
@@ -185,7 +186,11 @@ func (c *Client) settleIDs(ctx context.Context, kind settleKind, name string, id
 	if call.output, err = settleOutput(kind, output); err != nil {
 		return SettleResult{}, err
 	}
-	return c.runSettle(ctx, call)
+	res, err := c.runSettle(ctx, call)
+	if err == nil {
+		noteHandlerSettle(ctx, kind, res.Settled)
+	}
+	return res, err
 }
 
 func settleOutput(kind settleKind, output any) (*string, error) {

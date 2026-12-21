@@ -60,7 +60,7 @@ Warnings reach `OnWarning` as `abay.Warning` with a `Type` (one of the `Warning*
 | `WarningClockSkew` | This instance's clock and the database's differ by a minute or more. Scheduling still runs on database time. | Fix the host's time sync. |
 | `WarningInvalidSchedule` | A stored schedule cannot be evaluated, a missed RRULE occurrence could not be caught up, or a schedule's jobs could not be sent. Once per schedule. | Check the schedule's queue exists, and set the schedule again with `Schedule`, or remove it with `Unschedule`. |
 | `WarningHandlerOverrun` | A handler is still running after its timeout: its jobs were failed and its context cancelled. The worker fetches nothing until it returns. | Make the handler return when its context is done, or raise the queue's `ExpireIn`. |
-| `WarningJobNotSettled` | A worker's `Complete` or `Fail` settled fewer jobs than it held: they expired or were claimed again while the handler ran. | The handler outran `ExpireIn` or its heartbeat. Raise `ExpireIn`, or set `Heartbeat`. |
+| `WarningJobNotSettled` | A worker's `Complete` or `Fail` settled fewer jobs than it held: they expired, were claimed again or were settled elsewhere while the handler ran. Jobs the handler settled itself, with its own `ctx`, do not count. | Usually the handler outran `ExpireIn` or its heartbeat. Raise `ExpireIn`, or set `Heartbeat`. |
 | `WarningWorkerQueueDeleted` | A worker stopped because its queue no longer exists. | Create the queue and call `WorkJob` or `Work` again, or drop the worker. |
 | `WarningListenNotifyUnavailable` | The LISTEN connection could not be opened or was lost. Workers poll until it is back. | Check the connection. Behind PgBouncer in transaction mode, set `ListenConnString`. |
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -150,7 +151,7 @@ func (w *worker) run() {
 			if w.gen.graceExpired() {
 				// The claim landed after Stop's grace ended (pg-boss #951): fail it rather than leave
 				// it active until it expires.
-				w.settle(settleFail, jobs, shutdownPendingOutput)
+				w.settle(nil, settleFail, jobs, shutdownPendingOutput)
 				return
 			}
 			if w.local != nil {
@@ -158,7 +159,7 @@ func (w *worker) run() {
 				if len(handled) > 0 && w.gen.graceExpired() {
 					// Stop's grace ended while the jobs past a local group limit went back: fail the
 					// rest rather than start a handler Stop no longer waits for.
-					w.settle(settleFail, handled, shutdownPendingOutput)
+					w.settle(nil, settleFail, handled, shutdownPendingOutput)
 					w.local.end(handled)
 					return
 				}
@@ -438,6 +439,35 @@ type batch struct {
 	mu     sync.Mutex
 	lost   map[*Job]bool
 	output json.RawMessage
+	// settled are the ids of the jobs the handler completed, failed, cancelled or deleted itself.
+	settled map[string]bool
+}
+
+// noteHandlerSettle records the jobs a call made with a handler's ctx settled, so the worker does
+// not report them as lost when it finds nothing left to settle. A ctx from elsewhere records nothing.
+func noteHandlerSettle(ctx context.Context, kind settleKind, ids []string) {
+	b, _ := ctx.Value(batchKey{}).(*batch)
+	if b == nil || kind == settleTouch || len(ids) == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.settled == nil {
+		b.settled = map[string]bool{}
+	}
+	for _, id := range ids {
+		b.settled[id] = true
+	}
+}
+
+// lostOf returns the ids the handler did not settle itself. b is nil before a handler runs.
+func (b *batch) lostOf(ids []string) []string {
+	if b == nil {
+		return ids
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return b.settled[id] })
 }
 
 // held returns the jobs whose claim no heartbeat has found gone.
@@ -473,7 +503,7 @@ func (b *batch) failApart(j *Job, output any) {
 	b.mu.Lock()
 	b.lost[j] = true
 	b.mu.Unlock()
-	b.w.settle(settleFailFinal, []*Job{j}, output)
+	b.w.settle(b, settleFailFinal, []*Job{j}, output)
 }
 
 func (b *batch) outputValue() any {
@@ -566,7 +596,7 @@ func (w *worker) process(jobs []*Job) {
 				defer close(failed)
 				stopHeartbeat()
 				if held := b.held(); len(held) > 0 {
-					w.settle(settleFail, held, shutdownActiveOutput)
+					w.settle(b, settleFail, held, shutdownActiveOutput)
 				}
 			}()
 			wait := time.NewTimer(stopFailWait)
@@ -592,9 +622,9 @@ func (w *worker) process(jobs []*Job) {
 
 	if held := b.held(); len(held) > 0 {
 		if herr == nil {
-			w.settle(settleComplete, held, b.outputValue())
+			w.settle(b, settleComplete, held, b.outputValue())
 		} else {
-			w.settle(settleFail, held, herr)
+			w.settle(b, settleFail, held, herr)
 		}
 	}
 	if finished {
@@ -700,21 +730,22 @@ func isNotSettled(err error) bool { return errors.Is(err, ErrNotSettled) }
 // stored, for example because the database rejects the output, fails the jobs with its error, so
 // they are retried under their own settings instead of staying active until they expire (pg-boss
 // manager.ts #processJobs). The errors go to OnError; jobs whose fail cannot be stored either are
-// left to expire.
-func (w *worker) settle(kind settleKind, jobs []*Job, output any) {
-	err := w.settleRetrying(kind, jobs, output, true)
+// left to expire. b is the batch the jobs belong to, nil before its handler runs.
+func (w *worker) settle(b *batch, kind settleKind, jobs []*Job, output any) {
+	err := w.settleRetrying(b, kind, jobs, output, true)
 	if err != nil && kind == settleComplete {
 		// A completion that landed before its connection dropped leaves this fail nothing to do,
 		// so a short count is no news.
-		_ = w.settleRetrying(settleFail, jobs, err, false)
+		_ = w.settleRetrying(b, settleFail, jobs, err, false)
 	}
 }
 
 // settleRetrying is one complete or fail. A transient failure is run again after each of
 // m.settleDelays, which is safe only because the statement is fenced (pg-boss 12.40.0). Jobs left
-// unsettled were re-claimed or expired: a warning when warnShort is set, not a failure. The error
-// of a settle that still fails goes to OnError and is returned.
-func (w *worker) settleRetrying(kind settleKind, jobs []*Job, output any, warnShort bool) error {
+// unsettled that the handler did not settle itself were re-claimed or expired, or something else
+// settled them: a warning when warnShort is set, not a failure. The error of a settle that still
+// fails goes to OnError and is returned.
+func (w *worker) settleRetrying(b *batch, kind settleKind, jobs []*Job, output any, warnShort bool) error {
 	op := settleOps[kind]
 	for attempt := 0; ; attempt++ {
 		res, err := w.settleOnce(w.gen.rt.ctx, kind, jobs, output)
@@ -725,12 +756,12 @@ func (w *worker) settleRetrying(kind settleKind, jobs []*Job, output any, warnSh
 		if errors.As(err, &ns) {
 			// After a retry, a short count most likely means the first run landed before its
 			// connection dropped.
-			if attempt == 0 && warnShort {
+			if missing := b.lostOf(ns.Missing); attempt == 0 && warnShort && len(missing) > 0 {
 				w.c.warn(Warning{
 					Type: WarningJobNotSettled,
-					Message: fmt.Sprintf("worker %s could not %s %d of %d jobs of queue %s: they expired or were claimed "+
-						"again while the handler ran", w.id, op, len(ns.Missing), res.Requested, w.queue),
-					Data: map[string]any{"type": WarningJobNotSettled, "queue": w.queue, "worker": w.id, "op": op, "jobs": ns.Missing},
+					Message: fmt.Sprintf("worker %s could not %s %d of %d jobs of queue %s: they expired, were claimed "+
+						"again or were settled elsewhere while the handler ran", w.id, op, len(missing), res.Requested, w.queue),
+					Data: map[string]any{"type": WarningJobNotSettled, "queue": w.queue, "worker": w.id, "op": op, "jobs": missing},
 				})
 			}
 			return nil
