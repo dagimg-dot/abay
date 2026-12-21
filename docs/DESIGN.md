@@ -811,6 +811,8 @@ Later additions that the tracker suggests and that need no schema change: typed 
 
 ## 5. Not planned
 
+What abay has of each public part of pg-boss, and which gaps are not decided yet: `docs/pgboss-study/05-coverage.md`.
+
 - Backends other than PostgreSQL 13+.
 - Sharing a database with Node pg-boss, reading or migrating a pg-boss schema, and the BAM background-migration runner.
 - A web dashboard, HTTP proxy and CLI, for now.
