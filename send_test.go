@@ -3,11 +3,14 @@ package abay
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dagimg-dot/abay/internal/schema"
 	"github.com/dagimg-dot/abay/internal/testdb"
@@ -350,12 +353,32 @@ func TestInsert(t *testing.T) {
 func TestInsertDeadlockRunsAgain(t *testing.T) {
 	t.Parallel()
 	c := jobsClient(t, QueueOptions{Policy: PolicyShort})
-	tx, err := testdb.Pool(t, 1).Begin(bg)
+	pool := testdb.Pool(t, 1)
+	// PostgreSQL aborts the session whose deadlock check finds the cycle, and a session checks once,
+	// deadlock_timeout (1s) after it starts to wait. The Insert waits first, so it is the one
+	// aborted, unless this test takes longer than that to close the cycle. Then the transaction is,
+	// which says nothing about the Insert, so try again on another queue.
+	const attempts = 5
+	for i := range attempts {
+		queue := fmt.Sprintf("deadlock%d", i)
+		mustCreate(t, c, queue, QueueOptions{Policy: PolicyShort})
+		if insertDeadlock(t, c, pool, queue) {
+			return
+		}
+	}
+	t.Fatalf("PostgreSQL aborted the transaction instead of the Insert %d times", attempts)
+}
+
+// insertDeadlock makes an Insert deadlock with a transaction and checks that it ran again. It
+// reports false when PostgreSQL aborted the transaction instead.
+func insertDeadlock(t *testing.T, c *Client, pool *pgxpool.Pool, queue string) bool {
+	t.Helper()
+	tx, err := pool.Begin(bg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(bg) }()
-	if _, err := c.Send(bg, "q", nil, SendOptions{SingletonKey: "k2", DB: tx}); err != nil {
+	if _, err := c.Send(bg, queue, nil, SendOptions{SingletonKey: "k2", DB: tx}); err != nil {
 		t.Fatal(err)
 	}
 	type result struct {
@@ -364,17 +387,24 @@ func TestInsertDeadlockRunsAgain(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		ids, err := c.Insert(bg, "q", []JobInsert{{SingletonKey: "k1"}, {SingletonKey: "k2"}}, InsertOptions{})
+		ids, err := c.Insert(bg, queue, []JobInsert{{SingletonKey: "k1"}, {SingletonKey: "k2"}}, InsertOptions{})
 		done <- result{ids, err}
 	}()
-	// The Insert holds k1 and waits for k2. Taking k1 here closes the cycle; the Insert waited
-	// first, so its deadlock check runs first and aborts it.
+	// The Insert holds k1 and waits for k2. Taking k1 here closes the cycle.
 	waitFor(t, eventually, "the Insert waiting on k2", func() bool {
 		return queryInt(t, c, `SELECT count(*)::int FROM pg_stat_activity WHERE wait_event_type = 'Lock'
 			AND query LIKE '%' || $1 || '%'`, c.Schema()+".") > 0
 	})
-	if _, err := c.Send(bg, "q", nil, SendOptions{SingletonKey: "k1", DB: tx}); err != nil {
-		t.Fatalf("Send in the transaction: %v", err)
+	if _, err := c.Send(bg, queue, nil, SendOptions{SingletonKey: "k1", DB: tx}); err != nil {
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || pg.Code != "40P01" {
+			t.Fatalf("Send in the transaction: %v", err)
+		}
+		_ = tx.Rollback(bg)
+		if r := <-done; r.err != nil {
+			t.Fatalf("Insert after the transaction was aborted: %v", r.err)
+		}
+		return false
 	}
 	if err := tx.Commit(bg); err != nil {
 		t.Fatal(err)
@@ -387,9 +417,10 @@ func TestInsertDeadlockRunsAgain(t *testing.T) {
 	if len(r.ids) != 0 {
 		t.Fatalf("Insert inserted %v, want nothing", r.ids)
 	}
-	if n := queryInt(t, c, `SELECT count(*)::int FROM `+c.Schema()+`.job WHERE name = 'q'`); n != 2 {
+	if n := queryInt(t, c, `SELECT count(*)::int FROM `+c.Schema()+`.job WHERE name = $1`, queue); n != 2 {
 		t.Fatalf("%d jobs, want the transaction's 2", n)
 	}
+	return true
 }
 
 // A job sent in a caller's transaction exists only if that transaction commits, and abay issues no
